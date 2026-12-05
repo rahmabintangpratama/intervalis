@@ -45,6 +45,8 @@ Owner refinements supersede older frame styling:
 - Task/run counts use correct singular and plural labels. Keep a task's primary name once; IDs are secondary metadata, visually truncated only with full-value access and copy support.
 - Dropdown indicators use fixed placement and balanced trailing padding. Navigation, selected DAG nodes, icons, statuses, and metadata keep stable alignment at narrow widths.
 - Avoid redundant explanatory text, repeated status material, and nested bordered cards that do not communicate a distinct grouping.
+- Use the local SVG icon component as the single icon family. Icons inherit `currentColor`, use the shared 12/16/20/24px sizes and consistent stroke, do not shrink, and align optically with adjacent labels. Icon-only actions need accessible names and a usable hit area; avoid Unicode icon glyphs and one-off CSS drawings.
+- Disclosure controls use a fixed SVG chevron centered with the label, balanced spacing, visible keyboard focus, and a clear expanded/collapsed label or state. Technical identifiers remain visually compact with a full-value disclosure and copy action.
 
 ## Interaction, accessibility, quality
 

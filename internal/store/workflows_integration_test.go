@@ -226,6 +226,13 @@ func TestWorkflowExecutionAdvancesAtomicallyPostgres(t *testing.T) {
 		if task.TaskName != wantNames[task.TaskKey] {
 			t.Fatalf("task %q display name = %q, want %q", task.TaskKey, task.TaskName, wantNames[task.TaskKey])
 		}
+		if task.TaskKey == "root-a" || task.TaskKey == "root-b" {
+			if task.ExecutionAttemptID == nil || *task.ExecutionAttemptID == uuid.Nil {
+				t.Fatalf("queued root task %q has no execution attempt identity", task.TaskKey)
+			}
+		} else if task.ExecutionAttemptID != nil {
+			t.Fatalf("blocked task %q unexpectedly has an execution attempt identity", task.TaskKey)
+		}
 	}
 
 	first, err := st.Claim(ctx, "runner-workflow-test", 5*time.Minute)
@@ -285,6 +292,9 @@ func TestWorkflowExecutionAdvancesAtomicallyPostgres(t *testing.T) {
 	for _, task := range completed.Tasks {
 		if task.TaskName == "" {
 			t.Fatalf("persisted task %q is missing its published display name", task.TaskKey)
+		}
+		if task.ExecutionAttemptID == nil || *task.ExecutionAttemptID == uuid.Nil {
+			t.Fatalf("completed task %q is missing its execution attempt identity", task.TaskKey)
 		}
 	}
 	var attempts int

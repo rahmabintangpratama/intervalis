@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Standardized interface icons on a shared inline SVG component and clarified Task Runs task-key, task-run, script-version, and execution-attempt identifiers.
 - Initialized the Intervalis monorepo with product, technical, and design specifications.
 - Added an initial Go Core/Runner execution slice with PostgreSQL persistence, claim leases, fencing, and constrained Python OCI execution.
 - Added a Svelte/TypeScript operations UI for manual runs and run inspection.

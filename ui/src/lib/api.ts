@@ -65,7 +65,7 @@ export interface WorkflowRecord {
   versions?: WorkflowVersion[];
 }
 export interface WorkflowTaskRun {
-  id: string; workflow_run_id: string; task_key: string; task_name?: string; script_version_id: string;
+  id: string; execution_attempt_id?: string; workflow_run_id: string; task_key: string; task_name?: string; script_version_id: string;
   depends_on: string[]; input_snapshot: unknown; timeout_seconds: number; state: string;
   created_at: string; started_at?: string | null; finished_at?: string | null;
   exit_code?: number | null; logs: string; error?: string;

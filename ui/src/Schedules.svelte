@@ -5,6 +5,7 @@
     type ScheduledOccurrence, type WorkflowVersion
   } from './lib/api';
   import { timeLabel } from './lib/format';
+  import Icon from './lib/Icon.svelte';
 
   export let api: IntervalisApi;
   export let path = '/schedules';
@@ -262,8 +263,8 @@
         <div class="schedule-panel-heading"><div><h2>Schedule definition</h2><p>Schedules pin an immutable published workflow version and are enabled immediately after creation.</p></div></div>
         <div class="schedule-grid">
           <div class="schedule-field full"><label for="schedule-name">Name</label><input id="schedule-name" class="text-input" bind:value={formName} maxlength="120" required /></div>
-          <div class="schedule-field full"><label for="workflow-version">Published workflow version</label><select id="workflow-version" class="text-input select-control" bind:value={workflowVersionId} required disabled={!publishedVersions.length}><option value="">Choose a published workflow version</option>{#each publishedVersions as version (version.id)}<option value={version.id}>{version.label}</option>{/each}</select>{#if !publishedVersions.length}<small>Publish a workflow version before creating a schedule. <a href="/workflows" onclick={(event) => { event.preventDefault(); navigate('/workflows'); }}>Open workflows</a></small>{/if}</div>
-          <div class="schedule-field"><label for="schedule-kind">Trigger type</label><select id="schedule-kind" class="text-input select-control" bind:value={kind}><option value="cron">Cron</option><option value="interval">Fixed interval</option><option value="once">One-time</option></select></div>
+          <div class="schedule-field full"><label for="workflow-version">Published workflow version</label><div class="schedule-select-wrap"><select id="workflow-version" class="text-input select-control" bind:value={workflowVersionId} required disabled={!publishedVersions.length}><option value="">Choose a published workflow version</option>{#each publishedVersions as version (version.id)}<option value={version.id}>{version.label}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !publishedVersions.length}<small>Publish a workflow version before creating a schedule. <a href="/workflows" onclick={(event) => { event.preventDefault(); navigate('/workflows'); }}>Open workflows</a></small>{/if}</div>
+          <div class="schedule-field"><label for="schedule-kind">Trigger type</label><div class="schedule-select-wrap"><select id="schedule-kind" class="text-input select-control" bind:value={kind}><option value="cron">Cron</option><option value="interval">Fixed interval</option><option value="once">One-time</option></select><Icon className="select-indicator" name="chevron-down" size="sm" /></div></div>
           <div class="schedule-field"><label for="schedule-timezone">Timezone</label><input id="schedule-timezone" class="text-input" bind:value={timezone} placeholder="America/Chicago" required /><small>Use an IANA timezone. Times are entered as wall-clock values in this zone. Repeated clock times use the earlier instant; nonexistent times are rejected.</small></div>
           {#if kind === 'cron'}
             <div class="schedule-field full"><label for="schedule-cron">Five-field cron expression</label><input id="schedule-cron" class="text-input mono" bind:value={cronExpression} placeholder="0 9 * * 1-5" required /><small>Minute, hour, day of month, month, day of week. The next occurrence is after the start time.</small></div>
@@ -279,10 +280,10 @@
       <section class="schedule-panel">
         <div class="schedule-panel-heading"><div><h2>Misfire and overlap policy</h2><p>The scheduler advances its occurrence cursor independently of the workflow result.</p></div></div>
         <div class="schedule-grid">
-          <div class="schedule-field"><label for="misfire-policy">Misfire policy</label><select id="misfire-policy" class="text-input select-control" bind:value={misfirePolicy}><option value="catch_up">Catch up</option><option value="skip">Skip</option></select><small>{misfirePolicy === 'catch_up' ? 'When occurrences exceed the grace window, enqueue up to the catch-up limit; skip further overdue occurrences.' : 'Skip occurrences that exceed the grace window.'}</small></div>
+          <div class="schedule-field"><label for="misfire-policy">Misfire policy</label><div class="schedule-select-wrap"><select id="misfire-policy" class="text-input select-control" bind:value={misfirePolicy}><option value="catch_up">Catch up</option><option value="skip">Skip</option></select><Icon className="select-indicator" name="chevron-down" size="sm" /></div><small>{misfirePolicy === 'catch_up' ? 'When occurrences exceed the grace window, enqueue up to the catch-up limit; skip further overdue occurrences.' : 'Skip occurrences that exceed the grace window.'}</small></div>
           <div class="schedule-field"><label for="misfire-grace">Misfire grace</label><div class="number-suffix"><input id="misfire-grace" class="text-input" type="number" min="0" max="86400" step="1" bind:value={misfireGraceSeconds} required /><span>seconds</span></div><small>Grace window for delayed occurrences, from 0 to 86400 seconds.</small></div>
           {#if misfirePolicy === 'catch_up'}<div class="schedule-field"><label for="catchup-limit">Catch-up limit</label><input id="catchup-limit" class="text-input" type="number" min="1" max="100" step="1" bind:value={catchupLimit} required /><small>Maximum consecutive overdue occurrences admitted during catch-up.</small></div>{/if}
-          <div class="schedule-field"><label for="overlap-policy">Overlap policy</label><select id="overlap-policy" class="text-input select-control" bind:value={overlapPolicy}><option value="forbid">Forbid overlap</option><option value="allow">Allow bounded overlap</option></select><small>{overlapPolicy === 'forbid' ? 'At most one queued or running occurrence is allowed; overlapping occurrences are skipped.' : 'Permit multiple active occurrences up to the configured concurrency limit.'}</small></div>
+          <div class="schedule-field"><label for="overlap-policy">Overlap policy</label><div class="schedule-select-wrap"><select id="overlap-policy" class="text-input select-control" bind:value={overlapPolicy}><option value="forbid">Forbid overlap</option><option value="allow">Allow bounded overlap</option></select><Icon className="select-indicator" name="chevron-down" size="sm" /></div><small>{overlapPolicy === 'forbid' ? 'At most one queued or running occurrence is allowed; overlapping occurrences are skipped.' : 'Permit multiple active occurrences up to the configured concurrency limit.'}</small></div>
           {#if overlapPolicy === 'allow'}<div class="schedule-field"><label for="max-concurrent">Maximum concurrent occurrences</label><input id="max-concurrent" class="text-input" type="number" min="1" max="100" step="1" bind:value={maxConcurrent} required /><small>Aggregate overlap cap, from 1 to 100.</small></div>{/if}
         </div>
         <p class="schedule-warning">Creation enables the schedule immediately. Review the start time and policies before submitting.</p>
@@ -322,6 +323,9 @@
   .schedule-field > label { color: var(--ink); font-size: 12px; font-weight: 500; }
   .schedule-field small { color: var(--muted); font-size: 11px; line-height: 1.45; }
   .schedule-field small a { color: var(--accent); }
+  .schedule-select-wrap { position: relative; min-width: 0; }
+  .schedule-select-wrap .select-control { appearance: none; padding-right: 36px; }
+  .schedule-select-wrap .select-indicator { position: absolute; top: 50%; right: 12px; pointer-events: none; color: var(--muted); transform: translateY(-50%); }
   .number-suffix { position: relative; }
   .number-suffix input { padding-right: 72px; }
   .number-suffix span { position: absolute; inset: 0 10px 0 auto; display: flex; align-items: center; color: var(--muted); font-size: 11px; pointer-events: none; }

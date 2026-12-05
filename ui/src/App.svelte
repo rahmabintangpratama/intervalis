@@ -4,6 +4,7 @@
   import { elapsed, logText, stateLabel, timeLabel } from './lib/format';
   import Definitions from './Definitions.svelte';
   import Schedules from './Schedules.svelte';
+  import Icon from './lib/Icon.svelte';
 
   const api = new IntervalisApi();
   let path = window.location.pathname.replace(/\/$/, '') || '/runs';
@@ -277,7 +278,7 @@
   <main class="auth-page" id="main-content"><div class="auth-wait" role="status"><span class="spinner" aria-hidden="true"></span><span>Checking access…</span></div></main>
 {:else if authState === 'setup' || authState === 'login' || authState === 'error'}
   <main class="auth-page" id="main-content">
-    <div class="auth-topline"><a class="brand" href="/runs" aria-label="Intervalis"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Intervalis</span></a><button class="theme-button" onclick={toggleTheme} aria-label={isDark ? 'Use light theme' : 'Use dark theme'}><span>{isDark ? 'Light theme' : 'Dark theme'}</span><span class="theme-symbol" aria-hidden="true"></span></button></div>
+    <div class="auth-topline"><a class="brand" href="/runs" aria-label="Intervalis"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Intervalis</span></a><button class="theme-button" onclick={toggleTheme}><span>{isDark ? 'Light theme' : 'Dark theme'}</span><Icon name={isDark ? 'sun' : 'moon'} size="sm" /></button></div>
     <section class="auth-panel" aria-labelledby="auth-title">
       <p class="eyebrow">{authState === 'setup' ? 'Initial setup' : authState === 'error' ? 'Core connection' : 'Operator access'}</p>
       <h1 id="auth-title">{authState === 'setup' ? 'Create the first administrator' : authState === 'error' ? 'Core is unavailable' : 'Sign in to Intervalis'}</h1>
@@ -324,7 +325,7 @@
     <div class="sidebar-bottom">
       <div class="connection-state"><span class="connected"></span><span>{identity?.email}</span></div>
       <button class="text-button" onclick={signOut}>Sign out</button>
-      <button class="theme-button" onclick={toggleTheme}><span>{isDark ? 'Light theme' : 'Dark theme'}</span><span class="theme-symbol" aria-hidden="true"></span></button>
+      <button class="theme-button" onclick={toggleTheme}><span>{isDark ? 'Light theme' : 'Dark theme'}</span><Icon name={isDark ? 'sun' : 'moon'} size="sm" /></button>
     </div>
   </aside>
 
@@ -334,7 +335,7 @@
       <div class="top-actions">
         <span class="system-health"><span class:connected={coreReachable === true}></span>{coreReachable === null ? 'Core status unknown' : coreReachable ? 'Core reachable' : 'Core unavailable'}</span>
         <span class="session-email">{identity?.email}</span><button class="button quiet compact" onclick={signOut}>Sign out</button>
-        <button class="icon-button theme-toggle" onclick={toggleTheme} aria-label={isDark ? 'Use light theme' : 'Use dark theme'}><span class="theme-symbol" aria-hidden="true"></span></button>
+        <button class="icon-button theme-toggle" onclick={toggleTheme} aria-label={isDark ? 'Use light theme' : 'Use dark theme'}><Icon name={isDark ? 'sun' : 'moon'} size="sm" /></button>
       </div>
       <button class="menu-toggle" aria-label="Open navigation" aria-expanded={mobileMenuOpen} onclick={() => mobileMenuOpen = !mobileMenuOpen}>Menu</button>
     </header>
@@ -361,11 +362,11 @@
           <div class="heading-actions"><button class="button quiet" onclick={refreshRuns} disabled={loading}>Refresh</button><button class="button primary" onclick={() => navigate('/runs/new')}>New execution</button></div>
         </div>
         {#if listError}
-          <section class="feedback error-panel" role="alert"><div class="feedback-icon" aria-hidden="true">!</div><div><h2>Runs could not be loaded</h2><p>{listError}</p><p class="hint">Core API: <code>GET /api/v1/runs</code></p></div><button class="button quiet" onclick={refreshRuns}>Try again</button></section>
+          <section class="feedback error-panel" role="alert"><Icon className="feedback-icon" name="alert-triangle" size="sm" /><div><h2>Runs could not be loaded</h2><p>{listError}</p><p class="hint">Core API: <code>GET /api/v1/runs</code></p></div><button class="button quiet" onclick={refreshRuns}>Try again</button></section>
         {:else if loading}
           <div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading runs</span></div>
         {:else if runs.length === 0}
-          <section class="empty-state"><div class="empty-glyph" aria-hidden="true"><span></span><span></span><span></span></div><div><h2>No executions yet</h2><p>Submit a script to create the first run. The runner executes it in a temporary OCI container.</p></div><button class="button primary" onclick={() => navigate('/runs/new')}>Create an execution</button></section>
+          <section class="empty-state"><Icon className="empty-icon" name="runs" size="md" /><div><h2>No executions yet</h2><p>Submit a script to create the first run. The runner executes it in a temporary OCI container.</p></div><button class="button primary" onclick={() => navigate('/runs/new')}>Create an execution</button></section>
         {:else}
           <div class="list-meta"><span>{runs.length} {runs.length === 1 ? 'run' : 'runs'}</span><span>Newest first</span></div>
           <div class="run-table-wrap"><table class="run-table">
@@ -398,7 +399,7 @@
               <label for="runtime-image">Approved container image</label><div class="select-wrap"><select id="runtime-image" class="text-input mono" bind:value={image} disabled={authState !== 'authenticated' || allowedImages.length === 0} required>
                 {#if allowedImages.length === 0}<option value="">{authState === 'authenticated' ? 'No approved images available' : 'Sign in to load approved images'}</option>{/if}
                 {#each allowedImages as allowedImage}<option value={allowedImage}>{allowedImage}</option>{/each}
-              </select></div>
+              </select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>
               <p class="field-hint">Images are configured by the operator and pinned to verified digests.</p>
               {#if runtimeError}<p class="form-error" role="alert">{runtimeError}</p>{/if}
             </section>
@@ -407,7 +408,7 @@
             <div class="inspector-heading"><h2>Execution settings</h2></div>
             <label for="timeout">Timeout</label><div class="input-suffix"><input id="timeout" class="text-input" type="number" min="1" max="3600" step="1" bind:value={timeoutSeconds} required /><span>seconds</span></div>
             <p class="field-hint">The runner terminates the container when this limit is reached.</p>
-            <div class="policy-note"><span class="policy-mark" aria-hidden="true">i</span><p>CPU and memory are controlled by the active runner policy.</p></div>
+            <div class="policy-note"><Icon className="policy-mark" name="info" size="xs" /><p>CPU and memory are controlled by the active runner policy.</p></div>
             {#if createError}<p class="form-error" role="alert">{createError}</p>{/if}
             <button class="button primary submit-button" type="submit" disabled={saving}>{saving ? 'Submitting…' : 'Submit execution'}</button>
           </aside>
@@ -432,18 +433,18 @@
           </section>
           {#if copied}<div class="sr-status" role="status">{copied}</div>{/if}
         {:else if detailError}
-          <section class="feedback error-panel" role="alert"><div class="feedback-icon" aria-hidden="true">!</div><div><h2>Execution could not be loaded</h2><p>{detailError}</p><p class="hint">Core API: <code>GET /api/v1/runs/&#123;id&#125;</code></p></div><button class="button quiet" onclick={() => loadRun(runId)}>Try again</button></section>
+          <section class="feedback error-panel" role="alert"><Icon className="feedback-icon" name="alert-triangle" size="sm" /><div><h2>Execution could not be loaded</h2><p>{detailError}</p><p class="hint">Core API: <code>GET /api/v1/runs/&#123;id&#125;</code></p></div><button class="button quiet" onclick={() => loadRun(runId)}>Try again</button></section>
         {:else}<div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading execution</span></div>{/if}
       {/if}
     </main>
   </div>
 
   <nav class="mobile-tabs" aria-label="Quick navigation">
-    <a href="/runs" class:current={activeView === 'runs' || activeView === 'detail'} aria-current={activeView === 'runs' || activeView === 'detail' ? 'page' : undefined} onclick={(event) => follow(event, '/runs')}><span class="tab-symbol run-symbol" aria-hidden="true"></span><span>Runs</span></a>
-    <a href="/workflows" class:current={path.startsWith('/workflows')} aria-current={path.startsWith('/workflows') ? 'page' : undefined} onclick={(event) => follow(event, '/workflows')}><span class="tab-symbol graph-symbol" aria-hidden="true"></span><span>Workflows</span></a>
-    <a href="/scripts" class:current={path.startsWith('/scripts')} aria-current={path.startsWith('/scripts') ? 'page' : undefined} onclick={(event) => follow(event, '/scripts')}><span class="tab-symbol script-symbol" aria-hidden="true"></span><span>Scripts</span></a>
-    <a href="/schedules" class:current={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><span class="tab-symbol calendar-symbol" aria-hidden="true"></span><span>Schedule</span></a>
-    <a href="/runs/new" class:current={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><span class="tab-symbol plus-symbol" aria-hidden="true"></span><span>New run</span></a>
+    <a href="/runs" class:current={activeView === 'runs' || activeView === 'detail'} aria-current={activeView === 'runs' || activeView === 'detail' ? 'page' : undefined} onclick={(event) => follow(event, '/runs')}><Icon name="runs" size="sm" /><span>Runs</span></a>
+    <a href="/workflows" class:current={path.startsWith('/workflows')} aria-current={path.startsWith('/workflows') ? 'page' : undefined} onclick={(event) => follow(event, '/workflows')}><Icon name="workflow" size="sm" /><span>Workflows</span></a>
+    <a href="/scripts" class:current={path.startsWith('/scripts')} aria-current={path.startsWith('/scripts') ? 'page' : undefined} onclick={(event) => follow(event, '/scripts')}><Icon name="file-code" size="sm" /><span>Scripts</span></a>
+    <a href="/schedules" class:current={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><Icon name="calendar" size="sm" /><span>Schedule</span></a>
+    <a href="/runs/new" class:current={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><Icon name="plus" size="sm" /><span>New run</span></a>
   </nav>
 </div>
 {/if}

@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import IdentifierValue from './IdentifierValue.svelte';
+  import Icon from './lib/Icon.svelte';
   import {
     ApiError, type IntervalisApi, type ScriptInput, type ScriptRecord, type ScriptVersion,
     type WorkflowDefinition, type WorkflowRecord, type WorkflowTask, type WorkflowVersion,
@@ -576,15 +577,15 @@
     {#if workflowRun.error}<section class="run-error"><h2>Workflow error</h2><pre>{workflowRun.error}</pre></section>{/if}
     <section class="definition-panel run-task-panel"><div class="definition-panel-heading"><h2>Task runs</h2><span class="task-count">{taskCountLabel(workflowRun.tasks?.length ?? 0)}</span></div>
       {#if !workflowRun.tasks?.length}<div class="graph-empty">No task runs.</div>
-      {:else}<ol class="task-list run-task-list">{#each workflowRun.tasks as taskRun, taskIndex (taskRun.id)}
+      {:else}<ol class="task-list run-task-list">{#each workflowRun.tasks as taskRun (taskRun.id)}
         <li class="task-card"><div class="task-card-head">
-          <span class="task-index" aria-label={'Task ' + (taskIndex + 1)}>{String(taskIndex + 1).padStart(2, '0')}</span>
-          <div class="task-identity"><strong title={taskRun.task_name || taskRun.task_key}>{taskRun.task_name || taskRun.task_key}</strong>{#if taskRun.task_name && taskRun.task_name !== taskRun.task_key}<span class="run-id-line"><span class="eyebrow">Task key</span><IdentifierValue value={taskRun.task_key} label="task key" /></span>{/if}<span class="run-id-line"><span class="eyebrow">Script version</span><IdentifierValue value={taskRun.script_version_id} label="script version ID" /></span></div>
+          <div class="task-identity"><strong title={taskRun.task_name || taskRun.task_key}>{taskRun.task_name || taskRun.task_key}</strong></div>
           <span class="state-text" class:success={taskRun.state === 'succeeded'} class:danger={taskRun.state === 'failed'} class:running={['queued','starting','running'].includes(taskRun.state)}><span class="state-dot"></span>{taskRun.state.replaceAll('_', ' ')}</span>
         </div>
+          <div class="task-run-identifiers"><span class="run-id-line"><span class="eyebrow">Task key</span><IdentifierValue value={taskRun.task_key} label="task key" /></span><span class="run-id-line"><span class="eyebrow">Task run ID</span><IdentifierValue value={taskRun.id} label="task run ID" /></span><span class="run-id-line"><span class="eyebrow">Script version</span><IdentifierValue value={taskRun.script_version_id} label="script version ID" /></span>{#if taskRun.execution_attempt_id}<span class="run-id-line"><span class="eyebrow">Execution attempt ID</span><IdentifierValue value={taskRun.execution_attempt_id} label="execution attempt ID" /></span>{:else}<span class="run-attempt-pending">No attempt yet</span>{/if}</div>
           <dl class="task-run-meta"><div><dt>Depends on</dt><dd>{(taskRun.depends_on ?? []).join(', ') || 'None'}</dd></div><div><dt>Timeout</dt><dd>{taskRun.timeout_seconds}s</dd></div><div><dt>Started</dt><dd>{timeLabel(taskRun.started_at)}</dd></div><div><dt>Finished</dt><dd>{timeLabel(taskRun.finished_at)}</dd></div>{#if taskRun.exit_code !== undefined && taskRun.exit_code !== null}<div><dt>Exit code</dt><dd>{taskRun.exit_code}</dd></div>{/if}</dl>
           {#if taskRun.error}<div class="run-error compact-error"><h3>Task error</h3><pre>{taskRun.error}</pre></div>{/if}
-          {#if taskRun.logs}<details class="task-logs"><summary>Task output</summary><pre>{taskRun.logs}</pre></details>{/if}
+          {#if taskRun.logs}<details class="task-logs"><summary><span>Task output</span><Icon name="chevron-down" size="sm" /></summary><pre>{taskRun.logs}</pre></details>{/if}
         </li>
       {/each}</ol>{/if}
     </section>
@@ -602,7 +603,7 @@
         <div class="form-grid"><div class="field full"><label for="script-name">Name</label><input id="script-name" class="text-input" bind:value={form.name} maxlength="120" required /></div>
         <div class="field full"><label for="script-description">Description</label><textarea id="script-description" class="text-input text-area" bind:value={form.description} rows="2"></textarea></div>
         <div class="field"><label for="script-runtime">Runtime</label><input id="script-runtime" class="text-input" bind:value={form.runtime} placeholder="python" required /></div>
-        <div class="field"><label for="script-image">Approved image</label><select id="script-image" class="text-input select-control" bind:value={form.image} required disabled={!allowedImages.length}>{#each allowedImages as allowed}<option value={allowed}>{allowed}</option>{/each}</select>{#if !allowedImages.length}<small>Sign in and configure an approved runtime image before creating a script.</small>{/if}</div>
+        <div class="field"><label for="script-image">Approved image</label><div class="select-control-wrap"><select id="script-image" class="text-input select-control" bind:value={form.image} required disabled={!allowedImages.length}>{#each allowedImages as allowed}<option value={allowed}>{allowed}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !allowedImages.length}<small>Sign in and configure an approved runtime image before creating a script.</small>{/if}</div>
         <div class="field full"><label for="script-source-new">Source</label><textarea id="script-source-new" class="code-editor definition-code" bind:value={form.source} spellcheck="false" required></textarea></div>
         <div class="field"><label for="script-parameters-new">Parameters schema (JSON)</label><textarea id="script-parameters-new" class="code-editor json-editor" bind:value={paramsText} spellcheck="false"></textarea></div>
         <div class="field"><label for="script-outputs-new">Outputs schema (JSON)</label><textarea id="script-outputs-new" class="code-editor json-editor" bind:value={outputsText} spellcheck="false"></textarea></div></div>
@@ -614,7 +615,7 @@
       {#if !scriptDraft && scriptDetail.versions?.length}<button class="button quiet" onclick={createScriptDraft} disabled={saving}>Create draft from latest</button>{/if}
       {#if scriptDraft && !scriptReadOnly}<button class="button quiet" onclick={saveScript} disabled={saving || !scriptDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishScript} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
     </div></div>
-    <div class="version-bar"><label for="script-version">Version history</label><select id="script-version" class="text-input select-control version-select" bind:value={selectedScriptVersionId} onchange={(event) => chooseScriptVersion(event.currentTarget.value)}>{#each scriptDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select>{#if scriptReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
+    <div class="version-bar"><label for="script-version">Version history</label><div class="select-control-wrap version-select"><select id="script-version" class="text-input select-control" bind:value={selectedScriptVersionId} onchange={(event) => chooseScriptVersion(event.currentTarget.value)}>{#each scriptDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if scriptReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
     {#if activeScriptVersion}<div class="definition-form">
       <section class="definition-panel"><div class="definition-panel-heading"><div><h2>{scriptReadOnly ? 'Published source' : 'Draft source'}</h2><p>Published versions are immutable. Create a new draft to make changes.</p></div></div>
         <div class="form-grid"><div class="field full"><label for="script-name-detail">Name</label><input id="script-name-detail" class="text-input" bind:value={form.name} readonly={scriptReadOnly} /></div>
@@ -652,7 +653,7 @@
       {/if}
       {#if workflowDraft && !workflowReadOnly}<button class="button quiet" onclick={checkWorkflow} disabled={saving}>Check structure</button><button class="button quiet" onclick={saveWorkflow} disabled={saving || !workflowDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishWorkflow} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
     </div></div>
-    <div class="version-bar"><label for="workflow-version">Version history</label><select id="workflow-version" class="text-input select-control version-select" bind:value={selectedWorkflowVersionId} onchange={(event) => chooseWorkflowVersion(event.currentTarget.value)}>{#each workflowDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select>{#if workflowReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
+    <div class="version-bar"><label for="workflow-version">Version history</label><div class="select-control-wrap version-select"><select id="workflow-version" class="text-input select-control" bind:value={selectedWorkflowVersionId} onchange={(event) => chooseWorkflowVersion(event.currentTarget.value)}>{#each workflowDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if workflowReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
     {#if activeWorkflowVersion}
       <section class="definition-panel graph-panel"><div class="definition-panel-heading"><div><h2>{workflowReadOnly ? 'Published graph' : 'Workflow graph'}</h2><p>Each dependency connects a prerequisite task to the task that waits for it.</p></div>{#if !workflowReadOnly}<button class="button quiet compact" onclick={addTask} disabled={tasks.length >= 100}>Add task</button>{/if}</div>
         {#if tasks.length === 0}<div class="graph-empty">No tasks in this version.{#if !workflowReadOnly}<span> Add a task to begin.</span>{/if}</div>{:else}
@@ -660,7 +661,7 @@
               <li class="task-card"><div class="task-card-head"><span class="task-index">{String(index + 1).padStart(2, '0')}</span><div class="task-identity"><strong>{task.name || 'Unnamed task'}</strong><code>{task.id}</code></div>{#if !workflowReadOnly}<button class="button quiet compact remove-task" aria-label={'Remove task ' + task.id} onclick={() => removeTask(index)}>Remove</button>{/if}</div>
               <div class="task-fields"><div class="field"><label for={'task-name-' + index}>Task name</label><input id={'task-name-' + index} class="text-input" value={task.name} readonly={workflowReadOnly} oninput={(event) => updateTask(index, { name: event.currentTarget.value })} /></div>
                 <div class="field"><label for={'task-id-' + index}>Task ID</label><input id={'task-id-' + index} class="text-input mono" value={task.id} readonly={workflowReadOnly} oninput={(event) => updateTask(index, { id: event.currentTarget.value })} /></div>
-                <div class="field full"><label for={'task-script-' + index}>Published script version</label><select id={'task-script-' + index} class="text-input select-control" value={task.script_version_id} disabled={workflowReadOnly || scriptVersions.length === 0} onchange={(event) => updateTask(index, { script_version_id: event.currentTarget.value })}><option value="">Choose a published version</option>{#each scriptVersions as option (option.id)}<option value={option.id}>{option.label} · {option.runtime} · {option.image}</option>{/each}</select>{#if !scriptVersions.length}<small>No published script versions found. <a href="/scripts" onclick={(event) => { event.preventDefault(); navigate('/scripts'); }}>Open scripts</a> to publish one.</small>{/if}</div>
+                <div class="field full"><label for={'task-script-' + index}>Published script version</label><div class="select-control-wrap"><select id={'task-script-' + index} class="text-input select-control" value={task.script_version_id} disabled={workflowReadOnly || scriptVersions.length === 0} onchange={(event) => updateTask(index, { script_version_id: event.currentTarget.value })}><option value="">Choose a published version</option>{#each scriptVersions as option (option.id)}<option value={option.id}>{option.label} · {option.runtime} · {option.image}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !scriptVersions.length}<small>No published script versions found. <a href="/scripts" onclick={(event) => { event.preventDefault(); navigate('/scripts'); }}>Open scripts</a> to publish one.</small>{/if}</div>
                 <fieldset class="field full dependency-field" disabled={workflowReadOnly}><legend>Depends on</legend>{#if tasks.length < 2}<small>Add another task to connect dependencies.</small>{:else}<div class="dependency-options">{#each tasks as option (option.id)}{#if option.id !== task.id}<label class="check-option"><input type="checkbox" checked={(task.depends_on ?? []).includes(option.id)} onchange={(event) => toggleDependency(index, option.id, event.currentTarget.checked)} /><span>{option.name || option.id}</span></label>{/if}{/each}</div>{/if}</fieldset>
                 <div class="field full"><label for={'task-inputs-' + index}>Input mapping (JSON object)</label><textarea id={'task-inputs-' + index} class="code-editor json-editor" value={taskInputsText[task.id] ?? '{}'} readonly={workflowReadOnly} spellcheck="false" oninput={(event) => { taskInputsText = { ...taskInputsText, [task.id]: event.currentTarget.value }; error = ''; success = ''; validationIssues = []; issues = []; }}></textarea><small>Use JSON values supported by the script contract. Secret references are not exposed by this editor.</small></div>
                 <div class="task-edge-summary"><span class="eyebrow">Incoming edges</span><span>{(task.depends_on ?? []).length ? (task.depends_on ?? []).join(', ') : 'None, task is eligible at workflow start'}</span></div>
@@ -726,7 +727,9 @@
   .field small a { color: var(--accent); }
   .text-area { height: auto; min-height: 64px; resize: vertical; padding-top: 9px; padding-bottom: 9px; }
   .text-input[readonly], .code-editor[readonly] { opacity: .84; }
-  .select-control { appearance: none; padding-right: 36px; background-image: linear-gradient(45deg, transparent 45%, var(--muted) 46%, var(--muted) 57%, transparent 58%), linear-gradient(135deg, transparent 43%, var(--muted) 44%, var(--muted) 56%, transparent 57%); background-position: calc(100% - 13px) 15px, calc(100% - 9px) 15px; background-size: 5px 5px; background-repeat: no-repeat; }
+  .select-control { appearance: none; padding-right: 36px; }
+  .select-control-wrap { position: relative; min-width: 0; }
+  .select-control-wrap .select-indicator { position: absolute; top: 50%; right: 12px; pointer-events: none; color: var(--muted); transform: translateY(-50%); }
   .definition-code { min-height: 250px; }
   .json-editor { min-height: 116px; resize: vertical; font-size: 11px; }
   .definition-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
@@ -777,16 +780,17 @@
   .run-detail-heading .detail-subtitle { margin: 0; font-size: 11px; }
   .run-task-panel .definition-panel-heading { align-items: center; margin-bottom: 13px; }
   .run-task-panel .definition-panel-heading h2 { margin: 0; }
-  .task-count { color: var(--muted); font: 11px/1 var(--code); white-space: nowrap; }
+  .task-count { color: var(--muted); font: 11px/1.4 var(--ui); white-space: nowrap; }
   .run-task-list { gap: 0; }
   .run-task-list .task-card { border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; padding: 13px 0; }
   .run-task-list .task-card:first-child { border-top: 0; padding-top: 0; }
   .run-task-list .task-card::before { display: none; }
-  .run-task-list .task-card-head { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: 10px; }
-  .run-task-list .task-index { width: 32px; height: 32px; flex-basis: 32px; font-size: 11px; }
-  .run-task-list .task-identity { gap: 7px; }
+  .run-task-list .task-card-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; }
+  .run-task-list .task-identity { gap: 3px; }
   .run-task-list .task-identity strong { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
   .run-id-line { display: grid; min-width: 0; gap: 1px; }
+  .task-run-identifiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 7px 14px; margin: 0 0 10px; }
+  .run-attempt-pending { align-self: end; color: var(--muted); font-size: 10px; }
   .run-task-list .state-text { justify-self: end; white-space: nowrap; }
   .task-run-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 10px 14px; margin: 0; border-top: 1px solid var(--line); padding: 10px 0 0; color: var(--muted); font-size: 10px; }
   .task-run-meta > div { min-width: 0; }
@@ -794,7 +798,8 @@
   .task-run-meta dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; line-height: 1.4; }
   .compact-error { margin: 12px 0 0; padding: 10px; }
   .task-logs { margin: 12px 0 0; border-top: 1px solid var(--line); padding-top: 9px; }
-  .task-logs summary { color: var(--accent); font-size: 11px; }
+  .task-logs summary { display: inline-flex; min-height: 32px; align-items: center; gap: 5px; color: var(--accent); font-size: 11px; cursor: pointer; list-style: none; }
+  .task-logs summary::-webkit-details-marker { display: none; }
   @media (max-width: 760px) {
     .definition-detail-heading { align-items: flex-start; flex-direction: column; }
     .definition-detail-heading .definition-actions { width: 100%; justify-content: flex-start; }
@@ -833,8 +838,10 @@
     .remove-task { min-height: 44px; }
     .check-option { min-height: 44px; }
     .run-summary { grid-template-columns: minmax(0, 1fr); }
-    .run-task-list .task-card-head { grid-template-columns: 32px minmax(0, 1fr); align-items: start; }
-    .run-task-list .state-text { grid-column: 2; justify-self: start; }
+    .run-task-list .task-card-head { grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 7px; }
+    .run-task-list .task-identity { grid-column: 1; }
+    .run-task-list .state-text { grid-column: 2; grid-row: 1; justify-self: end; }
+    .task-run-identifiers { grid-template-columns: minmax(0, 1fr); gap: 5px; }
     .task-run-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
   }
 </style>
