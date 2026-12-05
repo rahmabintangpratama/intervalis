@@ -36,6 +36,7 @@ type Spec struct {
 	CronExpression string
 	Interval       time.Duration
 	Timezone       string
+	ExcludedDates  []string
 	StartsAt       time.Time
 	OnceAt         *time.Time
 	MisfirePolicy  MisfirePolicy
@@ -46,6 +47,9 @@ type Spec struct {
 }
 
 func Validate(spec Spec) error {
+	if _, err := NormalizeExcludedDates(spec.ExcludedDates); err != nil {
+		return err
+	}
 	loc, err := time.LoadLocation(spec.Timezone)
 	if err != nil {
 		return fmt.Errorf("invalid IANA timezone: %w", err)

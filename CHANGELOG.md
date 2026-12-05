@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added bounded schedule calendar exclusions with strict local-date validation, timezone-aware previews, scheduler/backfill skip records, per-local-date summaries for dense intervals, and distinct backfill results; edits preserve materialized occurrence history.
 - Strengthened both empty-target restore guards to reject user schemas, functions, types, extensions, and other tracked database objects. Standalone restore now applies the database archive transactionally without source role ACLs. Both restore paths now use a shared streaming artifact validator with per-file, file-count, and total expanded-size limits plus private staging; PAX/GNU extension headers are rejected before metadata buffering, with synthetic archive regressions for rejection and cleanup. Added a CPU/memory-bounded disposable PostgreSQL 10/17 regression harness. Corrected member-management accessibility labels and responsive layout at 1024 px, and made the mobile navigation scrollable above its bottom bar.
 - Added parameter-aware saved-draft testing with workspace-scoped authorization, transactional source/runtime/image/schema snapshots, bounded input validation, Runner delivery, output schema validation, and successful-only structured output inspection.
 - Added an administrator-only usage summary for bounded attempt-state/runtime windows and currently retained artifact metadata totals; unknown outcomes are excluded from measured execution duration.

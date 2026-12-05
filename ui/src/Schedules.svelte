@@ -3,7 +3,7 @@
   import ConfirmDialog from './ConfirmDialog.svelte';
   import {
     ApiError, type IntervalisApi, type ScheduleInput, type SchedulePreviewInput, type ScheduleRecord,
-    type ScheduledOccurrence, type ScheduleRevision, type WorkflowVersion
+    type ScheduledOccurrence, type SchedulePreviewItem, type ScheduleRevision, type WorkflowVersion
   } from './lib/api';
   import { timeLabel } from './lib/format';
   import Icon from './lib/Icon.svelte';
@@ -31,6 +31,8 @@
   let formName = '';
   let workflowVersionId = '';
   let workflowInputsText = '{}';
+  let excludedDatesText = '';
+  let excludedDatesError = '';
   let kind: ScheduleInput['kind'] = 'cron';
   let cronExpression = '0 * * * *';
   let intervalSeconds = 3600;
@@ -44,15 +46,15 @@
   let maxConcurrent = 1;
   let previewLoading = false;
   let previewError = '';
-  let previewItems: string[] = [];
+  let previewItems: SchedulePreviewItem[] = [];
   let previewInputKey = '';
   let backfillFromLocal = localInputAt(new Date(Date.now() - 24 * 60 * 60_000), timezone);
   let backfillThroughLocal = localInputAt(new Date(), timezone);
-  let backfillPreview: { from: Date; through: Date; items: string[]; overLimit: boolean } | null = null;
+  let backfillPreview: { from: Date; through: Date; items: SchedulePreviewItem[]; overLimit: boolean } | null = null;
   let backfillPreviewLoading = false;
   let backfillPreviewError = '';
   let backfillPreviewKey = '';
-  let backfillConfirmation: { from: Date; through: Date; items: string[] } | null = null;
+  let backfillConfirmation: { from: Date; through: Date; items: SchedulePreviewItem[] } | null = null;
   let backfillPending = false;
   let backfillError = '';
 
@@ -62,7 +64,7 @@
   $: mode = isNew ? 'new' : resourceId ? 'detail' : 'list';
   $: selectedSchedule = schedules.find((item) => item.id === resourceId) ?? null;
   $: title = mode === 'new' ? 'New schedule' : mode === 'detail' ? 'Schedule details' : 'Schedules';
-  $: backfillInputKey = JSON.stringify([selectedSchedule?.id, backfillFromLocal, backfillThroughLocal]);
+  $: backfillInputKey = JSON.stringify([selectedSchedule?.id, selectedSchedule?.excluded_dates ?? [], backfillFromLocal, backfillThroughLocal]);
   $: if (backfillPreviewKey && backfillPreviewKey !== backfillInputKey) {
     backfillPreview = null;
     backfillPreviewKey = '';
@@ -70,7 +72,7 @@
     backfillError = '';
     backfillConfirmation = null;
   }
-  $: schedulePreviewKey = JSON.stringify([kind, cronExpression, intervalSeconds, timezone, startsAtLocal, onceAtLocal]);
+  $: schedulePreviewKey = JSON.stringify([kind, cronExpression, intervalSeconds, timezone, startsAtLocal, onceAtLocal, excludedDatesText]);
   $: if (previewInputKey && previewInputKey !== schedulePreviewKey) {
     previewInputKey = '';
     previewItems = [];
@@ -97,6 +99,8 @@
     formName = '';
     workflowVersionId = '';
     workflowInputsText = '{}';
+    excludedDatesText = '';
+    excludedDatesError = '';
     kind = 'cron';
     cronExpression = '0 * * * *';
     intervalSeconds = 3600;
@@ -192,6 +196,39 @@
     catch { return false; }
   }
 
+  function parseExcludedDates(value: string): string[] {
+    const dates = value.split(/\r?\n/).map((date) => date.trim()).filter(Boolean);
+    if (dates.length > 366) throw new Error('Enter no more than 366 excluded dates.');
+    const seen = new Set<string>();
+    for (const date of dates) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        throw new Error(`“${date}” must use YYYY-MM-DD format.`);
+      }
+      const parsed = new Date(`${date}T00:00:00.000Z`);
+      if (!Number.isFinite(parsed.valueOf()) || parsed.toISOString().slice(0, 10) !== date) {
+        throw new Error(`“${date}” is not a valid calendar date.`);
+      }
+      if (seen.has(date)) throw new Error(`“${date}” is listed more than once.`);
+      seen.add(date);
+    }
+    return [...seen].sort();
+  }
+
+  function previewOutcome(item: SchedulePreviewItem): string {
+    return item.excluded || item.reason === 'calendar_exception'
+      ? 'Skipped by calendar exception'
+      : 'Nominal occurrence';
+  }
+
+  function occurrenceReason(reason?: string): string {
+    if (reason === 'calendar_exception') return 'Skipped by calendar exception';
+    return reason ?? '';
+  }
+
+  function calendarExcludedCount(items: SchedulePreviewItem[]): number {
+    return items.filter((item) => item.excluded || item.reason === 'calendar_exception').length;
+  }
+
   function dateInTimezone(value?: string | null, zone?: string): string {
     if (!value) return 'Not scheduled';
     try {
@@ -214,10 +251,19 @@
       previewError = 'Enter a valid IANA timezone before previewing.';
       return;
     }
+    let excludedDates: string[];
+    try {
+      excludedDates = parseExcludedDates(excludedDatesText);
+      excludedDatesError = '';
+    } catch (value) {
+      excludedDatesError = errorText(value);
+      previewError = excludedDatesError;
+      return;
+    }
     try {
       const startAt = localTimeToIso(kind === 'once' ? onceAtLocal : startsAtLocal, timezone.trim());
       const input: SchedulePreviewInput = {
-        kind, timezone: timezone.trim(), starts_at: startAt, count: 5
+        kind, timezone: timezone.trim(), starts_at: startAt, count: 5, excluded_dates: excludedDates
       };
       if (kind === 'cron') input.cron_expression = cronExpression.trim();
       if (kind === 'interval') input.interval_seconds = Number(intervalSeconds);
@@ -240,6 +286,8 @@
       formName = record.name;
       workflowVersionId = record.workflow_version_id;
       workflowInputsText = JSON.stringify(record.inputs ?? {}, null, 2);
+      excludedDatesText = (record.excluded_dates ?? []).join('\n');
+      excludedDatesError = '';
       kind = record.kind as ScheduleInput['kind'];
       cronExpression = record.cron_expression ?? '';
       intervalSeconds = record.interval_seconds ?? 3600;
@@ -261,6 +309,7 @@
   function cancelEditSchedule() {
     editingSchedule = false;
     error = '';
+    excludedDatesError = '';
     previewItems = [];
     previewInputKey = '';
   }
@@ -270,6 +319,15 @@
     error = '';
     success = '';
     if (!workflowVersionId) { error = 'Select a published workflow version.'; return; }
+    let excludedDates: string[];
+    try {
+      excludedDates = parseExcludedDates(excludedDatesText);
+      excludedDatesError = '';
+    } catch (value) {
+      excludedDatesError = errorText(value);
+      error = excludedDatesError;
+      return;
+    }
     let workflowInputs: Record<string, unknown>;
     try {
       const value: unknown = JSON.parse(workflowInputsText);
@@ -310,6 +368,7 @@
 
     const input: ScheduleInput = {
       name: formName.trim(), workflow_version_id: workflowVersionId, kind, inputs: workflowInputs,
+      excluded_dates: excludedDates,
       timezone: timezone.trim(), starts_at: startsAt,
       misfire_policy: misfirePolicy, misfire_grace_seconds: misfireGraceSeconds,
       catchup_limit: catchupLimit, overlap_policy: overlapPolicy,
@@ -388,7 +447,7 @@
     } finally { backfillPreviewLoading = false; }
   }
 
-  async function previewBackfillOccurrences(schedule: ScheduleRecord, from: Date, through: Date): Promise<string[]> {
+  async function previewBackfillOccurrences(schedule: ScheduleRecord, from: Date, through: Date): Promise<SchedulePreviewItem[]> {
     const kind = schedule.kind as SchedulePreviewInput['kind'];
     const scheduleStart = new Date(schedule.starts_at);
     const intervalMs = kind === 'interval' ? (schedule.interval_seconds ?? 0) * 1000 : 0;
@@ -410,12 +469,13 @@
       startsAt = new Date(Math.max(scheduleStart.valueOf(), from.valueOf() - 1));
     }
 
-    const result: string[] = [];
+    const result: SchedulePreviewItem[] = [];
     let done = false;
     while (!done && result.length <= 100) {
       const count = Math.min(20, 101 - result.length);
       const request: SchedulePreviewInput = {
-        kind, timezone: schedule.timezone, starts_at: startsAt.toISOString(), count
+        kind, timezone: schedule.timezone, starts_at: startsAt.toISOString(), count,
+        excluded_dates: schedule.excluded_dates ?? []
       };
       if (kind === 'cron') request.cron_expression = schedule.cron_expression ?? '';
       if (kind === 'interval') request.interval_seconds = schedule.interval_seconds ?? 0;
@@ -424,17 +484,17 @@
       if (!batch.length) break;
       let advanced = false;
       for (const occurrence of batch) {
-        const instant = new Date(occurrence);
+        const instant = new Date(occurrence.occurrence_at);
         if (!Number.isFinite(instant.valueOf())) throw new Error('The schedule preview returned an invalid occurrence time.');
         if (instant >= through) { done = true; break; }
         if (instant >= from) {
-          result.push(instant.toISOString());
+          result.push(occurrence);
           advanced = true;
           if (result.length > 100) { done = true; break; }
         }
       }
       if (kind === 'once' || done || batch.length < count) break;
-      const last = new Date(batch[batch.length - 1]);
+      const last = new Date(batch[batch.length - 1].occurrence_at);
       if (!advanced && last < from) {
         startsAt = kind === 'interval' ? new Date(last.valueOf() + intervalMs) : last;
       } else {
@@ -475,7 +535,7 @@
         limit: 100
       });
       backfillConfirmation = null;
-      success = `Backfill complete: ${result.queued} ${result.queued === 1 ? 'occurrence queued' : 'occurrences queued'}, ${result.skipped_overlap} skipped by overlap limits, ${result.already_recorded} already recorded.`;
+      success = `Backfill complete: ${result.queued} ${result.queued === 1 ? 'occurrence queued' : 'occurrences queued'}, ${result.skipped_calendar} skipped by calendar exceptions, ${result.skipped_overlap} skipped by overlap limits, ${result.already_recorded} already recorded.`;
       try { occurrences = await api.listScheduleOccurrences(selectedSchedule.id); }
       catch (value) { error = `Backfill was committed, but occurrence history could not refresh: ${errorText(value)}`; }
     } catch (value) {
@@ -533,12 +593,18 @@
           {:else}
             <div class="schedule-field full"><label for="schedule-once-at">Run at</label><input id="schedule-once-at" class="text-input" type="datetime-local" bind:value={onceAtLocal} required /><small>If the selected time is in the past, the misfire policy determines whether it runs or is skipped.</small></div>
           {/if}
+          <div class="schedule-field full">
+            <label for="schedule-excluded-dates">Excluded local dates</label>
+            <textarea id="schedule-excluded-dates" class="text-input excluded-dates-editor" bind:value={excludedDatesText} rows="4" maxlength="4025" spellcheck="false" aria-invalid={excludedDatesError ? 'true' : undefined} aria-describedby={excludedDatesError ? 'schedule-excluded-dates-help schedule-excluded-dates-error' : 'schedule-excluded-dates-help'} oninput={() => excludedDatesError = ''}></textarea>
+            <small id="schedule-excluded-dates-help">One YYYY-MM-DD date per line, interpreted in {timezone || 'the selected timezone'}. Up to 366 unique dates. Matching nominal occurrences are recorded as skipped for automatic scheduling and backfill. Edits affect only future occurrences; recorded history stays unchanged.</small>
+            {#if excludedDatesError}<p id="schedule-excluded-dates-error" class="preview-error" role="alert">{excludedDatesError}</p>{/if}
+          </div>
         </div>
       </section>
       <section class="schedule-panel preview-panel" aria-labelledby="schedule-preview-title">
         <div class="schedule-panel-heading"><div><h2 id="schedule-preview-title">Upcoming occurrences</h2><p>Preview nominal schedule times. Misfire, overlap, and runner capacity can affect actual execution.</p></div><button type="button" class="button quiet compact" onclick={previewOccurrences} disabled={previewLoading}>{previewLoading ? 'Calculating…' : 'Preview times'}</button></div>
         {#if previewError}<p class="preview-error" role="alert">{previewError}</p>{/if}
-        {#if previewItems.length}<ol class="preview-list" aria-live="polite">{#each previewItems as item, index (`${item}-${index}`)}<li><span>Occurrence {index + 1}</span><time datetime={item}>{dateInTimezone(item, timezone)}</time></li>{/each}</ol>{/if}
+        {#if previewItems.length}<ol class="preview-list" aria-live="polite">{#each previewItems as item, index (`${item.occurrence_at}-${index}`)}<li class:excluded={item.excluded}><span><span>Occurrence {index + 1}</span><small class="preview-outcome">{previewOutcome(item)}</small></span><time datetime={item.occurrence_at}>{dateInTimezone(item.occurrence_at, timezone)}</time></li>{/each}</ol>{/if}
       </section>
       <section class="schedule-panel">
         <div class="schedule-panel-heading"><div><h2>Misfire and overlap policy</h2><p>The scheduler advances its occurrence cursor independently of the workflow result.</p></div></div>
@@ -559,6 +625,13 @@
       <div><span class="eyebrow">Trigger</span><strong>{selectedSchedule.kind === 'cron' ? 'Cron' : selectedSchedule.kind === 'interval' ? 'Fixed interval' : 'One-time'}</strong><span class="mono">{schedulePattern(selectedSchedule)}</span></div>
       <div><span class="eyebrow">Timezone</span><strong>{selectedSchedule.timezone}</strong><span>Start {dateInTimezone(selectedSchedule.starts_at, selectedSchedule.timezone)}</span></div>
       <div><span class="eyebrow">Next occurrence</span><strong>{dateInTimezone(selectedSchedule.next_run_at, selectedSchedule.timezone)}</strong><span>{selectedSchedule.next_run_at ? 'Occurrence cursor' : 'No future occurrence'}</span></div>
+      <div><span class="eyebrow">Calendar exceptions</span><strong>{selectedSchedule.excluded_dates?.length ?? 0}</strong><span>{selectedSchedule.excluded_dates?.length ? 'Excluded local dates' : 'None configured'}</span></div>
+    </section>
+    <section class="schedule-panel calendar-exclusions-panel" aria-labelledby="calendar-exclusions-title">
+      <div class="schedule-panel-heading"><div><h2 id="calendar-exclusions-title">Calendar exceptions</h2><p>Occurrences on these local dates are recorded as skipped using the schedule timezone. Changes affect future occurrences only.</p></div></div>
+      {#if selectedSchedule.excluded_dates?.length}
+        <ul class="calendar-date-list">{#each selectedSchedule.excluded_dates as date (date)}<li><time datetime={date}>{date}</time></li>{/each}</ul>
+      {:else}<p class="backfill-empty">No dates are excluded.</p>{/if}
     </section>
     <section class="schedule-panel"><div class="schedule-panel-heading"><div><h2>Workflow inputs</h2><p>These non-secret values are pinned to every scheduled occurrence.</p></div></div><pre class="schedule-input-snapshot">{JSON.stringify(selectedSchedule.inputs ?? {}, null, 2)}</pre></section>
     <section class="schedule-panel schedule-policy-detail"><div class="schedule-panel-heading"><div><h2>Execution policy</h2><p>These policies determine how delayed and overlapping occurrences are handled.</p></div></div>
@@ -569,10 +642,10 @@
       {:else if !revisions.length}<p class="revision-empty">No revision history is available yet.</p>
       {:else}<ol class="revision-list">{#each revisions as revision (revision.revision)}<li><div class="revision-heading"><strong>Revision {revision.revision}</strong><time datetime={revision.created_at}>Saved {dateInTimezone(revision.created_at, selectedSchedule.timezone)}</time></div><p>Changed by <span class="mono revision-actor" title={revision.actor_id ?? 'System migration'}>{revision.actor_id ?? 'System (migration)'}</span></p><details><summary>View saved configuration</summary><pre class="schedule-input-snapshot">{JSON.stringify(revision.config, null, 2)}</pre></details></li>{/each}</ol>{/if}
     </section>
-    {#if canOperate}<section class="schedule-panel backfill-panel"><div class="schedule-panel-heading"><div><h2>Historical backfill</h2><p>Materialize nominal occurrences for an explicit past range. This does not move the live schedule cursor.</p></div></div><div class="schedule-grid"><div class="schedule-field"><label for="backfill-from">Start · your local time (inclusive)</label><input id="backfill-from" class="text-input" type="datetime-local" bind:value={backfillFromLocal} required /></div><div class="schedule-field"><label for="backfill-through">End · your local time (exclusive)</label><input id="backfill-through" class="text-input" type="datetime-local" bind:value={backfillThroughLocal} required /></div></div><p class="backfill-note">Range is [start, end), up to 31 days and 100 nominal occurrences per request. Existing occurrence identities are skipped. Current overlap limits apply.</p><div class="backfill-actions"><button class="button quiet" onclick={loadBackfillPreview} disabled={backfillPending || saving || backfillPreviewLoading}>{backfillPreviewLoading ? 'Calculating…' : 'Preview range'}</button><button class="button primary" onclick={askBackfill} disabled={backfillPending || saving || backfillPreviewLoading || !backfillPreview || backfillPreviewKey !== backfillInputKey || backfillPreview.overLimit}>{backfillPreview?.overLimit ? 'Narrow range to continue' : 'Review backfill'}</button></div>{#if backfillError}<p class="preview-error" role="alert">{backfillError}</p>{/if}{#if backfillPreviewError}<p class="preview-error" role="alert">{backfillPreviewError}</p>{/if}{#if backfillPreview && backfillPreviewKey === backfillInputKey}<section class="backfill-preview" aria-labelledby="backfill-preview-title" aria-live="polite"><div class="backfill-preview-heading"><h3 id="backfill-preview-title">Nominal occurrence preview</h3><span>{backfillPreview.overLimit ? 'More than 100' : backfillPreview.items.length} {backfillPreview.items.length === 1 ? 'occurrence' : 'occurrences'}</span></div><p>All listed times are inside the selected half-open range. Existing occurrence IDs and overlap limits are checked transactionally at submission; available capacity can still affect execution.</p>{#if backfillPreview.overLimit}<p class="preview-error">This range exceeds the 100-occurrence limit. Narrow it and preview again.</p>{/if}{#if !backfillPreview.items.length}<p class="backfill-empty">No nominal occurrences fall within this range.</p>{:else}<ol class="backfill-occurrence-list">{#each backfillPreview.items as item, index (`${item}-${index}`)}<li><span>Occurrence {index + 1}</span><time datetime={item}>{dateInTimezone(item, selectedSchedule.timezone)}</time></li>{/each}</ol>{/if}</section>{/if}</section>{/if}
+    {#if canOperate}<section class="schedule-panel backfill-panel"><div class="schedule-panel-heading"><div><h2>Historical backfill</h2><p>Materialize nominal occurrences for an explicit past range. This does not move the live schedule cursor.</p></div></div><div class="schedule-grid"><div class="schedule-field"><label for="backfill-from">Start · your local time (inclusive)</label><input id="backfill-from" class="text-input" type="datetime-local" bind:value={backfillFromLocal} required /></div><div class="schedule-field"><label for="backfill-through">End · your local time (exclusive)</label><input id="backfill-through" class="text-input" type="datetime-local" bind:value={backfillThroughLocal} required /></div></div><p class="backfill-note">Range is [start, end), up to 31 days and 100 nominal occurrences per request. Calendar-excluded dates are recorded separately from overlap skips; existing occurrence identities are skipped.</p><div class="backfill-actions"><button class="button quiet" onclick={loadBackfillPreview} disabled={backfillPending || saving || backfillPreviewLoading}>{backfillPreviewLoading ? 'Calculating…' : 'Preview range'}</button><button class="button primary" onclick={askBackfill} disabled={backfillPending || saving || backfillPreviewLoading || !backfillPreview || backfillPreviewKey !== backfillInputKey || backfillPreview.overLimit}>{backfillPreview?.overLimit ? 'Narrow range to continue' : 'Review backfill'}</button></div>{#if backfillError}<p class="preview-error" role="alert">{backfillError}</p>{/if}{#if backfillPreviewError}<p class="preview-error" role="alert">{backfillPreviewError}</p>{/if}{#if backfillPreview && backfillPreviewKey === backfillInputKey}<section class="backfill-preview" aria-labelledby="backfill-preview-title" aria-live="polite"><div class="backfill-preview-heading"><h3 id="backfill-preview-title">Nominal occurrence preview</h3><span>{backfillPreview.overLimit ? 'More than 100' : backfillPreview.items.length} {backfillPreview.items.length === 1 ? 'occurrence' : 'occurrences'}</span></div><p>All listed times are inside the selected half-open range. Excluded dates use the schedule timezone. Existing occurrence IDs and overlap limits are checked transactionally at submission; available capacity can still affect execution.</p>{#if backfillPreview.overLimit}<p class="preview-error">This range exceeds the 100-occurrence limit. Narrow it and preview again.</p>{/if}{#if !backfillPreview.items.length}<p class="backfill-empty">No nominal occurrences fall within this range.</p>{:else}<ol class="backfill-occurrence-list">{#each backfillPreview.items as item, index (`${item.occurrence_at}-${index}`)}<li class:excluded={item.excluded}><span><span>Occurrence {index + 1}</span><small class="preview-outcome">{previewOutcome(item)}</small></span><time datetime={item.occurrence_at}>{dateInTimezone(item.occurrence_at, selectedSchedule.timezone)}</time></li>{/each}</ol>{/if}</section>{/if}</section>{/if}
     <section class="schedule-panel occurrence-panel"><div class="schedule-panel-heading"><div><h2>Occurrences</h2><p>Recent scheduled times and their materialized outcome.</p></div><span class="eyebrow">{occurrences.length} records</span></div>
       {#if !occurrences.length}<div class="schedule-empty compact-empty"><h2>No occurrences recorded</h2><p>The Core schedule loop records an occurrence when its scheduled time is due.</p></div>
-      {:else}<div class="occurrence-list">{#each occurrences as occurrence (occurrence.id)}<article class="occurrence-row"><div><strong>{dateInTimezone(occurrence.occurrence_at, selectedSchedule.timezone)}</strong><span class="mono occurrence-id">{occurrence.id}</span></div><span class="state-text" class:success={occurrence.state === 'queued'} class:danger={occurrence.state === 'skipped'}><span class="state-dot"></span>{occurrence.state}</span>{#if occurrence.reason}<p class="occurrence-reason">{occurrence.reason}</p>{/if}{#if occurrence.workflow_run_id}<a class="occurrence-run mono" href={'/workflow-runs/' + occurrence.workflow_run_id} onclick={(event) => { event.preventDefault(); navigate('/workflow-runs/' + encodeURIComponent(occurrence.workflow_run_id!)); }}>Workflow run {occurrence.workflow_run_id}</a>{/if}</article>{/each}</div>{/if}
+      {:else}<div class="occurrence-list">{#each occurrences as occurrence (occurrence.id)}<article class="occurrence-row"><div><strong>{dateInTimezone(occurrence.occurrence_at, selectedSchedule.timezone)}</strong><span class="mono occurrence-id">{occurrence.id}</span></div><span class="state-text" class:success={occurrence.state === 'queued'} class:danger={occurrence.state === 'failed'}><span class="state-dot"></span>{occurrence.state}</span>{#if occurrence.reason}<p class="occurrence-reason">{occurrenceReason(occurrence.reason)}</p>{/if}{#if occurrence.workflow_run_id}<a class="occurrence-run mono" href={'/workflow-runs/' + occurrence.workflow_run_id} onclick={(event) => { event.preventDefault(); navigate('/workflow-runs/' + encodeURIComponent(occurrence.workflow_run_id!)); }}>Workflow run {occurrence.workflow_run_id}</a>{/if}</article>{/each}</div>{/if}
     </section>
   {:else}
     <section class="schedule-empty"><h2>Schedule not found</h2><p>This schedule is no longer in the current list, or the API did not return it.</p><button class="button quiet" onclick={() => navigate('/schedules')}>Return to schedules</button></section>
@@ -584,7 +657,7 @@
   title="Backfill this schedule range?"
   description="Intervalis will create durable occurrence records and workflow runs for each of the nominal times shown in the preview. The operation is bounded and repeated requests are idempotent."
   resource={selectedSchedule?.name ?? ''}
-  consequence={backfillConfirmation ? `${backfillConfirmation.items.length} nominal ${backfillConfirmation.items.length === 1 ? 'occurrence' : 'occurrences'} from ${backfillConfirmation.from.toLocaleString()} inclusive to ${backfillConfirmation.through.toLocaleString()} exclusive. Existing occurrence identities and overlap limits are checked transactionally; the preview does not predict runner capacity.` : ''}
+  consequence={backfillConfirmation ? `${backfillConfirmation.items.length} nominal ${backfillConfirmation.items.length === 1 ? 'occurrence' : 'occurrences'}; ${calendarExcludedCount(backfillConfirmation.items)} will be skipped by calendar exceptions. From ${backfillConfirmation.from.toLocaleString()} inclusive to ${backfillConfirmation.through.toLocaleString()} exclusive. Existing occurrence identities and overlap limits are checked transactionally; the preview does not predict runner capacity.` : ''}
   confirmLabel="Create backfill runs"
   pending={backfillPending}
   error={backfillError}
@@ -604,7 +677,9 @@
   .preview-panel .schedule-panel-heading { align-items: center; }
   .preview-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
   .preview-list li { display: flex; min-width: 0; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 9px 0; font-size: 12px; }
-  .preview-list li span { color: var(--muted); }
+  .preview-list li > span { display: grid; min-width: 0; gap: 3px; color: var(--muted); }
+  .preview-outcome { color: var(--muted); font-size: 10px; }
+  .preview-list li.excluded .preview-outcome, .backfill-occurrence-list li.excluded .preview-outcome { color: var(--warning); }
   .preview-list time { text-align: right; }
   .preview-error { margin: 0; color: var(--danger); font-size: 12px; }
   .schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px 17px; }
@@ -613,6 +688,7 @@
   .schedule-field > label { color: var(--ink); font-size: 12px; font-weight: 500; }
   .schedule-field small { color: var(--muted); font-size: 11px; line-height: 1.45; }
   .schedule-field small a { color: var(--accent); }
+  .excluded-dates-editor { min-height: 92px; resize: vertical; font: 12px/1.5 var(--font-mono); }
   .schedule-select-wrap { position: relative; min-width: 0; }
   .schedule-select-wrap .select-control { appearance: none; padding-right: 36px; }
   .schedule-select-wrap :global(.select-indicator) { position: absolute; top: 50%; right: 12px; pointer-events: none; color: var(--muted); transform: translateY(-50%); }
@@ -660,6 +736,10 @@
   .revision-list summary { width: fit-content; color: var(--accent); cursor: pointer; font-size: 11px; }
   .revision-list pre { margin-top: 8px; }
   .schedule-policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .calendar-exclusions-panel { margin-bottom: 14px; }
+  .calendar-date-list { display: flex; flex-wrap: wrap; gap: 7px; margin: 0; padding: 0; list-style: none; }
+  .calendar-date-list li { border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--canvas); padding: 6px 9px; font: 11px/1.4 var(--font-mono); }
+  .backfill-occurrence-list li > span { display: grid; min-width: 0; gap: 2px; }
   .schedule-policy-grid .eyebrow { margin: 0; }
   .backfill-panel { display: grid; justify-items: start; gap: 12px; }
   .backfill-panel .schedule-panel-heading { width: 100%; margin-bottom: 0; }
@@ -688,6 +768,7 @@
   .occurrence-run { grid-column: 1 / -1; width: fit-content; color: var(--accent); font-size: 10px; overflow-wrap: anywhere; }
   @media (max-width: 900px) {
     .schedule-row { grid-template-columns: minmax(150px, 1.1fr) minmax(140px, 1fr) minmax(145px, 1fr); }
+    .schedule-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .schedule-status { grid-column: 1 / -1; justify-content: flex-start; border-top: 1px solid var(--line); padding-top: 10px; }
   }
   @media (max-width: 760px) {

@@ -131,6 +131,164 @@ func TestScheduleTickRecoveryAndDuplicateSafetyPostgres(t *testing.T) {
 	}
 }
 
+func TestScheduleCalendarExceptionsBackfillEditAndOneTimePostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	disableScheduleTestResidue(t, st, ctx)
+	var actor uuid.UUID
+	if err := st.Pool.QueryRow(ctx, `INSERT INTO intervalis_users(email,password_hash,role) VALUES($1,'test-hash','admin') RETURNING id`, "calendar-owner-"+integrationSuffix()+"@example.test").Scan(&actor); err != nil {
+		t.Fatal(err)
+	}
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("c", 64)
+	script := createPublishedScript(t, st, ctx, "calendar-script-"+integrationSuffix(), image)
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "calendar-workflow-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Run", ScriptVersionID: script.ID.String()}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wv, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Minute)
+	localDate := start.In(loc).Format("2006-01-02")
+	schedule, err := st.CreateSchedule(ctx, ScheduleInput{Name: "calendar-backfill", WorkflowVersionID: wv.ID, Kind: "interval", IntervalSeconds: 3600, Timezone: loc.String(), StartsAt: start, ExcludedDates: []string{localDate}, OverlapPolicy: "allow", MaxConcurrent: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, schedule.ID) })
+	if len(schedule.ExcludedDates) != 1 || schedule.ExcludedDates[0] != localDate {
+		t.Fatalf("excluded dates not persisted: %v", schedule.ExcludedDates)
+	}
+	from, through := start, start.Add(3*time.Hour)
+	result, err := st.BackfillSchedule(ctx, schedule.ID, actor, from, through, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SkippedCalendar != 3 || result.Queued != 0 || result.SkippedOverlap != 0 || result.AlreadyRecorded != 0 {
+		t.Fatalf("unexpected backfill result: %+v", result)
+	}
+	rows, err := st.ListScheduledOccurrences(ctx, schedule.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("materialized rows=%d, want 3", len(rows))
+	}
+	for _, row := range rows {
+		if row.State != "skipped" || row.Reason != "calendar_exception" || row.WorkflowRunID != nil {
+			t.Fatalf("excluded row created execution or wrong state: %+v", row)
+		}
+	}
+	input := ScheduleInput{Name: schedule.Name, WorkflowVersionID: wv.ID, Kind: "interval", IntervalSeconds: 3600, Timezone: loc.String(), StartsAt: start, ExcludedDates: []string{localDate}, OverlapPolicy: "allow", MaxConcurrent: 10}
+	input.ExcludedDates = []string{start.In(loc).AddDate(0, 0, 1).Format("2006-01-02")}
+	updated, err := st.UpdateSchedule(ctx, schedule.ID, actor, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.ExcludedDates) != 1 || updated.ExcludedDates[0] != input.ExcludedDates[0] {
+		t.Fatalf("edited exclusions not returned: %v", updated.ExcludedDates)
+	}
+	rowsAfter, err := st.ListScheduledOccurrences(ctx, schedule.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rowsAfter) != len(rows) {
+		t.Fatalf("editing changed occurrence count: before=%d after=%d", len(rows), len(rowsAfter))
+	}
+	for i := range rows {
+		if rowsAfter[i].ID != rows[i].ID || rowsAfter[i].Reason != "calendar_exception" {
+			t.Fatalf("edit mutated recorded occurrence: before=%+v after=%+v", rows[i], rowsAfter[i])
+		}
+	}
+
+	onceAt := time.Now().UTC().Add(-time.Minute)
+	onceDate := onceAt.In(loc).Format("2006-01-02")
+	once, err := st.CreateSchedule(ctx, ScheduleInput{Name: "calendar-once", WorkflowVersionID: wv.ID, Kind: "once", Timezone: loc.String(), StartsAt: onceAt, OnceAt: &onceAt, ExcludedDates: []string{onceDate}, OverlapPolicy: "allow", MaxConcurrent: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, once.ID) })
+	if _, err := st.TickSchedules(ctx, time.Now().UTC(), 10); err != nil {
+		t.Fatal(err)
+	}
+	onceRows, err := st.ListScheduledOccurrences(ctx, once.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(onceRows) != 1 || onceRows[0].State != "skipped" || onceRows[0].Reason != "calendar_exception" || onceRows[0].WorkflowRunID != nil {
+		t.Fatalf("one-time exception not materialized safely: %+v", onceRows)
+	}
+}
+
+func TestExcludedSecondIntervalCoalescesDSTDateWithoutConsumingCatchupPostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	disableScheduleTestResidue(t, st, ctx)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("d", 64)
+	script := createPublishedScript(t, st, ctx, "excluded-second-"+integrationSuffix(), image)
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "excluded-second-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Run", ScriptVersionID: script.ID.String()}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wv, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, _ := time.LoadLocation("America/Los_Angeles")
+	start := time.Date(2025, 3, 9, 0, 0, 0, 0, loc)
+	now := time.Date(2025, 3, 10, 7, 0, 1, 0, time.UTC)
+	schedule, err := st.CreateSchedule(ctx, ScheduleInput{Name: "dst-exclusion", WorkflowVersionID: wv.ID, Kind: "interval", IntervalSeconds: 1, Timezone: loc.String(), StartsAt: start, ExcludedDates: []string{"2025-03-09"}, MisfirePolicy: "catch_up", CatchupLimit: 1, OverlapPolicy: "allow", MaxConcurrent: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, schedule.ID) })
+	processed, err := st.TickSchedules(ctx, now, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if processed != 1 {
+		t.Fatalf("excluded date materialized %d rows, want one bounded summary", processed)
+	}
+	rows, err := st.ListScheduledOccurrences(ctx, schedule.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].State != "skipped" || rows[0].Reason != "calendar_exception" || rows[0].CoalescedCount != 82800 || rows[0].WorkflowRunID != nil {
+		t.Fatalf("unexpected DST exception summary: %+v", rows)
+	}
+	processed, err = st.TickSchedules(ctx, now, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if processed != 1 {
+		t.Fatalf("post-exclusion regular occurrence processed %d rows, want one", processed)
+	}
+	rows, err = st.ListScheduledOccurrences(ctx, schedule.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("occurrence count=%d, want exception summary plus regular run", len(rows))
+	}
+	queued := 0
+	for _, row := range rows {
+		if row.State == "queued" && row.WorkflowRunID != nil {
+			queued++
+		}
+	}
+	if queued != 1 {
+		t.Fatalf("calendar skip consumed catchup quota or skipped next date; queued=%d rows=%+v", queued, rows)
+	}
+}
+
 func TestCronRunDataIntervalAcrossDSTPostgres(t *testing.T) {
 	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
 		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")

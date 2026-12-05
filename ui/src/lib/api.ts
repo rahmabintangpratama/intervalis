@@ -187,6 +187,7 @@ export interface ValidationIssue { task_id?: string; field: string; message: str
 export interface ScheduleRecord {
   id: string; name: string; workflow_version_id: string; kind: 'cron' | 'interval' | 'once' | string;
   inputs?: Record<string, unknown>;
+  excluded_dates: string[];
   cron_expression?: string; interval_seconds?: number | null; timezone: string; starts_at: string;
   once_at?: string | null; misfire_policy: 'catch_up' | 'skip' | string; misfire_grace_seconds: number;
   catchup_limit: number; overlap_policy: 'forbid' | 'allow' | string; max_concurrent: number;
@@ -195,6 +196,7 @@ export interface ScheduleRecord {
 export interface ScheduleInput {
   name: string; workflow_version_id: string; kind: 'cron' | 'interval' | 'once';
   inputs?: Record<string, unknown>;
+  excluded_dates: string[];
   cron_expression?: string; interval_seconds?: number; timezone: string; starts_at: string;
   once_at?: string; misfire_policy: 'catch_up' | 'skip'; misfire_grace_seconds: number;
   catchup_limit: number; overlap_policy: 'forbid' | 'allow'; max_concurrent: number;
@@ -213,12 +215,18 @@ export interface SchedulePreviewInput {
   starts_at: string;
   once_at?: string;
   count?: number;
+  excluded_dates?: string[];
+}
+export interface SchedulePreviewItem {
+  occurrence_at: string;
+  excluded: boolean;
+  reason?: 'calendar_exception';
 }
 export interface ScheduledOccurrence {
   id: string; schedule_id: string; occurrence_at: string; state: string;
   workflow_run_id?: string | null; reason?: string; created_at: string;
 }
-export interface BackfillResult { schedule_id: string; from: string; through: string; queued: number; skipped_overlap: number; already_recorded: number }
+export interface BackfillResult { schedule_id: string; from: string; through: string; queued: number; skipped_overlap: number; skipped_calendar: number; already_recorded: number }
 
 export class ApiError extends Error {
   status: number;
@@ -638,8 +646,8 @@ export class IntervalisApi {
     const payload = await this.request<{ items?: ScheduleRevision[] }>('/schedules/' + encodeURIComponent(id) + '/revisions?limit=50');
     return payload.items ?? [];
   }
-  async previewSchedule(input: SchedulePreviewInput): Promise<string[]> {
-    const payload = await this.request<{ items?: string[] }>('/schedules/preview', {
+  async previewSchedule(input: SchedulePreviewInput): Promise<SchedulePreviewItem[]> {
+    const payload = await this.request<{ items?: SchedulePreviewItem[] }>('/schedules/preview', {
       method: 'POST', body: JSON.stringify(input)
     });
     return payload.items ?? [];

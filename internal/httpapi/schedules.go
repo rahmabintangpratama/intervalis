@@ -98,6 +98,7 @@ type schedulePreviewRequest struct {
 	CronExpression  string     `json:"cron_expression"`
 	IntervalSeconds int        `json:"interval_seconds"`
 	Timezone        string     `json:"timezone"`
+	ExcludedDates   []string   `json:"excluded_dates"`
 	StartsAt        time.Time  `json:"starts_at"`
 	OnceAt          *time.Time `json:"once_at"`
 	Count           int        `json:"count"`
@@ -167,11 +168,11 @@ func (s *Server) previewSchedule(w http.ResponseWriter, r *http.Request) {
 	spec := scheduler.Spec{
 		Kind: scheduler.Kind(input.Kind), CronExpression: input.CronExpression,
 		Interval: time.Duration(input.IntervalSeconds) * time.Second,
-		Timezone: input.Timezone, StartsAt: input.StartsAt, OnceAt: input.OnceAt,
+		Timezone: input.Timezone, ExcludedDates: input.ExcludedDates, StartsAt: input.StartsAt, OnceAt: input.OnceAt,
 		MisfirePolicy: scheduler.MisfireCatchUp, CatchupLimit: 3,
 		OverlapPolicy: scheduler.OverlapForbid, MaxConcurrent: 1,
 	}
-	items, err := scheduler.PreviewOccurrences(spec, input.Count)
+	items, err := scheduler.PreviewOccurrencesWithExclusions(spec, input.Count)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return

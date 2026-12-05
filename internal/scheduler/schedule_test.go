@@ -9,6 +9,44 @@ func baseSpec() Spec {
 	return Spec{Kind: KindCron, CronExpression: "30 2 * * *", Timezone: "America/New_York", StartsAt: time.Date(2025, 3, 8, 0, 0, 0, 0, time.UTC), MisfirePolicy: MisfireCatchUp, CatchupLimit: 3, OverlapPolicy: OverlapForbid, MaxConcurrent: 1}
 }
 
+func TestExcludedDatesStrictNormalizationAndLocalCalendar(t *testing.T) {
+	values, err := NormalizeExcludedDates([]string{"2025-03-09", "2025-03-08"})
+	if err != nil || values[0] != "2025-03-08" || values[1] != "2025-03-09" {
+		t.Fatalf("normalized dates=%v err=%v", values, err)
+	}
+	for _, invalid := range [][]string{{"2025-02-29"}, {"2025-2-09"}, {"2025-03-08", "2025-03-08"}} {
+		if _, err := NormalizeExcludedDates(invalid); err == nil {
+			t.Errorf("NormalizeExcludedDates(%v) accepted invalid input", invalid)
+		}
+	}
+	tooMany := make([]string, 367)
+	for i := range tooMany {
+		tooMany[i] = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i).Format("2006-01-02")
+	}
+	if _, err := NormalizeExcludedDates(tooMany); err == nil {
+		t.Fatal("accepted more than 366 dates")
+	}
+	instant := time.Date(2025, 3, 9, 2, 30, 0, 0, time.UTC)
+	excluded, err := IsExcludedDate(instant, "America/Los_Angeles", []string{"2025-03-08"})
+	if err != nil || !excluded {
+		t.Fatalf("UTC instant local date exclusion = %v, %v", excluded, err)
+	}
+}
+
+func TestPreviewOccurrencesIncludesCalendarException(t *testing.T) {
+	spec := baseSpec()
+	spec.CronExpression = "0 9 * * *"
+	spec.StartsAt = time.Date(2025, 3, 7, 0, 0, 0, 0, mustLocation(t, "America/New_York"))
+	spec.ExcludedDates = []string{"2025-03-07"}
+	items, err := PreviewOccurrencesWithExclusions(spec, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || !items[0].Excluded || items[0].Reason != "calendar_exception" || items[1].Excluded {
+		t.Fatalf("unexpected preview: %+v", items)
+	}
+}
+
 func TestCronSkipsNonexistentDSTWallTime(t *testing.T) {
 	spec := baseSpec()
 	got, err := FirstOccurrence(spec)
