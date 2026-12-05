@@ -85,6 +85,7 @@ func (s *Server) Handler() http.Handler {
 	RegisterSecretRoutes(mux, s)
 	RegisterArtifactRoutes(mux, s)
 	RegisterRetentionRoutes(mux, s)
+	RegisterUsageRoutes(mux, s)
 	RegisterResourcePolicyRoutes(mux, s)
 	RegisterRunnerAdminRoutes(mux, s)
 	mux.Handle("GET /api/v1/system/resources", s.public(http.HandlerFunc(s.getResourceStatus)))

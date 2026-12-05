@@ -57,6 +57,24 @@ export interface RetentionPreview {
   terminal_attempts: number; terminal_workflow_runs: number; terminal_workflow_tasks: number;
   scheduled_occurrences: number; artifacts: number; artifact_bytes: number;
 }
+
+export interface UsageReport {
+  as_of: string;
+  window: '24h' | '7d' | '30d';
+  attempts: {
+    total: number;
+    queued: number;
+    running: number;
+    cancel_requested: number;
+    succeeded: number;
+    failed: number;
+    timed_out: number;
+    cancelled: number;
+    unknown: number;
+  };
+  completed: { count: number; execution_seconds: number };
+  artifacts: { count: number; bytes: number };
+}
 export interface RunnerResourceStatus {
   runner_id: string; profile: string; telemetry: string; wait_reason: string;
   effective_memory_free_bytes: number; effective_cpu_cores: number; updated_at: string;
@@ -394,6 +412,10 @@ export class IntervalisApi {
 
   previewRetention(): Promise<RetentionPreview> {
     return this.request('/system/retention/preview', { method: 'POST', body: '{}' });
+  }
+
+  getUsage(window: UsageReport['window']): Promise<UsageReport> {
+    return this.request('/system/usage?window=' + encodeURIComponent(window));
   }
 
   async listRunners(): Promise<RunnerRegistry> {

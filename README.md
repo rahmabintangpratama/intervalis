@@ -119,6 +119,8 @@ Run `deployments/test-restore-empty-guard.sh` to verify the restore database gua
 
 `INTERVALIS_ALLOWED_IMAGES` must use verified digest-pinned references by default. Mutable tags are rejected. Set `DEV_ALLOW_MUTABLE_IMAGES=true` only in disposable development; never carry that flag into an operational installation. The Runner uses the configured allowlist and does not accept image pull credentials from the browser.
 
+Instance administrators can open **Administration → Usage** for 24-hour, 7-day, or 30-day attempt counts by state and known-terminal execution duration. The same report shows the count and metadata bytes of artifacts still retained across the instance; it does not measure host disk occupancy. Unknown outcomes are excluded from measured runtime. Usage is available at `GET /api/v1/system/usage` and requires an administrator session.
+
 The Runner needs `/var/run/docker.sock` to create task containers. Access to a rootful Docker socket is effectively host-administrative. Task containers do not receive the socket or control-plane database credentials. Use this configuration only for trusted operator workloads; use a dedicated runner host for higher-risk code. Lease expiry does not trigger automatic replay: Runner reconciles labeled containers against Core ownership and preserves uncertain execution as `unknown`.
 
 ## Existing PostgreSQL
