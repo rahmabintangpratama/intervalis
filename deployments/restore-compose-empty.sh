@@ -83,7 +83,7 @@ docker run --rm --network none --entrypoint sh \
   --mount "type=volume,source=$artifact_volume,target=/data" \
   "$postgres_image" -eu -c "chown $core_uid:$core_gid /data; chmod 0700 /data; for path in /data/*; do [ -f \"\$path\" ] || continue; chown $core_uid:$core_gid \"\$path\"; chmod 0600 \"\$path\"; done"
 
-cat "$bundle/database.dump" | docker compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore --exit-on-error --no-owner --role=intervalis -h 127.0.0.1 -U postgres -d intervalis'
+cat "$bundle/database.dump" | docker compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore --exit-on-error --single-transaction --no-owner --no-acl --role=intervalis -h 127.0.0.1 -U postgres -d intervalis'
 
 docker compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d intervalis -AtF " " -c "SELECT id::text,sha256,size_bytes FROM execution_artifacts ORDER BY id"' > "$expected_artifacts"
 LC_ALL=C sort "$expected_artifacts" -o "$expected_artifacts"
