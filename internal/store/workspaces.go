@@ -1,0 +1,230 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+var ErrWorkspaceAccess = errors.New("workspace access denied")
+var ErrLastWorkspaceOwner = errors.New("cannot remove or demote the last workspace owner")
+var ErrInvalidWorkspaceName = errors.New("workspace name must contain between 1 and 120 characters")
+
+type Workspace struct {
+	ID        uuid.UUID `json:"id"`
+	Name      string    `json:"name"`
+	Role      string    `json:"role"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type WorkspaceMember struct {
+	UserID    uuid.UUID `json:"user_id"`
+	Email     string    `json:"email"`
+	Role      string    `json:"role"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type workspaceScopeKey struct{}
+
+func WithWorkspace(ctx context.Context, workspace Workspace) context.Context {
+	return context.WithValue(ctx, workspaceScopeKey{}, workspace)
+}
+
+func WorkspaceFromContext(ctx context.Context) (Workspace, bool) {
+	workspace, ok := ctx.Value(workspaceScopeKey{}).(Workspace)
+	return workspace, ok && workspace.ID != uuid.Nil
+}
+
+func workspaceID(ctx context.Context) (uuid.UUID, bool) {
+	workspace, ok := WorkspaceFromContext(ctx)
+	return workspace.ID, ok
+}
+
+func resolveWorkspaceID(ctx context.Context, tx pgx.Tx) (uuid.UUID, error) {
+	if workspace, scoped := workspaceID(ctx); scoped {
+		return workspace, nil
+	}
+	var workspace uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE slug='default'`).Scan(&workspace)
+	return workspace, err
+}
+
+func validWorkspaceRole(role string) bool {
+	return role == "owner" || role == "editor" || role == "viewer"
+}
+
+func (s *Store) ListWorkspaces(ctx context.Context, userID uuid.UUID, instanceAdmin bool) ([]Workspace, error) {
+	query := `SELECT w.id,w.name,CASE WHEN $2 THEN 'owner' ELSE m.role END,w.created_at FROM workspaces w
+		LEFT JOIN workspace_memberships m ON m.workspace_id=w.id AND m.user_id=$1`
+	if !instanceAdmin {
+		query += ` WHERE m.user_id IS NOT NULL`
+	}
+	query += ` ORDER BY lower(w.name),w.id`
+	rows, err := s.Pool.Query(ctx, query, userID, instanceAdmin)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]Workspace, 0)
+	for rows.Next() {
+		var item Workspace
+		if err := rows.Scan(&item.ID, &item.Name, &item.Role, &item.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) WorkspaceAccess(ctx context.Context, workspaceID, userID uuid.UUID, instanceAdmin bool) (Workspace, error) {
+	var item Workspace
+	err := s.Pool.QueryRow(ctx, `SELECT w.id,w.name,CASE WHEN $3 THEN 'owner' ELSE m.role END,w.created_at
+		FROM workspaces w LEFT JOIN workspace_memberships m ON m.workspace_id=w.id AND m.user_id=$2
+		WHERE w.id=$1 AND (m.user_id IS NOT NULL OR $3)`, workspaceID, userID, instanceAdmin).
+		Scan(&item.ID, &item.Name, &item.Role, &item.CreatedAt)
+	if err != nil {
+		return Workspace{}, err
+	}
+	return item, nil
+}
+
+func (s *Store) CreateWorkspace(ctx context.Context, actor uuid.UUID, name string) (Workspace, error) {
+	name = strings.TrimSpace(name)
+	if len(name) < 1 || len(name) > 120 {
+		return Workspace{}, ErrInvalidWorkspaceName
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Workspace{}, err
+	}
+	defer tx.Rollback(ctx)
+	var item Workspace
+	slug := "workspace-" + uuid.NewString()
+	err = tx.QueryRow(ctx, `INSERT INTO workspaces(name,slug,created_by_user_id) VALUES($1,$2,$3) RETURNING id,name,'owner',created_at`, name, slug, actor).
+		Scan(&item.ID, &item.Name, &item.Role, &item.CreatedAt)
+	if err != nil {
+		return Workspace{}, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO workspace_memberships(workspace_id,user_id,role) VALUES($1,$2,'owner')`, item.ID, actor); err != nil {
+		return Workspace{}, err
+	}
+	ctx = WithWorkspace(ctx, item)
+	if err := insertAudit(ctx, tx, actor, "workspace.created", "workspace", item.ID.String(), map[string]string{"name": item.Name}); err != nil {
+		return Workspace{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Workspace{}, err
+	}
+	return item, nil
+}
+
+func (s *Store) ListWorkspaceMembers(ctx context.Context, workspaceID, actor uuid.UUID, instanceAdmin bool) ([]WorkspaceMember, error) {
+	if !instanceAdmin {
+		var role string
+		if err := s.Pool.QueryRow(ctx, `SELECT role FROM workspace_memberships WHERE workspace_id=$1 AND user_id=$2`, workspaceID, actor).Scan(&role); err != nil {
+			return nil, ErrWorkspaceAccess
+		}
+		if role != "owner" {
+			return nil, ErrWorkspaceAccess
+		}
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT m.user_id,u.email,m.role,m.created_at FROM workspace_memberships m
+		JOIN intervalis_users u ON u.id=m.user_id WHERE m.workspace_id=$1 ORDER BY lower(u.email),u.id`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]WorkspaceMember, 0)
+	for rows.Next() {
+		var item WorkspaceMember
+		if err := rows.Scan(&item.UserID, &item.Email, &item.Role, &item.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) FindActiveUserIDByEmail(ctx context.Context, email string) (uuid.UUID, error) {
+	var userID uuid.UUID
+	err := s.Pool.QueryRow(ctx, `SELECT id FROM intervalis_users WHERE lower(email)=lower(btrim($1)) AND is_active`, email).Scan(&userID)
+	return userID, err
+}
+
+func (s *Store) SetWorkspaceMember(ctx context.Context, workspaceID, actor, target uuid.UUID, role *string, remove, instanceAdmin bool) error {
+	if role != nil && !validWorkspaceRole(*role) {
+		return errors.New("invalid workspace role")
+	}
+	if role == nil && !remove {
+		return errors.New("membership change is empty")
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(721490384110)`); err != nil {
+		return err
+	}
+	if !instanceAdmin {
+		var actorRole string
+		if err := tx.QueryRow(ctx, `SELECT role FROM workspace_memberships WHERE workspace_id=$1 AND user_id=$2 FOR UPDATE`, workspaceID, actor).Scan(&actorRole); err != nil || actorRole != "owner" {
+			return ErrWorkspaceAccess
+		}
+	}
+	var targetActive bool
+	if err := tx.QueryRow(ctx, `SELECT is_active FROM intervalis_users WHERE id=$1`, target).Scan(&targetActive); err != nil {
+		return err
+	}
+	if !targetActive && !remove {
+		return errors.New("inactive users cannot be added to a workspace")
+	}
+	var currentRole string
+	err = tx.QueryRow(ctx, `SELECT role FROM workspace_memberships WHERE workspace_id=$1 AND user_id=$2 FOR UPDATE`, workspaceID, target).Scan(&currentRole)
+	if remove {
+		if err != nil {
+			return err
+		}
+		if currentRole == "owner" {
+			var otherOwners int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM workspace_memberships WHERE workspace_id=$1 AND role='owner' AND user_id<>$2`, workspaceID, target).Scan(&otherOwners); err != nil {
+				return err
+			}
+			if otherOwners == 0 {
+				return ErrLastWorkspaceOwner
+			}
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM workspace_memberships WHERE workspace_id=$1 AND user_id=$2`, workspaceID, target); err != nil {
+			return err
+		}
+	} else if errors.Is(err, pgx.ErrNoRows) {
+		if _, err := tx.Exec(ctx, `INSERT INTO workspace_memberships(workspace_id,user_id,role) VALUES($1,$2,$3)`, workspaceID, target, *role); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else {
+		if currentRole == "owner" && *role != "owner" {
+			var otherOwners int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM workspace_memberships WHERE workspace_id=$1 AND role='owner' AND user_id<>$2`, workspaceID, target).Scan(&otherOwners); err != nil {
+				return err
+			}
+			if otherOwners == 0 {
+				return ErrLastWorkspaceOwner
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workspace_memberships SET role=$3,updated_at=clock_timestamp() WHERE workspace_id=$1 AND user_id=$2`, workspaceID, target, *role); err != nil {
+			return err
+		}
+	}
+	workspaceCtx := WithWorkspace(ctx, Workspace{ID: workspaceID})
+	action, details := "workspace.member_updated", map[string]any{"user_id": target, "role": role, "removed": remove}
+	if err := insertAudit(workspaceCtx, tx, actor, action, "workspace_member", target.String(), details); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}

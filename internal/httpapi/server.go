@@ -54,15 +54,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/login", s.authLogin)
 	mux.Handle("POST /api/v1/auth/logout", s.public(http.HandlerFunc(s.authLogout)))
 	mux.Handle("GET /api/v1/auth/me", s.public(http.HandlerFunc(s.authMe)))
+	RegisterWorkspaceRoutes(mux, s)
 	mux.Handle("GET /api/v1/users", s.public(s.adminOnly(http.HandlerFunc(s.listUsers))))
 	mux.Handle("POST /api/v1/users", s.public(s.adminOnly(http.HandlerFunc(s.createUser))))
 	mux.Handle("PATCH /api/v1/users/{id}", s.public(s.adminOnly(http.HandlerFunc(s.updateUser))))
 	mux.Handle("GET /api/v1/audit-events", s.public(s.adminOnly(http.HandlerFunc(s.listAuditEvents))))
-	mux.Handle("POST /api/v1/runs", s.public(s.operatorOnly(http.HandlerFunc(s.createRun))))
-	mux.Handle("POST /api/v1/runs/{id}/cancel", s.public(s.operatorOnly(http.HandlerFunc(s.cancelRun))))
+	mux.Handle("GET /api/v1/workspace/audit-events", s.workspaceSelected(http.HandlerFunc(s.listWorkspaceAuditEvents)))
+	mux.Handle("POST /api/v1/runs", s.workspaceEditor(http.HandlerFunc(s.createRun)))
+	mux.Handle("POST /api/v1/runs/{id}/cancel", s.workspaceEditor(http.HandlerFunc(s.cancelRun)))
 	mux.Handle("GET /api/v1/runtime-images", s.public(http.HandlerFunc(s.runtimeImages)))
-	mux.Handle("GET /api/v1/runs", s.public(http.HandlerFunc(s.listRuns)))
-	mux.Handle("GET /api/v1/runs/{id}", s.public(http.HandlerFunc(s.getRun)))
+	mux.Handle("GET /api/v1/runs", s.workspaceSelected(http.HandlerFunc(s.listRuns)))
+	mux.Handle("GET /api/v1/runs/{id}", s.workspaceSelected(http.HandlerFunc(s.getRun)))
 	RegisterWorkflowRoutes(mux, s)
 	RegisterWorkflowRunRoutes(mux, s)
 	RegisterScheduleRoutes(mux, s)
@@ -157,6 +159,44 @@ func (s *Server) operatorOnly(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) workspaceSelected(next http.Handler) http.Handler {
+	return s.public(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, ok := currentUser(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		workspaceID, err := uuid.Parse(r.Header.Get("X-Intervalis-Workspace-ID"))
+		if err != nil {
+			writeError(w, http.StatusPreconditionRequired, "select a workspace")
+			return
+		}
+		ctx, cancel := httpTimeout(r, 3*time.Second)
+		defer cancel()
+		workspace, err := s.Store.WorkspaceAccess(ctx, workspaceID, user.ID, user.Role == "admin")
+		if store.IsNoRows(err) {
+			writeError(w, http.StatusNotFound, "workspace not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "could not validate workspace access")
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(store.WithWorkspace(r.Context(), workspace)))
+	}))
+}
+
+func (s *Server) workspaceEditor(next http.Handler) http.Handler {
+	return s.workspaceSelected(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		workspace, ok := store.WorkspaceFromContext(r.Context())
+		if !ok || (workspace.Role != "owner" && workspace.Role != "editor") {
+			writeError(w, http.StatusForbidden, "workspace editor permission required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
 }
 
 func (s *Server) adminOnly(next http.Handler) http.Handler {

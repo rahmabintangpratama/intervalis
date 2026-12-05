@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ApiError, IntervalisApi, type ResourceStatus, type RunRecord, type SessionUser } from './lib/api';
+  import { ApiError, IntervalisApi, type ResourceStatus, type RunRecord, type SessionUser, type WorkspaceRecord } from './lib/api';
   import { elapsed, logText, stateLabel, timeLabel } from './lib/format';
   import Definitions from './Definitions.svelte';
   import Schedules from './Schedules.svelte';
   import Users from './Users.svelte';
+  import WorkspaceMembers from './WorkspaceMembers.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './lib/Icon.svelte';
 
@@ -20,6 +21,15 @@
   let authPasswordConfirm = '';
   let authError = '';
   let authSaving = false;
+  let workspaces: WorkspaceRecord[] = [];
+  let selectedWorkspaceID = '';
+  let workspaceLoading = false;
+  let workspaceError = '';
+  let workspaceCreateOpen = false;
+  let workspaceMembersOpen = false;
+  let workspaceName = '';
+  let workspaceSaving = false;
+  let workspaceRevision = 0;
   let isDark = false;
   let runs: RunRecord[] = [];
   let resourceStatus: ResourceStatus | null = null;
@@ -48,7 +58,8 @@
 
   $: runId = path.startsWith('/runs/') && path !== '/runs/new' ? decodeURIComponent(path.slice(6)) : '';
   $: activeView = path.startsWith('/admin/users') ? 'users' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
-  $: canOperate = identity?.role === 'admin' || identity?.role === 'operator';
+  $: activeWorkspaceRole = workspaces.find((item) => item.id === selectedWorkspaceID)?.role ?? '';
+  $: canOperate = activeWorkspaceRole === 'owner' || activeWorkspaceRole === 'editor';
   $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : activeView === 'users' ? 'Users and access' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
   onMount(() => {
     isDark = localStorage.getItem('intervalis-theme') === 'dark';
@@ -83,6 +94,7 @@
         identity = await api.getCurrentUser();
         authState = 'authenticated';
         authRevision += 1;
+        await loadWorkspaces();
         await refreshRuntimeImages();
         await loadCurrentRoute();
       } catch (value) {
@@ -103,6 +115,11 @@
     detailError = '';
     const current = window.location.pathname.replace(/\/$/, '') || '/runs';
     path = current;
+    if (!selectedWorkspaceID) {
+      selectedRun = null;
+      runs = [];
+      return;
+    }
     if (current.startsWith('/runs/') && current !== '/runs/new') await loadRun(decodeURIComponent(current.slice(6)));
     else if (current === '/runs') await refreshRuns();
     else selectedRun = null;
@@ -122,6 +139,7 @@
   }
 
   function navigate(next: string) {
+    if (!selectedWorkspaceID) return;
     if (next !== path) history.pushState({}, '', next);
     path = next;
     mobileMenuOpen = false;
@@ -131,6 +149,66 @@
     if (next === '/runs') void refreshRuns();
     else if (next.startsWith('/runs/') && next !== '/runs/new') void loadRun(decodeURIComponent(next.slice(6)));
     else selectedRun = null;
+  }
+
+  async function loadWorkspaces() {
+    workspaceLoading = true;
+    workspaceError = '';
+    try {
+      workspaces = await api.listWorkspaces();
+      const storedID = typeof localStorage !== 'undefined' ? localStorage.getItem('intervalis-workspace-id') : null;
+      const selected = workspaces.find((item) => item.id === storedID) ?? workspaces[0];
+      selectedWorkspaceID = selected?.id ?? '';
+      api.setSelectedWorkspace(selectedWorkspaceID || null);
+      workspaceRevision += 1;
+    } catch (value) {
+      workspaces = [];
+      selectedWorkspaceID = '';
+      api.setSelectedWorkspace(null);
+      workspaceError = errorMessage(value);
+      if (value instanceof ApiError && value.status === 401) expireSession();
+    } finally { workspaceLoading = false; }
+  }
+
+  async function selectWorkspace(event: Event) {
+    const id = (event.currentTarget as HTMLSelectElement).value;
+    if (!workspaces.some((item) => item.id === id) || id === selectedWorkspaceID) return;
+    selectedWorkspaceID = id;
+    workspaceMembersOpen = false;
+    api.setSelectedWorkspace(id);
+    workspaceRevision += 1;
+    runs = [];
+    selectedRun = null;
+    resourceStatus = null;
+    resourceStatusError = '';
+    await loadCurrentRoute();
+  }
+
+  async function createWorkspace(event: SubmitEvent) {
+    event.preventDefault();
+    if (workspaceSaving) return;
+    const name = workspaceName.trim();
+    if (!name || name.length > 120) {
+      workspaceError = 'Workspace name must contain 1 to 120 characters.';
+      return;
+    }
+    workspaceSaving = true;
+    workspaceError = '';
+    try {
+      const workspace = await api.createWorkspace(name);
+      workspaces = [...workspaces, workspace].sort((left, right) => left.name.localeCompare(right.name));
+      workspaceName = '';
+      workspaceCreateOpen = false;
+      selectedWorkspaceID = workspace.id;
+      api.setSelectedWorkspace(workspace.id);
+      workspaceRevision += 1;
+      runs = [];
+      selectedRun = null;
+      await loadCurrentRoute();
+    } catch (value) {
+      workspaceError = errorMessage(value);
+      if (value instanceof ApiError && value.status === 401) expireSession();
+    } finally { workspaceSaving = false; }
   }
 
   function follow(event: MouseEvent, destination: string) {
@@ -271,6 +349,7 @@
       identity = await api.getCurrentUser();
       authState = 'authenticated';
       authRevision += 1;
+      await loadWorkspaces();
       authPassword = '';
       authPasswordConfirm = '';
       setupToken = '';
@@ -292,6 +371,9 @@
       authRevision += 1;
       runs = [];
       selectedRun = null;
+      workspaces = [];
+      selectedWorkspaceID = '';
+      api.setSelectedWorkspace(null);
       path = '/runs';
       history.replaceState({}, '', '/runs');
       authError = '';
@@ -349,8 +431,9 @@
       <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Intervalis</span>
     </a>
     <div class="workspace-select">
-      <label for="workspace">Instance</label>
-      <div class="workspace-value">Shared instance</div>
+      <span class="workspace-label">Workspace</span>
+      <div class="workspace-value">{workspaces.find((item) => item.id === selectedWorkspaceID)?.name ?? (workspaceLoading ? 'Loading workspaces…' : 'No workspace selected')}</div>
+      {#if workspaces.find((item) => item.id === selectedWorkspaceID)}<small>{workspaces.find((item) => item.id === selectedWorkspaceID)?.role} access</small>{/if}
     </div>
     <nav class="primary-nav">
       <p class="nav-group-label">Execution</p>
@@ -371,8 +454,11 @@
 
   <div class="main-column">
     <header class="topbar">
-      <div class="breadcrumbs"><span>Shared instance</span><span aria-hidden="true">/</span><strong>{title}</strong></div>
+      <div class="breadcrumbs"><span>{workspaces.find((item) => item.id === selectedWorkspaceID)?.name ?? 'Workspace'}</span><span aria-hidden="true">/</span><strong>{title}</strong></div>
       <div class="top-actions">
+        {#if !workspaceLoading && workspaces.length}<div class="workspace-switcher select-control-wrap"><label class="sr-only" for="workspace">Current workspace</label><select id="workspace" class="text-input select-control" value={selectedWorkspaceID} onchange={selectWorkspace} aria-label="Select workspace">{#each workspaces as workspace (workspace.id)}<option value={workspace.id}>{workspace.name} · {workspace.role}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{/if}
+        {#if activeWorkspaceRole === 'owner'}<button class="button quiet compact workspace-manage-toggle" onclick={() => { workspaceMembersOpen = !workspaceMembersOpen; mobileMenuOpen = false; }}>Members</button>{/if}
+        <button class="button quiet compact workspace-create-toggle" onclick={() => { workspaceCreateOpen = !workspaceCreateOpen; workspaceError = ''; }}>New workspace</button>
         <span class="system-health"><span class:connected={coreReachable === true}></span>{coreReachable === null ? 'Core status unknown' : coreReachable ? 'Core reachable' : 'Core unavailable'}</span>
         <span class="session-email">{identity?.email}</span><button class="button quiet compact" onclick={signOut}>Sign out</button>
         <button class="icon-button theme-toggle" onclick={toggleTheme} aria-label={isDark ? 'Use light theme' : 'Use dark theme'}><Icon name={isDark ? 'sun' : 'moon'} size="sm" /></button>
@@ -381,6 +467,9 @@
     </header>
     {#if mobileMenuOpen}
       <nav class="mobile-menu" aria-label="Mobile navigation">
+        {#if workspaces.length}<label class="mobile-workspace-label" for="mobile-workspace">Workspace</label><select id="mobile-workspace" class="text-input select-control" value={selectedWorkspaceID} onchange={selectWorkspace}>{#each workspaces as workspace (workspace.id)}<option value={workspace.id}>{workspace.name} · {workspace.role}</option>{/each}</select>{/if}
+        {#if activeWorkspaceRole === 'owner'}<button onclick={() => { mobileMenuOpen = false; workspaceMembersOpen = !workspaceMembersOpen; }}>Manage members</button>{/if}
+        <button onclick={() => { mobileMenuOpen = false; workspaceCreateOpen = true; workspaceError = ''; }}>New workspace</button>
         <a href="/runs" onclick={(event) => follow(event, '/runs')}>Runs</a>
         {#if canOperate}<a href="/runs/new" onclick={(event) => follow(event, '/runs/new')}>New execution</a>{/if}
         <a href="/workflows" onclick={(event) => follow(event, '/workflows')}>Workflows</a>
@@ -392,7 +481,16 @@
       </nav>
     {/if}
 
-    <main id="main-content" class="page-content">
+    {#key workspaceRevision}<main id="main-content" class="page-content">
+      {#if workspaceLoading}
+        <div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading workspaces</span></div>
+      {:else if workspaceError && !workspaces.length}
+        <section class="feedback error-panel" role="alert"><div><h2>Workspace access is unavailable</h2><p>{workspaceError}</p></div><button class="button quiet" onclick={() => void loadWorkspaces()}>Try again</button></section>
+      {:else}
+        {#if !selectedWorkspaceID}<section class="workspace-empty" aria-labelledby="workspace-empty-title"><p class="eyebrow">Workspace access</p><h1 id="workspace-empty-title">No workspace membership</h1><p>Your account is not currently a member of a workspace. Create one to begin, or ask an instance administrator to grant membership.</p><button class="button primary" onclick={() => { workspaceCreateOpen = true; workspaceError = ''; }}>Create workspace</button></section>{/if}
+        {#if workspaceMembersOpen && selectedWorkspaceID && activeWorkspaceRole === 'owner'}<WorkspaceMembers {api} workspaceID={selectedWorkspaceID} onConnect={expireSession} onClose={() => workspaceMembersOpen = false} />{/if}
+        {#if workspaceCreateOpen}<form class="workspace-create-panel" onsubmit={createWorkspace}><div><label for="workspace-name">New workspace name</label><input id="workspace-name" class="text-input" bind:value={workspaceName} maxlength="120" required /><small>You will be added as its owner.</small></div><div class="workspace-create-actions"><button type="button" class="button quiet" onclick={() => { workspaceCreateOpen = false; workspaceName = ''; }}>Dismiss</button><button type="submit" class="button primary" disabled={workspaceSaving}>{workspaceSaving ? 'Creating…' : 'Create workspace'}</button></div>{#if workspaceError}<p role="alert" class="form-error">{workspaceError}</p>{/if}</form>{/if}
+        {#if selectedWorkspaceID}
       {#if activeView === 'users' && identity?.role === 'admin'}
         <Users {api} {identity} onConnect={expireSession} />
       {:else if activeView === 'users'}
@@ -502,8 +600,10 @@
         {:else if detailError}
           <section class="feedback error-panel" role="alert"><Icon className="feedback-icon" name="alert-triangle" size="sm" /><div><h2>Execution could not be loaded</h2><p>{detailError}</p><p class="hint">Core API: <code>GET /api/v1/runs/&#123;id&#125;</code></p></div><button class="button quiet" onclick={() => loadRun(runId)}>Try again</button></section>
         {:else}<div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading execution</span></div>{/if}
+        {/if}
       {/if}
-    </main>
+      {/if}
+    </main>{/key}
   </div>
 
   <nav class="mobile-tabs" aria-label="Quick navigation">
@@ -528,3 +628,32 @@
   />
 </div>
 {/if}
+
+<style>
+  :global(.workspace-select small) { color: var(--muted); padding-left: 3px; font-size: 10px; }
+  :global(.workspace-label) { color: var(--muted); font-size: 11px; padding-left: 3px; }
+  :global(.workspace-switcher) { width: min(250px, 28vw); min-width: 120px; }
+  :global(.workspace-switcher .select-control) { width: 100%; min-width: 0; height: 34px; font-size: 11px; }
+  :global(.workspace-create-toggle) { min-height: 32px; }
+  :global(.workspace-create-panel) { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 14px; margin-bottom: 18px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 14px; }
+  :global(.workspace-create-panel > div:first-child) { display: grid; min-width: min(100%, 280px); gap: 6px; }
+  :global(.workspace-create-panel label) { font-size: 12px; font-weight: 550; }
+  :global(.workspace-create-panel small) { color: var(--muted); font-size: 11px; }
+  :global(.workspace-create-actions) { display: flex; gap: 8px; }
+  :global(.workspace-create-panel > .form-error) { flex-basis: 100%; margin: 0; }
+  :global(.workspace-empty) { display: grid; justify-items: start; gap: 12px; max-width: 620px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 22px; }
+  :global(.workspace-empty h1) { margin: 0; font-size: 21px; font-weight: 620; }
+  :global(.workspace-empty p:not(.eyebrow)) { max-width: 540px; margin: 0; color: var(--muted); line-height: 1.5; }
+  :global(.mobile-workspace-label) { padding: 8px 10px 0; color: var(--muted); font-size: 11px; }
+  @media (max-width: 820px) {
+    :global(.workspace-switcher) { width: min(190px, 38vw); }
+    :global(.workspace-switcher .select-control) { height: 36px; }
+    :global(.workspace-create-toggle) { display: none; }
+  }
+  @media (max-width: 560px) {
+    :global(.workspace-switcher) { width: min(160px, 40vw); min-width: 100px; }
+    :global(.workspace-switcher .select-control) { padding-right: 28px; }
+    :global(.workspace-create-panel) { align-items: stretch; flex-direction: column; }
+    :global(.workspace-create-actions .button) { flex: 1; }
+  }
+</style>

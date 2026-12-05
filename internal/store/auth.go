@@ -52,6 +52,10 @@ func (s *Store) CreateInitialAdmin(ctx context.Context, email, passwordHash, tok
 		Scan(&user.ID, &user.Email, &user.Role); err != nil {
 		return AuthUser{}, err
 	}
+	if _, err = tx.Exec(ctx, `INSERT INTO workspace_memberships(workspace_id,user_id,role)
+		SELECT id,$1,'owner' FROM workspaces WHERE slug='default'`, user.ID); err != nil {
+		return AuthUser{}, err
+	}
 	if err = insertAudit(ctx, tx, user.ID, "auth.initial_admin_created", "user", user.ID.String(), map[string]string{"email": user.Email}); err != nil {
 		return AuthUser{}, err
 	}

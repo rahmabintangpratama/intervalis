@@ -73,8 +73,15 @@ func (s *Store) StartWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 	defer tx.Rollback(ctx)
 
 	var workflowID uuid.UUID
+	var workspace uuid.UUID
 	var definitionJSON []byte
-	err = tx.QueryRow(ctx, `SELECT workflow_id,definition FROM workflow_versions WHERE id=$1 AND published_at IS NOT NULL FOR SHARE`, workflowVersionID).Scan(&workflowID, &definitionJSON)
+	query := `SELECT d.id,v.definition,d.workspace_id FROM workflow_versions v JOIN workflow_definitions d ON d.id=v.workflow_id WHERE v.id=$1 AND v.published_at IS NOT NULL`
+	args := []any{workflowVersionID}
+	if selected, scoped := workspaceID(ctx); scoped {
+		query += ` AND d.workspace_id=$2`
+		args = append(args, selected)
+	}
+	err = tx.QueryRow(ctx, query+` FOR SHARE OF v`, args...).Scan(&workflowID, &definitionJSON, &workspace)
 	if err != nil {
 		return WorkflowRun{}, err
 	}
@@ -104,7 +111,11 @@ func (s *Store) StartWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 		}
 	}
 	var publishedVersions int
-	err = tx.QueryRow(ctx, `SELECT count(*) FROM script_versions WHERE id=ANY($1::uuid[]) AND published_at IS NOT NULL`, versionIDs).Scan(&publishedVersions)
+	if selected, scoped := workspaceID(ctx); scoped {
+		err = tx.QueryRow(ctx, `SELECT count(*) FROM script_versions sv JOIN script_definitions sd ON sd.id=sv.script_id WHERE sv.id=ANY($1::uuid[]) AND sv.published_at IS NOT NULL AND sd.workspace_id=$2`, versionIDs, selected).Scan(&publishedVersions)
+	} else {
+		err = tx.QueryRow(ctx, `SELECT count(*) FROM script_versions WHERE id=ANY($1::uuid[]) AND published_at IS NOT NULL`, versionIDs).Scan(&publishedVersions)
+	}
 	if err != nil {
 		return WorkflowRun{}, err
 	}
@@ -116,8 +127,8 @@ func (s *Store) StartWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 	result.WorkflowVersionID = workflowVersionID
 	result.State = "queued"
 	result.InputSnapshot = json.RawMessage(`{}`)
-	err = tx.QueryRow(ctx, `INSERT INTO workflow_runs(workflow_version_id,state,input_snapshot) VALUES($1,'queued','{}'::jsonb)
-		RETURNING id,state,input_snapshot,created_at,started_at,finished_at,error`, workflowVersionID).Scan(&result.ID, &result.State, &result.InputSnapshot, &result.CreatedAt, &result.StartedAt, &result.FinishedAt, &result.Error)
+	err = tx.QueryRow(ctx, `INSERT INTO workflow_runs(workspace_id,workflow_version_id,state,input_snapshot) VALUES($1,$2,'queued','{}'::jsonb)
+		RETURNING id,state,input_snapshot,created_at,started_at,finished_at,error`, workspace, workflowVersionID).Scan(&result.ID, &result.State, &result.InputSnapshot, &result.CreatedAt, &result.StartedAt, &result.FinishedAt, &result.Error)
 	if err != nil {
 		return WorkflowRun{}, err
 	}
@@ -143,10 +154,10 @@ func (s *Store) StartWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 			state = "queued"
 		}
 		var taskRun WorkflowTaskRun
-		err = tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,timeout_seconds,state)
-			VALUES($1,$2,$3,$4,$5,'{}'::jsonb,$6,$7)
+		err = tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workspace_id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,timeout_seconds,state)
+			VALUES($1,$2,$3,$4,$5,$6,'{}'::jsonb,$7,$8)
 			RETURNING id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,timeout_seconds,state,created_at,started_at,finished_at,exit_code,logs,error`,
-			result.ID, task.ID, task.Name, versionID, dependencies, workflowTaskTimeoutSeconds, state).
+			workspace, result.ID, task.ID, task.Name, versionID, dependencies, workflowTaskTimeoutSeconds, state).
 			Scan(&taskRun.ID, &taskRun.WorkflowRunID, &taskRun.TaskKey, &taskRun.TaskName, &taskRun.ScriptVersionID, &taskRun.DependsOn, &taskRun.InputSnapshot, &taskRun.TimeoutSeconds, &taskRun.State, &taskRun.CreatedAt, &taskRun.StartedAt, &taskRun.FinishedAt, &taskRun.ExitCode, &taskRun.Logs, &taskRun.Error)
 		if err != nil {
 			return WorkflowRun{}, err
@@ -154,8 +165,8 @@ func (s *Store) StartWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 		result.Tasks = append(result.Tasks, taskRun)
 		if state == "queued" {
 			var attemptID uuid.UUID
-			if err := tx.QueryRow(ctx, `INSERT INTO execution_attempts(image,script,timeout_seconds,state,workflow_task_run_id)
-				VALUES('', '', $2, 'queued', $1) RETURNING id`, taskRun.ID, workflowTaskTimeoutSeconds).Scan(&attemptID); err != nil {
+			if err := tx.QueryRow(ctx, `INSERT INTO execution_attempts(workspace_id,image,script,timeout_seconds,state,workflow_task_run_id)
+				VALUES($1,'', '', $3, 'queued', $2) RETURNING id`, workspace, taskRun.ID, workflowTaskTimeoutSeconds).Scan(&attemptID); err != nil {
 				return WorkflowRun{}, err
 			}
 			taskRun.ExecutionAttemptID = &attemptID
@@ -170,8 +181,12 @@ func (s *Store) StartWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 
 func (s *Store) GetWorkflowRun(ctx context.Context, id uuid.UUID) (WorkflowRun, error) {
 	var result WorkflowRun
-	err := s.Pool.QueryRow(ctx, `SELECT id,workflow_version_id,state,input_snapshot,created_at,started_at,finished_at,error FROM workflow_runs WHERE id=$1`, id).
-		Scan(&result.ID, &result.WorkflowVersionID, &result.State, &result.InputSnapshot, &result.CreatedAt, &result.StartedAt, &result.FinishedAt, &result.Error)
+	query, args := `SELECT id,workflow_version_id,state,input_snapshot,created_at,started_at,finished_at,error FROM workflow_runs WHERE id=$1`, []any{id}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		query += ` AND workspace_id=$2`
+		args = append(args, workspace)
+	}
+	err := s.Pool.QueryRow(ctx, query, args...).Scan(&result.ID, &result.WorkflowVersionID, &result.State, &result.InputSnapshot, &result.CreatedAt, &result.StartedAt, &result.FinishedAt, &result.Error)
 	if err != nil {
 		return WorkflowRun{}, err
 	}
@@ -215,7 +230,12 @@ func (s *Store) RequestWorkflowCancel(ctx context.Context, id, actor uuid.UUID) 
 		return "", err
 	}
 	var state string
-	if err := tx.QueryRow(ctx, `SELECT state FROM workflow_runs WHERE id=$1 FOR UPDATE`, id).Scan(&state); err != nil {
+	runQuery, runArgs := `SELECT state FROM workflow_runs WHERE id=$1`, []any{id}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		runQuery += ` AND workspace_id=$2`
+		runArgs = append(runArgs, workspace)
+	}
+	if err := tx.QueryRow(ctx, runQuery+` FOR UPDATE`, runArgs...).Scan(&state); err != nil {
 		return "", err
 	}
 	if state == "cancel_requested" {
@@ -370,8 +390,8 @@ func queueReadyDependentsTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) err
 		if result.RowsAffected() == 0 {
 			continue
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO execution_attempts(image,script,timeout_seconds,state,workflow_task_run_id)
-			VALUES('', '', $2, 'queued', $1)`, task.id, task.timeout); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO execution_attempts(workspace_id,image,script,timeout_seconds,state,workflow_task_run_id)
+			SELECT workspace_id,'','',$2,'queued',$1 FROM workflow_task_runs WHERE id=$1`, task.id, task.timeout); err != nil {
 			return err
 		}
 	}

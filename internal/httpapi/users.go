@@ -148,6 +148,22 @@ func (s *Server) listAuditEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": events})
 }
 
+func (s *Server) listWorkspaceAuditEvents(w http.ResponseWriter, r *http.Request) {
+	limit := queryInt(r, "limit", 50)
+	if limit < 1 || limit > 200 {
+		writeError(w, http.StatusBadRequest, "limit must be between 1 and 200")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	events, err := s.Store.ListWorkspaceAuditEvents(ctx, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list workspace audit events")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": events})
+}
+
 func validManagedRole(role string) bool {
 	return role == "admin" || role == "operator" || role == "viewer"
 }

@@ -49,6 +49,10 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	var defaultWorkspaceID uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT id FROM workspaces WHERE slug='default'`).Scan(&defaultWorkspaceID); err != nil {
+		t.Fatal(err)
+	}
 	srv := &Server{Store: st, Config: config.Config{
 		AllowedOrigins:      []string{"https://intervalis.example"},
 		SessionCookieSecure: true,
@@ -59,6 +63,9 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	origin := "https://intervalis.example"
 	request := func(method, path, body string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if strings.HasPrefix(path, "/api/v1/runs") || strings.HasPrefix(path, "/api/v1/scripts") || strings.HasPrefix(path, "/api/v1/workflows") || strings.HasPrefix(path, "/api/v1/workflow-") || strings.HasPrefix(path, "/api/v1/schedules") || strings.HasPrefix(path, "/api/v1/workspace/") {
+			req.Header.Set("X-Intervalis-Workspace-ID", defaultWorkspaceID.String())
+		}
 		if body != "" {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -126,6 +133,16 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if me.Code != http.StatusOK || !strings.Contains(me.Body.String(), `"role":"admin"`) {
 		t.Fatalf("authenticated profile failed: %d %s", me.Code, me.Body.String())
 	}
+	createdWorkspace := request(http.MethodPost, "/api/v1/workspaces", `{"name":"Restricted workspace"}`, session, csrf)
+	if createdWorkspace.Code != http.StatusCreated {
+		t.Fatalf("administrator could not create a workspace: %d %s", createdWorkspace.Code, createdWorkspace.Body.String())
+	}
+	var workspacePayload struct {
+		Workspace store.Workspace `json:"workspace"`
+	}
+	if err := json.Unmarshal(createdWorkspace.Body.Bytes(), &workspacePayload); err != nil {
+		t.Fatal(err)
+	}
 	createdUser := request(http.MethodPost, "/api/v1/users", `{"email":"viewer@example.com","password":"a secure initial password","role":"viewer"}`, session, csrf)
 	if createdUser.Code != http.StatusCreated || strings.Contains(createdUser.Body.String(), "a secure initial password") {
 		t.Fatalf("administrator could not create a safe viewer account: %d %s", createdUser.Code, createdUser.Body.String())
@@ -158,6 +175,22 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if viewerSession == nil || viewerCSRF == nil {
 		t.Fatal("viewer login did not issue session and CSRF cookies")
 	}
+	foreignWorkspaceRead := httptest.NewRequest(http.MethodGet, "/api/v1/scripts", nil)
+	foreignWorkspaceRead.Header.Set("X-Intervalis-Workspace-ID", workspacePayload.Workspace.ID.String())
+	foreignWorkspaceRead.AddCookie(viewerSession)
+	foreignWorkspaceResponse := httptest.NewRecorder()
+	handler.ServeHTTP(foreignWorkspaceResponse, foreignWorkspaceRead)
+	if foreignWorkspaceResponse.Code != http.StatusNotFound {
+		t.Fatalf("viewer accessed an unjoined workspace: %d %s", foreignWorkspaceResponse.Code, foreignWorkspaceResponse.Body.String())
+	}
+	addMembership := request(http.MethodPost, "/api/v1/workspaces/"+workspacePayload.Workspace.ID.String()+"/members", `{"email":"viewer@example.com","role":"viewer"}`, session, csrf)
+	if addMembership.Code != http.StatusNoContent {
+		t.Fatalf("administrator could not grant workspace membership: %d %s", addMembership.Code, addMembership.Body.String())
+	}
+	lastOwnerRemoval := request(http.MethodDelete, "/api/v1/workspaces/"+defaultWorkspaceID.String()+"/members/"+userPayload.User.ID.String(), "", session, csrf)
+	if lastOwnerRemoval.Code != http.StatusConflict {
+		t.Fatalf("last workspace owner could be removed: %d %s", lastOwnerRemoval.Code, lastOwnerRemoval.Body.String())
+	}
 	if readable := request(http.MethodGet, "/api/v1/runs", "", viewerSession); readable.Code != http.StatusOK {
 		t.Fatalf("viewer should be able to inspect runs: %d %s", readable.Code, readable.Body.String())
 	}
@@ -176,6 +209,34 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	cancellable, err := st.Create(ctx, "python@sha256:"+strings.Repeat("a", 64), "print('cancel me')", 30)
 	if err != nil {
 		t.Fatal(err)
+	}
+	foreignRunRead := httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+cancellable.ID.String(), nil)
+	foreignRunRead.Header.Set("X-Intervalis-Workspace-ID", workspacePayload.Workspace.ID.String())
+	foreignRunRead.AddCookie(viewerSession)
+	foreignRunReadResponse := httptest.NewRecorder()
+	handler.ServeHTTP(foreignRunReadResponse, foreignRunRead)
+	if foreignRunReadResponse.Code != http.StatusNotFound {
+		t.Fatalf("viewer read a run by foreign workspace ID: %d %s", foreignRunReadResponse.Code, foreignRunReadResponse.Body.String())
+	}
+	foreignRunCancel := httptest.NewRequest(http.MethodPost, "/api/v1/runs/"+cancellable.ID.String()+"/cancel", strings.NewReader(`{}`))
+	foreignRunCancel.Header.Set("Content-Type", "application/json")
+	foreignRunCancel.Header.Set("Origin", origin)
+	foreignRunCancel.Header.Set(csrfHeaderName, viewerCSRF.Value)
+	foreignRunCancel.Header.Set("X-Intervalis-Workspace-ID", workspacePayload.Workspace.ID.String())
+	foreignRunCancel.AddCookie(viewerSession)
+	foreignRunCancel.AddCookie(viewerCSRF)
+	foreignRunCancelResponse := httptest.NewRecorder()
+	handler.ServeHTTP(foreignRunCancelResponse, foreignRunCancel)
+	if foreignRunCancelResponse.Code != http.StatusNotFound {
+		t.Fatalf("viewer cancelled a run by foreign workspace ID: %d %s", foreignRunCancelResponse.Code, foreignRunCancelResponse.Body.String())
+	}
+	stillQueued, err := st.Get(ctx, cancellable.ID)
+	if err != nil || stillQueued.State != "queued" {
+		t.Fatalf("foreign cancellation changed attempt state: state=%q err=%v", stillQueued.State, err)
+	}
+	privilegeEscalation := request(http.MethodPut, "/api/v1/workspaces/"+defaultWorkspaceID.String()+"/members/"+viewerPayload.User.ID.String(), `{"role":"owner"}`, viewerSession, viewerCSRF)
+	if privilegeEscalation.Code != http.StatusForbidden {
+		t.Fatalf("workspace viewer changed their role: %d %s", privilegeEscalation.Code, privilegeEscalation.Body.String())
 	}
 	if denied := request(http.MethodPost, "/api/v1/runs/"+cancellable.ID.String()+"/cancel", "{}", viewerSession, viewerCSRF); denied.Code != http.StatusForbidden {
 		t.Fatalf("viewer could cancel execution: %d %s", denied.Code, denied.Body.String())
@@ -208,6 +269,7 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	csrfHeaderRequest.Header.Set("Content-Type", "application/json")
 	csrfHeaderRequest.Header.Set("Origin", origin)
 	csrfHeaderRequest.Header.Set(csrfHeaderName, csrf.Value)
+	csrfHeaderRequest.Header.Set("X-Intervalis-Workspace-ID", defaultWorkspaceID.String())
 	csrfHeaderRequest.AddCookie(session)
 	csrfHeaderRequest.AddCookie(csrf)
 	csrfHeaderResponse := httptest.NewRecorder()

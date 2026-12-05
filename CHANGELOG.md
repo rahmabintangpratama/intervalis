@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added workspace creation and selection, owner/editor/viewer membership APIs, workspace-scoped resource access and audit history, default-workspace migration for existing resources, and database constraints against cross-workspace execution relationships. Integration verification remains pending.
 - Added workflow-wide cancellation that prevents new dependency work, cancels queued and waiting tasks, and waits for active Runner acknowledgements before marking the run cancelled.
 - Added operator-initiated historical schedule backfill with a 31-day/100-occurrence bound, transactional occurrence creation, stable deduplication, overlap enforcement, audit records, and confirmation UI.
 - Added operator cancellation for ad-hoc executions with durable cancellation-request state, Runner heartbeat acknowledgment, verified container stop before terminal persistence, queued cancellation, audit events, and unknown-outcome recovery after lease expiry.

@@ -38,6 +38,8 @@ This is the target behavior. Repository initialization and early implementation 
 - Logs, structured outputs, artifacts, runner health/capacity, audit events, and retention are discoverable and access-controlled.
 - Authentication, workspace isolation, server-side role checks, secrets/connections, administrator resource policies, and audit trails are required before multi-user use.
 
+Workspace authorization uses instance-level accounts plus per-workspace owner/editor/viewer membership. Users can create and select workspaces. Owners can add an existing active account by email, change roles, and remove membership through the application. Resource IDs are scoped server-side; a resource in a workspace the caller cannot access is reported as not found. Existing resources and history migrate into the default workspace with current account roles mapped to membership roles. Workspace rename/deletion remain unavailable; backend, migration, and rendered member-management verification are pending.
+
 ## Release gates
 
 - Integrated path: publish script → publish workflow → manual run → durable claim → isolated OCI execution → logs/results persisted → cleanup → inspect in UI.

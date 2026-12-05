@@ -89,7 +89,12 @@ func (s *Store) BackfillSchedule(ctx context.Context, id, actor uuid.UUID, from,
 		return result, err
 	}
 	defer tx.Rollback(ctx)
-	item, err := scanSchedule(tx.QueryRow(ctx, `SELECT id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress FROM schedules WHERE id=$1 FOR UPDATE`, id))
+	query, args := `SELECT id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress FROM schedules WHERE id=$1`, []any{id}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		query += ` AND workspace_id=$2`
+		args = append(args, workspace)
+	}
+	item, err := scanSchedule(tx.QueryRow(ctx, query+` FOR UPDATE`, args...))
 	if err != nil {
 		return result, err
 	}
@@ -123,7 +128,7 @@ func (s *Store) BackfillSchedule(ctx context.Context, id, actor uuid.UUID, from,
 			state, reason = "skipped", "historical backfill skipped by overlap limit"
 		}
 		var occurrenceID uuid.UUID
-		err := tx.QueryRow(ctx, `INSERT INTO scheduled_occurrences(schedule_id,occurrence_at,state,reason) VALUES($1,$2,'skipped',$3) ON CONFLICT(schedule_id,occurrence_at) DO NOTHING RETURNING id`, id, occurrenceAt, reason).Scan(&occurrenceID)
+		err := tx.QueryRow(ctx, `INSERT INTO scheduled_occurrences(workspace_id,schedule_id,occurrence_at,state,reason) SELECT workspace_id,id,$2,'skipped',$3 FROM schedules WHERE id=$1 ON CONFLICT(schedule_id,occurrence_at) DO NOTHING RETURNING id`, id, occurrenceAt, reason).Scan(&occurrenceID)
 		if IsNoRows(err) {
 			result.AlreadyRecorded++
 			continue
@@ -257,7 +262,13 @@ func (s *Store) CreateSchedule(ctx context.Context, input ScheduleInput) (Schedu
 	}
 	defer tx.Rollback(ctx)
 	var definitionJSON []byte
-	err = tx.QueryRow(ctx, `SELECT definition FROM workflow_versions WHERE id=$1 AND published_at IS NOT NULL FOR SHARE`, input.WorkflowVersionID).Scan(&definitionJSON)
+	query := `SELECT v.definition FROM workflow_versions v WHERE v.id=$1 AND v.published_at IS NOT NULL`
+	args := []any{input.WorkflowVersionID}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		query = `SELECT v.definition FROM workflow_versions v JOIN workflow_definitions d ON d.id=v.workflow_id WHERE v.id=$1 AND v.published_at IS NOT NULL AND d.workspace_id=$2`
+		args = append(args, workspace)
+	}
+	err = tx.QueryRow(ctx, query+` FOR SHARE`, args...).Scan(&definitionJSON)
 	if err != nil {
 		return Schedule{}, err
 	}
@@ -286,15 +297,24 @@ func (s *Store) CreateSchedule(ctx context.Context, input ScheduleInput) (Schedu
 		}
 	}
 	var validVersions int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM script_versions WHERE id=ANY($1::uuid[]) AND published_at IS NOT NULL`, versionIDs).Scan(&validVersions); err != nil {
+	if workspace, scoped := workspaceID(ctx); scoped {
+		err = tx.QueryRow(ctx, `SELECT count(*) FROM script_versions sv JOIN script_definitions sd ON sd.id=sv.script_id WHERE sv.id=ANY($1::uuid[]) AND sv.published_at IS NOT NULL AND sd.workspace_id=$2`, versionIDs, workspace).Scan(&validVersions)
+	} else {
+		err = tx.QueryRow(ctx, `SELECT count(*) FROM script_versions WHERE id=ANY($1::uuid[]) AND published_at IS NOT NULL`, versionIDs).Scan(&validVersions)
+	}
+	if err != nil {
 		return Schedule{}, err
 	}
 	if validVersions != len(versionIDs) {
 		return Schedule{}, &WorkflowValidationError{Issues: []workflow.Issue{{Field: "tasks", Message: "every task must reference an existing published script version"}}}
 	}
-	result, err := scanSchedule(tx.QueryRow(ctx, `INSERT INTO schedules(name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at)
-		VALUES($1,$2,$3,$4,NULLIF($5,0),$6,$7,$8,$9,$10,$11,$12,$13,$14)
-		RETURNING id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress`, input.Name, input.WorkflowVersionID, input.Kind, input.CronExpression, input.IntervalSeconds, input.Timezone, input.StartsAt, input.OnceAt, input.MisfirePolicy, input.MisfireGraceSeconds, input.CatchupLimit, input.OverlapPolicy, input.MaxConcurrent, next))
+	workspace, err := resolveWorkspaceID(ctx, tx)
+	if err != nil {
+		return Schedule{}, err
+	}
+	query = `INSERT INTO schedules(workspace_id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at) VALUES($1,$2,$3,$4,$5,NULLIF($6,0),$7,$8,$9,$10,$11,$12,$13,$14,$15)`
+	args = []any{workspace, input.Name, input.WorkflowVersionID, input.Kind, input.CronExpression, input.IntervalSeconds, input.Timezone, input.StartsAt, input.OnceAt, input.MisfirePolicy, input.MisfireGraceSeconds, input.CatchupLimit, input.OverlapPolicy, input.MaxConcurrent, next}
+	result, err := scanSchedule(tx.QueryRow(ctx, query+` RETURNING id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at`, args...))
 	if err != nil {
 		return Schedule{}, err
 	}
@@ -308,7 +328,11 @@ func (s *Store) ListSchedules(ctx context.Context, limit int) ([]Schedule, error
 	if limit < 1 || limit > 100 {
 		limit = 50
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress FROM schedules ORDER BY created_at DESC,id LIMIT $1`, limit)
+	query, args := `SELECT id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress FROM schedules ORDER BY created_at DESC,id LIMIT $1`, []any{limit}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		query, args = `SELECT id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress FROM schedules WHERE workspace_id=$1 ORDER BY created_at DESC,id LIMIT $2`, []any{workspace, limit}
+	}
+	rows, err := s.Pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -325,12 +349,24 @@ func (s *Store) ListSchedules(ctx context.Context, limit int) ([]Schedule, error
 }
 
 func (s *Store) SetScheduleEnabled(ctx context.Context, id uuid.UUID, enabled bool) (Schedule, error) {
-	result, err := scanSchedule(s.Pool.QueryRow(ctx, `UPDATE schedules SET enabled=$2,updated_at=clock_timestamp() WHERE id=$1 AND (NOT $2 OR next_run_at IS NOT NULL) RETURNING id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress`, id, enabled))
+	query := `UPDATE schedules SET enabled=$2,updated_at=clock_timestamp() WHERE id=$1 AND (NOT $2 OR next_run_at IS NOT NULL)`
+	args := []any{id, enabled}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		query += ` AND workspace_id=$3`
+		args = append(args, workspace)
+	}
+	result, err := scanSchedule(s.Pool.QueryRow(ctx, query+` RETURNING id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress`, args...))
 	if !errors.Is(err, pgx.ErrNoRows) || !enabled {
 		return result, err
 	}
 	var exists bool
-	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schedules WHERE id=$1)`, id).Scan(&exists); err != nil {
+	query = `SELECT EXISTS(SELECT 1 FROM schedules WHERE id=$1)`
+	args = []any{id}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		query += ` AND workspace_id=$2`
+		args = append(args, workspace)
+	}
+	if err := s.Pool.QueryRow(ctx, query, args...).Scan(&exists); err != nil {
 		return Schedule{}, err
 	}
 	if !exists {
@@ -341,7 +377,12 @@ func (s *Store) SetScheduleEnabled(ctx context.Context, id uuid.UUID, enabled bo
 
 func (s *Store) ListScheduledOccurrences(ctx context.Context, scheduleID uuid.UUID, limit int) ([]ScheduledOccurrence, error) {
 	var scheduleExists bool
-	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schedules WHERE id=$1)`, scheduleID).Scan(&scheduleExists); err != nil {
+	query, args := `SELECT EXISTS(SELECT 1 FROM schedules WHERE id=$1)`, []any{scheduleID}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		query += ` AND workspace_id=$2`
+		args = append(args, workspace)
+	}
+	if err := s.Pool.QueryRow(ctx, query, args...).Scan(&scheduleExists); err != nil {
 		return nil, err
 	}
 	if !scheduleExists {
@@ -350,7 +391,12 @@ func (s *Store) ListScheduledOccurrences(ctx context.Context, scheduleID uuid.UU
 	if limit < 1 || limit > 100 {
 		limit = 50
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT id,schedule_id,occurrence_at,state,workflow_run_id,reason,coalesced_count,coalesced_count_is_lower_bound,created_at FROM scheduled_occurrences WHERE schedule_id=$1 ORDER BY occurrence_at DESC LIMIT $2`, scheduleID, limit)
+	query, args := `SELECT id,schedule_id,occurrence_at,state,workflow_run_id,reason,coalesced_count,coalesced_count_is_lower_bound,created_at FROM scheduled_occurrences WHERE schedule_id=$1 ORDER BY occurrence_at DESC LIMIT $2`, []any{scheduleID, limit}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		query = `SELECT id,schedule_id,occurrence_at,state,workflow_run_id,reason,coalesced_count,coalesced_count_is_lower_bound,created_at FROM scheduled_occurrences WHERE schedule_id=$1 AND workspace_id=$2 ORDER BY occurrence_at DESC LIMIT $3`
+		args = []any{scheduleID, workspace, limit}
+	}
+	rows, err := s.Pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -417,7 +463,7 @@ func (s *Store) TickSchedules(ctx context.Context, now time.Time, batchSize int)
 				if item.MisfirePolicy == string(scheduler.MisfireCatchUp) {
 					reason = "catchup limit exceeded; overdue occurrences coalesced"
 				}
-				if _, err := tx.Exec(ctx, `INSERT INTO scheduled_occurrences(schedule_id,occurrence_at,state,reason,coalesced_count,coalesced_count_is_lower_bound) VALUES($1,$2,'skipped',$3,$4,$5)`, item.ID, occurrenceAt, reason, count, lowerBound); err != nil {
+				if _, err := tx.Exec(ctx, `INSERT INTO scheduled_occurrences(workspace_id,schedule_id,occurrence_at,state,reason,coalesced_count,coalesced_count_is_lower_bound) SELECT workspace_id,id,$2,'skipped',$3,$4,$5 FROM schedules WHERE id=$1`, item.ID, occurrenceAt, reason, count, lowerBound); err != nil {
 					return 0, err
 				}
 				processed++
@@ -463,7 +509,7 @@ func (s *Store) TickSchedules(ctx context.Context, now time.Time, batchSize int)
 				}
 				occurrence.WorkflowRunID = &workflowRun
 			}
-			if err := tx.QueryRow(ctx, `INSERT INTO scheduled_occurrences(schedule_id,occurrence_at,state,workflow_run_id,reason) VALUES($1,$2,$3,$4,$5) RETURNING id`, item.ID, occurrenceAt, state, occurrence.WorkflowRunID, reason).Scan(&occurrence.ID); err != nil {
+			if err := tx.QueryRow(ctx, `INSERT INTO scheduled_occurrences(workspace_id,schedule_id,occurrence_at,state,workflow_run_id,reason) SELECT workspace_id,id,$2,$3,$4,$5 FROM schedules WHERE id=$1 RETURNING id`, item.ID, occurrenceAt, state, occurrence.WorkflowRunID, reason).Scan(&occurrence.ID); err != nil {
 				return 0, err
 			}
 			processed++
@@ -531,7 +577,8 @@ func coalescedMisfires(item Schedule, first, now time.Time) (int64, time.Time, b
 
 func createScheduledWorkflowRunTx(ctx context.Context, tx pgx.Tx, workflowVersionID uuid.UUID, now time.Time) (uuid.UUID, error) {
 	var definitionJSON []byte
-	if err := tx.QueryRow(ctx, `SELECT definition FROM workflow_versions WHERE id=$1 AND published_at IS NOT NULL`, workflowVersionID).Scan(&definitionJSON); err != nil {
+	var workspace uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT v.definition,d.workspace_id FROM workflow_versions v JOIN workflow_definitions d ON d.id=v.workflow_id WHERE v.id=$1 AND v.published_at IS NOT NULL`, workflowVersionID).Scan(&definitionJSON, &workspace); err != nil {
 		return uuid.Nil, err
 	}
 	var definition workflow.Definition
@@ -542,7 +589,7 @@ func createScheduledWorkflowRunTx(ctx context.Context, tx pgx.Tx, workflowVersio
 		return uuid.Nil, &WorkflowValidationError{Issues: issues}
 	}
 	var runID uuid.UUID
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs(workflow_version_id,state,input_snapshot,created_at) VALUES($1,'queued','{}'::jsonb,$2) RETURNING id`, workflowVersionID, now).Scan(&runID); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs(workspace_id,workflow_version_id,state,input_snapshot,created_at) VALUES($1,$2,'queued','{}'::jsonb,$3) RETURNING id`, workspace, workflowVersionID, now).Scan(&runID); err != nil {
 		return uuid.Nil, err
 	}
 	order, err := workflow.TopologicalOrder(definition)
@@ -571,11 +618,11 @@ func createScheduledWorkflowRunTx(ctx context.Context, tx pgx.Tx, workflowVersio
 			state = "queued"
 		}
 		var taskRunID uuid.UUID
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,timeout_seconds,state) VALUES($1,$2,$3,$4,$5,'{}'::jsonb,$6,$7) RETURNING id`, runID, task.ID, task.Name, versionID, dependencies, workflowTaskTimeoutSeconds, state).Scan(&taskRunID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workspace_id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,timeout_seconds,state) VALUES($1,$2,$3,$4,$5,$6,'{}'::jsonb,$7,$8) RETURNING id`, workspace, runID, task.ID, task.Name, versionID, dependencies, workflowTaskTimeoutSeconds, state).Scan(&taskRunID); err != nil {
 			return uuid.Nil, err
 		}
 		if state == "queued" {
-			if _, err := tx.Exec(ctx, `INSERT INTO execution_attempts(image,script,timeout_seconds,state,workflow_task_run_id) VALUES('','',$2,'queued',$1)`, taskRunID, workflowTaskTimeoutSeconds); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO execution_attempts(workspace_id,image,script,timeout_seconds,state,workflow_task_run_id) VALUES($1,'','',$3,'queued',$2)`, workspace, taskRunID, workflowTaskTimeoutSeconds); err != nil {
 				return uuid.Nil, err
 			}
 		}

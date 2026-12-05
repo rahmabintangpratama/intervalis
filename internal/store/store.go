@@ -130,22 +130,45 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 func (s *Store) Create(ctx context.Context, image, script string, timeout int) (Attempt, error) {
 	var a Attempt
-	err := s.Pool.QueryRow(ctx, `INSERT INTO execution_attempts(image,script,timeout_seconds,state) VALUES($1,$2,$3,'queued') RETURNING id,image,script,timeout_seconds,state,created_at,fencing_token,attempt_number,logs`, image, script, timeout).
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return a, err
+	}
+	defer tx.Rollback(ctx)
+	workspace, err := resolveWorkspaceID(ctx, tx)
+	if err != nil {
+		return a, err
+	}
+	err = tx.QueryRow(ctx, `INSERT INTO execution_attempts(workspace_id,image,script,timeout_seconds,state) VALUES($1,$2,$3,$4,'queued') RETURNING id,image,script,timeout_seconds,state,created_at,fencing_token,attempt_number,logs`, workspace, image, script, timeout).
 		Scan(&a.ID, &a.Image, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.FencingToken, &a.AttemptNumber, &a.Logs)
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
 	return a, err
 }
 
 func (s *Store) Get(ctx context.Context, id uuid.UUID) (Attempt, error) {
-	return scanAttempt(s.Pool.QueryRow(ctx, selectAttempt+` WHERE id=$1`, id))
+	query, args := selectAttempt+` WHERE id=$1`, []any{id}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		query += ` AND workspace_id=$2`
+		args = append(args, workspace)
+	}
+	return scanAttempt(s.Pool.QueryRow(ctx, query, args...))
 }
 
 func (s *Store) List(ctx context.Context, limit int, before *Cursor) ([]Attempt, error) {
-	query := selectAttempt + ` ORDER BY created_at DESC,id DESC LIMIT $1`
-	args := []any{limit}
-	if before != nil {
-		query = selectAttempt + ` WHERE (created_at,id)<($2,$3) ORDER BY created_at DESC,id DESC LIMIT $1`
-		args = append(args, before.CreatedAt, before.ID)
+	query := selectAttempt + ` WHERE TRUE`
+	args := make([]any, 0, 4)
+	if workspace, scoped := workspaceID(ctx); scoped {
+		args = append(args, workspace)
+		query += fmt.Sprintf(` AND workspace_id=$%d`, len(args))
 	}
+	if before != nil {
+		args = append(args, before.CreatedAt, before.ID)
+		query += fmt.Sprintf(` AND (created_at,id)<($%d,$%d)`, len(args)-1, len(args))
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(` ORDER BY created_at DESC,id DESC LIMIT $%d`, len(args))
 	rows, err := s.Pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -348,7 +371,13 @@ func (s *Store) RequestCancel(ctx context.Context, id, actor uuid.UUID) (string,
 		return "", err
 	}
 	var workflowRunID uuid.NullUUID
-	if err := tx.QueryRow(ctx, `SELECT task.workflow_run_id FROM execution_attempts attempt LEFT JOIN workflow_task_runs task ON task.id=attempt.workflow_task_run_id WHERE attempt.id=$1`, id).Scan(&workflowRunID); err != nil {
+	lookup := `SELECT task.workflow_run_id FROM execution_attempts attempt LEFT JOIN workflow_task_runs task ON task.id=attempt.workflow_task_run_id WHERE attempt.id=$1`
+	lookupArgs := []any{id}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		lookup += ` AND attempt.workspace_id=$2`
+		lookupArgs = append(lookupArgs, workspace)
+	}
+	if err := tx.QueryRow(ctx, lookup, lookupArgs...).Scan(&workflowRunID); err != nil {
 		return "", err
 	}
 	if workflowRunID.Valid {
@@ -358,7 +387,13 @@ func (s *Store) RequestCancel(ctx context.Context, id, actor uuid.UUID) (string,
 	}
 	var state string
 	var taskID uuid.NullUUID
-	err = tx.QueryRow(ctx, `SELECT state,workflow_task_run_id FROM execution_attempts WHERE id=$1 FOR UPDATE`, id).Scan(&state, &taskID)
+	lock := `SELECT state,workflow_task_run_id FROM execution_attempts WHERE id=$1`
+	lockArgs := []any{id}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		lock += ` AND workspace_id=$2`
+		lockArgs = append(lockArgs, workspace)
+	}
+	err = tx.QueryRow(ctx, lock+` FOR UPDATE`, lockArgs...).Scan(&state, &taskID)
 	if err != nil {
 		return "", err
 	}

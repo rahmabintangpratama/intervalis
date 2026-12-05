@@ -37,6 +37,8 @@ export interface RunPage {
 
 export interface AuthStatus { setup_required: boolean }
 export interface SessionUser { id: string; email: string; role: 'admin' | 'operator' | 'viewer' | string }
+export interface WorkspaceRecord { id: string; name: string; role: 'owner' | 'editor' | 'viewer' | string }
+export interface WorkspaceMemberRecord { user_id: string; email: string; role: 'owner' | 'editor' | 'viewer' | string; created_at: string }
 export interface ManagedUser { id: string; email: string; role: 'admin' | 'operator' | 'viewer'; is_active: boolean; created_at: string; updated_at: string }
 export interface AuditEvent { id: string; actor_user_id?: string; actor_email?: string; action: string; target_type: string; target_id: string; details: Record<string, unknown>; created_at: string }
 export interface ResourceStatus {
@@ -131,11 +133,29 @@ export class ApiError extends Error {
 }
 
 export class IntervalisApi {
-  constructor(private base = '/api/v1') {}
+  private selectedWorkspaceID: string | null = null;
+
+  constructor(private base = '/api/v1') {
+    if (typeof localStorage !== 'undefined') {
+      this.selectedWorkspaceID = localStorage.getItem('intervalis-workspace-id');
+    }
+  }
+
+  setSelectedWorkspace(id: string | null): void {
+    this.selectedWorkspaceID = id;
+    if (typeof localStorage !== 'undefined') {
+      if (id) localStorage.setItem('intervalis-workspace-id', id);
+      else localStorage.removeItem('intervalis-workspace-id');
+    }
+  }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const headers = new Headers(init.headers);
     headers.set('Accept', 'application/json');
+    if (this.isWorkspaceScoped(path)) {
+      if (!this.selectedWorkspaceID) throw new ApiError('Choose a workspace before accessing its resources.', 409);
+      headers.set('X-Intervalis-Workspace-ID', this.selectedWorkspaceID);
+    }
     if (init.body) headers.set('Content-Type', 'application/json');
     const method = (init.method ?? 'GET').toUpperCase();
     if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
@@ -169,6 +189,10 @@ export class IntervalisApi {
     return response.json() as Promise<T>;
   }
 
+  private isWorkspaceScoped(path: string): boolean {
+    return /^\/(runs|scripts|workflows|workflow-versions|workflow-runs|schedules|workspace\/audit-events)(\/|\?|$)/.test(path);
+  }
+
   private cookie(name: string): string {
     if (typeof document === 'undefined') return '';
     const entry = document.cookie.split('; ').find((part) => part.startsWith(name + '='));
@@ -177,6 +201,39 @@ export class IntervalisApi {
 
   getAuthStatus(): Promise<AuthStatus> {
     return this.request('/auth/status');
+  }
+
+  async listWorkspaces(): Promise<WorkspaceRecord[]> {
+    const payload = await this.request<{ items?: WorkspaceRecord[] }>('/workspaces');
+    return payload.items ?? [];
+  }
+
+  async createWorkspace(name: string): Promise<WorkspaceRecord> {
+    const payload = await this.request<{ workspace: WorkspaceRecord }>('/workspaces', {
+      method: 'POST', body: JSON.stringify({ name })
+    });
+    return payload.workspace;
+  }
+
+  async listWorkspaceMembers(workspaceID: string): Promise<WorkspaceMemberRecord[]> {
+    const payload = await this.request<{ items?: WorkspaceMemberRecord[] }>(`/workspaces/${encodeURIComponent(workspaceID)}/members`);
+    return payload.items ?? [];
+  }
+
+  addWorkspaceMember(workspaceID: string, email: string, role: string): Promise<void> {
+    return this.request(`/workspaces/${encodeURIComponent(workspaceID)}/members`, {
+      method: 'POST', body: JSON.stringify({ email, role })
+    });
+  }
+
+  updateWorkspaceMember(workspaceID: string, userID: string, role: string): Promise<void> {
+    return this.request(`/workspaces/${encodeURIComponent(workspaceID)}/members/${encodeURIComponent(userID)}`, {
+      method: 'PUT', body: JSON.stringify({ role })
+    });
+  }
+
+  removeWorkspaceMember(workspaceID: string, userID: string): Promise<void> {
+    return this.request(`/workspaces/${encodeURIComponent(workspaceID)}/members/${encodeURIComponent(userID)}`, { method: 'DELETE' });
   }
 
   async getCurrentUser(): Promise<SessionUser> {

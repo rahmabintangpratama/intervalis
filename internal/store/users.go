@@ -23,6 +23,7 @@ type ManagedUser struct {
 
 type AuditEvent struct {
 	ID          uuid.UUID       `json:"id"`
+	WorkspaceID *uuid.UUID      `json:"workspace_id,omitempty"`
 	ActorUserID *uuid.UUID      `json:"actor_user_id,omitempty"`
 	ActorEmail  string          `json:"actor_email,omitempty"`
 	Action      string          `json:"action"`
@@ -65,6 +66,11 @@ func (s *Store) CreateManagedUser(ctx context.Context, actor uuid.UUID, email, p
 		VALUES($1,$2,$3) RETURNING id,email,role,is_active,created_at,updated_at`, email, passwordHash, role).
 		Scan(&user.ID, &user.Email, &user.Role, &user.IsActive, &user.CreatedAt, &user.UpdatedAt)
 	if err != nil {
+		return ManagedUser{}, err
+	}
+	workspaceRole := map[string]string{"admin": "owner", "operator": "editor", "viewer": "viewer"}[role]
+	if _, err := tx.Exec(ctx, `INSERT INTO workspace_memberships(workspace_id,user_id,role)
+		SELECT id,$1,$2 FROM workspaces WHERE slug='default'`, user.ID, workspaceRole); err != nil {
 		return ManagedUser{}, err
 	}
 	if err = insertAudit(ctx, tx, actor, "user.created", "user", user.ID.String(), map[string]string{"email": user.Email, "role": role}); err != nil {
@@ -150,7 +156,7 @@ func (s *Store) ListAuditEvents(ctx context.Context, limit int) ([]AuditEvent, e
 	if limit < 1 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT e.id,e.actor_user_id,COALESCE(u.email,''),e.action,e.target_type,e.target_id,e.details,e.created_at
+	rows, err := s.Pool.Query(ctx, `SELECT e.id,e.workspace_id,e.actor_user_id,COALESCE(u.email,''),e.action,e.target_type,e.target_id,e.details,e.created_at
 		FROM intervalis_audit_events e LEFT JOIN intervalis_users u ON u.id=e.actor_user_id
 		ORDER BY e.created_at DESC,e.id DESC LIMIT $1`, limit)
 	if err != nil {
@@ -160,7 +166,7 @@ func (s *Store) ListAuditEvents(ctx context.Context, limit int) ([]AuditEvent, e
 	items := make([]AuditEvent, 0)
 	for rows.Next() {
 		var event AuditEvent
-		if err := rows.Scan(&event.ID, &event.ActorUserID, &event.ActorEmail, &event.Action, &event.TargetType, &event.TargetID, &event.Details, &event.CreatedAt); err != nil {
+		if err := rows.Scan(&event.ID, &event.WorkspaceID, &event.ActorUserID, &event.ActorEmail, &event.Action, &event.TargetType, &event.TargetID, &event.Details, &event.CreatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, event)
@@ -168,11 +174,42 @@ func (s *Store) ListAuditEvents(ctx context.Context, limit int) ([]AuditEvent, e
 	return items, rows.Err()
 }
 
+func (s *Store) ListWorkspaceAuditEvents(ctx context.Context, limit int) ([]AuditEvent, error) {
+	workspace, scoped := workspaceID(ctx)
+	if !scoped {
+		return nil, ErrWorkspaceAccess
+	}
+	if limit < 1 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT e.id,e.workspace_id,e.actor_user_id,COALESCE(u.email,''),e.action,e.target_type,e.target_id,e.details,e.created_at
+		FROM intervalis_audit_events e LEFT JOIN intervalis_users u ON u.id=e.actor_user_id
+		WHERE e.workspace_id=$1 ORDER BY e.created_at DESC,e.id DESC LIMIT $2`, workspace, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := make([]AuditEvent, 0)
+	for rows.Next() {
+		var event AuditEvent
+		if err := rows.Scan(&event.ID, &event.WorkspaceID, &event.ActorUserID, &event.ActorEmail, &event.Action, &event.TargetType, &event.TargetID, &event.Details, &event.CreatedAt); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	return events, rows.Err()
+}
+
 func insertAudit(ctx context.Context, tx pgx.Tx, actor uuid.UUID, action, targetType, targetID string, details any) error {
 	encoded, err := json.Marshal(details)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO intervalis_audit_events(actor_user_id,action,target_type,target_id,details) VALUES($1,$2,$3,$4,$5)`, actor, action, targetType, targetID, encoded)
+	workspace, scoped := WorkspaceFromContext(ctx)
+	var workspaceID any
+	if scoped {
+		workspaceID = workspace.ID
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO intervalis_audit_events(workspace_id,actor_user_id,action,target_type,target_id,details) VALUES($1,$2,$3,$4,$5,$6)`, workspaceID, actor, action, targetType, targetID, encoded)
 	return err
 }
