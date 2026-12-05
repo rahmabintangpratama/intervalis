@@ -11,6 +11,9 @@ func TestLoadRunnerDoesNotRequireCoreSecretsOrDatabase(t *testing.T) {
 	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
 	t.Setenv("INTERVALIS_RESOURCE_PROFILE", "")
 	t.Setenv("INTERVALIS_ALLOW_PRESSURE_FALLBACK", "")
+	t.Setenv("INTERVALIS_DOCKER_DATA_ROOT", "")
+	t.Setenv("INTERVALIS_DOCKER_ROOT_PATH", "")
+	t.Setenv("INTERVALIS_MIN_DOCKER_FREE_BYTES", "")
 	c, err := LoadRunner()
 	if err != nil {
 		t.Fatal(err)
@@ -23,6 +26,48 @@ func TestLoadRunnerDoesNotRequireCoreSecretsOrDatabase(t *testing.T) {
 	}
 	if c.ResourceProfile != "shared" || c.AllowPressureFallback {
 		t.Fatalf("runner must default to strict shared admission: %+v", c)
+	}
+}
+
+func TestRunnerDockerStorageReserveConfiguration(t *testing.T) {
+	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
+	t.Setenv("INTERVALIS_DOCKER_DATA_ROOT", "/var/lib/docker")
+	t.Setenv("INTERVALIS_DOCKER_ROOT_PATH", "/run/intervalis/docker-root")
+	t.Setenv("INTERVALIS_MIN_DOCKER_FREE_BYTES", "1073741824")
+	c, err := LoadRunner()
+	if err != nil || c.DockerDataRoot != "/var/lib/docker" || c.DockerRootPath != "/run/intervalis/docker-root" || c.MinimumDockerFreeBytes != 1073741824 {
+		t.Fatalf("explicit Docker storage reserve was not loaded: %+v err=%v", c, err)
+	}
+
+	t.Setenv("INTERVALIS_DOCKER_ROOT_PATH", "")
+	if _, err := LoadRunner(); err == nil {
+		t.Fatal("positive Docker reserve accepted a missing read-only mount path")
+	}
+	t.Setenv("INTERVALIS_DOCKER_DATA_ROOT", "")
+	t.Setenv("INTERVALIS_DOCKER_ROOT_PATH", "/run/intervalis/docker-root")
+	t.Setenv("INTERVALIS_MIN_DOCKER_FREE_BYTES", "0")
+	if _, err := LoadRunner(); err == nil {
+		t.Fatal("partial Docker storage path configuration was accepted")
+	}
+}
+
+func TestRunnerDockerStorageConfigurationRejectsInvalidValues(t *testing.T) {
+	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
+	t.Setenv("INTERVALIS_DOCKER_DATA_ROOT", "")
+	t.Setenv("INTERVALIS_DOCKER_ROOT_PATH", "")
+	for _, value := range []string{"-1", "+1", "1.5", "1GiB", "9223372036854775808"} {
+		t.Setenv("INTERVALIS_MIN_DOCKER_FREE_BYTES", value)
+		if _, err := LoadRunner(); err == nil {
+			t.Fatalf("invalid minimum free bytes %q was accepted", value)
+		}
+	}
+	t.Setenv("INTERVALIS_MIN_DOCKER_FREE_BYTES", "1")
+	for _, invalidPath := range []string{"relative/docker", "/", "/var/lib/../docker"} {
+		t.Setenv("INTERVALIS_DOCKER_DATA_ROOT", invalidPath)
+		t.Setenv("INTERVALIS_DOCKER_ROOT_PATH", "/run/intervalis/docker-root")
+		if _, err := LoadRunner(); err == nil {
+			t.Fatalf("invalid Docker data root %q was accepted", invalidPath)
+		}
 	}
 }
 

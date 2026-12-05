@@ -12,9 +12,12 @@ type runnerResourceStatus struct {
 	RunnerID                 string    `json:"runner_id"`
 	Profile                  string    `json:"profile"`
 	Telemetry                string    `json:"telemetry"`
+	StorageTelemetry         string    `json:"storage_telemetry"`
 	WaitReason               string    `json:"wait_reason"`
 	EffectiveMemoryFreeBytes int64     `json:"effective_memory_free_bytes"`
 	EffectiveCPUCores        float64   `json:"effective_cpu_cores"`
+	DockerRootFreeBytes      int64     `json:"docker_root_free_bytes"`
+	MinimumDockerFreeBytes   int64     `json:"minimum_docker_free_bytes"`
 	UpdatedAt                time.Time `json:"updated_at"`
 }
 
@@ -22,9 +25,12 @@ type resourceStatusReport struct {
 	RunnerID                 string  `json:"runner_id"`
 	Profile                  string  `json:"profile"`
 	Telemetry                string  `json:"telemetry"`
+	StorageTelemetry         string  `json:"storage_telemetry"`
 	WaitReason               string  `json:"wait_reason"`
 	EffectiveMemoryFreeBytes int64   `json:"effective_memory_free_bytes"`
 	EffectiveCPUCores        float64 `json:"effective_cpu_cores"`
+	DockerRootFreeBytes      int64   `json:"docker_root_free_bytes"`
+	MinimumDockerFreeBytes   int64   `json:"minimum_docker_free_bytes"`
 }
 
 func (s *Server) reportResourceStatus(w http.ResponseWriter, r *http.Request) {
@@ -34,19 +40,29 @@ func (s *Server) reportResourceStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runnerID, ok := currentRunnerID(r)
-	if !ok || report.RunnerID != runnerID || !validAdmissionProfile(report.Profile) || !validTelemetryState(report.Telemetry) || len(report.WaitReason) > 128 || report.EffectiveMemoryFreeBytes < 0 || math.IsNaN(report.EffectiveCPUCores) || math.IsInf(report.EffectiveCPUCores, 0) || report.EffectiveCPUCores < 0 {
+	if report.StorageTelemetry == "" {
+		// Storage fields remain optional on the wire for older Runners.
+		report.StorageTelemetry = "unavailable"
+	}
+	if !ok || report.RunnerID != runnerID || !validAdmissionProfile(report.Profile) || !validTelemetryState(report.Telemetry) ||
+		!validStorageTelemetry(report.StorageTelemetry) || len(report.WaitReason) > 128 || report.EffectiveMemoryFreeBytes < 0 ||
+		math.IsNaN(report.EffectiveCPUCores) || math.IsInf(report.EffectiveCPUCores, 0) || report.EffectiveCPUCores < 0 ||
+		report.DockerRootFreeBytes < 0 || report.MinimumDockerFreeBytes < 0 ||
+		(report.StorageTelemetry != "available" && report.DockerRootFreeBytes != 0) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid runner resource status")
 		return
 	}
 	status := &runnerResourceStatus{
-		RunnerID: report.RunnerID, Profile: report.Profile, Telemetry: report.Telemetry,
+		RunnerID: report.RunnerID, Profile: report.Profile, Telemetry: report.Telemetry, StorageTelemetry: report.StorageTelemetry,
 		WaitReason: report.WaitReason, EffectiveMemoryFreeBytes: report.EffectiveMemoryFreeBytes,
-		EffectiveCPUCores: report.EffectiveCPUCores, UpdatedAt: time.Now().UTC(),
+		EffectiveCPUCores: report.EffectiveCPUCores, DockerRootFreeBytes: report.DockerRootFreeBytes,
+		MinimumDockerFreeBytes: report.MinimumDockerFreeBytes, UpdatedAt: time.Now().UTC(),
 	}
 	if s.Store != nil {
 		if err := s.Store.RecordRunnerResourceStatus(r.Context(), store.RunnerResourceStatus{
-			RunnerID: runnerID, Profile: status.Profile, Telemetry: status.Telemetry, WaitReason: status.WaitReason,
-			EffectiveMemoryFreeBytes: status.EffectiveMemoryFreeBytes, EffectiveCPUCores: status.EffectiveCPUCores, UpdatedAt: status.UpdatedAt,
+			RunnerID: runnerID, Profile: status.Profile, Telemetry: status.Telemetry, StorageTelemetry: status.StorageTelemetry, WaitReason: status.WaitReason,
+			EffectiveMemoryFreeBytes: status.EffectiveMemoryFreeBytes, EffectiveCPUCores: status.EffectiveCPUCores,
+			DockerRootFreeBytes: status.DockerRootFreeBytes, MinimumDockerFreeBytes: status.MinimumDockerFreeBytes, UpdatedAt: status.UpdatedAt,
 		}); err != nil {
 			writeError(w, http.StatusServiceUnavailable, "could not persist runner resource status")
 			return
@@ -68,8 +84,9 @@ func (s *Server) getResourceStatus(w http.ResponseWriter, r *http.Request) {
 		persisted, err := s.Store.LatestRunnerResourceStatus(ctx)
 		if err == nil {
 			status = &runnerResourceStatus{
-				RunnerID: persisted.RunnerID, Profile: persisted.Profile, Telemetry: persisted.Telemetry, WaitReason: persisted.WaitReason,
-				EffectiveMemoryFreeBytes: persisted.EffectiveMemoryFreeBytes, EffectiveCPUCores: persisted.EffectiveCPUCores, UpdatedAt: persisted.UpdatedAt,
+				RunnerID: persisted.RunnerID, Profile: persisted.Profile, Telemetry: persisted.Telemetry, StorageTelemetry: persisted.StorageTelemetry, WaitReason: persisted.WaitReason,
+				EffectiveMemoryFreeBytes: persisted.EffectiveMemoryFreeBytes, EffectiveCPUCores: persisted.EffectiveCPUCores,
+				DockerRootFreeBytes: persisted.DockerRootFreeBytes, MinimumDockerFreeBytes: persisted.MinimumDockerFreeBytes, UpdatedAt: persisted.UpdatedAt,
 			}
 		} else if !store.IsNoRows(err) {
 			writeError(w, http.StatusServiceUnavailable, "could not read runner resource status")
@@ -77,12 +94,18 @@ func (s *Server) getResourceStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if status == nil {
-		writeJSON(w, http.StatusOK, map[string]any{
+		response := map[string]any{
 			"execution_enabled": s.Config.ExecutionEnabled,
 			"available":         false,
 			"telemetry":         "unavailable",
 			"wait_reason":       "no_runner_report",
-		})
+		}
+		if isInstanceAdmin(r) {
+			response["storage_telemetry"] = "unavailable"
+			response["docker_root_free_bytes"] = int64(0)
+			response["minimum_docker_free_bytes"] = int64(0)
+		}
+		writeJSON(w, http.StatusOK, response)
 		return
 	}
 	copy := *status
@@ -91,7 +114,7 @@ func (s *Server) getResourceStatus(w http.ResponseWriter, r *http.Request) {
 	if stale {
 		telemetry = "stale"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"execution_enabled":           s.Config.ExecutionEnabled,
 		"available":                   true,
 		"stale":                       stale,
@@ -102,7 +125,18 @@ func (s *Server) getResourceStatus(w http.ResponseWriter, r *http.Request) {
 		"effective_memory_free_bytes": copy.EffectiveMemoryFreeBytes,
 		"effective_cpu_cores":         copy.EffectiveCPUCores,
 		"updated_at":                  copy.UpdatedAt,
-	})
+	}
+	if isInstanceAdmin(r) {
+		response["storage_telemetry"] = copy.StorageTelemetry
+		response["docker_root_free_bytes"] = copy.DockerRootFreeBytes
+		response["minimum_docker_free_bytes"] = copy.MinimumDockerFreeBytes
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func isInstanceAdmin(r *http.Request) bool {
+	user, ok := currentUser(r)
+	return ok && user.Role == "admin"
 }
 
 func validAdmissionProfile(profile string) bool {
@@ -112,6 +146,15 @@ func validAdmissionProfile(profile string) bool {
 func validTelemetryState(state string) bool {
 	switch state {
 	case "healthy", "degraded", "unavailable", "invalid", "stale":
+		return true
+	default:
+		return false
+	}
+}
+
+func validStorageTelemetry(state string) bool {
+	switch state {
+	case "available", "unavailable", "invalid":
 		return true
 	default:
 		return false

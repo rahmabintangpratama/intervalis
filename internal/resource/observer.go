@@ -31,6 +31,10 @@ func DefaultPaths() Paths {
 type Snapshot struct {
 	ObservedAt time.Time
 
+	StorageTelemetry        StorageTelemetryState
+	DockerRootFreeBytes     int64
+	DockerStorageObservedAt time.Time
+
 	HostMemoryTotalBytes     int64
 	HostMemoryAvailableBytes int64
 	CgroupMemoryCurrentBytes int64

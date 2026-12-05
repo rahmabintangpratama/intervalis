@@ -1,0 +1,13 @@
+services:
+  runner:
+    environment:
+      INTERVALIS_DOCKER_DATA_ROOT: ${INTERVALIS_DOCKER_DATA_ROOT:?Set INTERVALIS_DOCKER_DATA_ROOT to Docker's exact data-root path}
+      INTERVALIS_DOCKER_ROOT_PATH: /run/intervalis/docker-root
+      INTERVALIS_MIN_DOCKER_FREE_BYTES: ${INTERVALIS_MIN_DOCKER_FREE_BYTES:-1073741824}
+    volumes:
+      - type: bind
+        source: ${INTERVALIS_DOCKER_DATA_ROOT:?Set INTERVALIS_DOCKER_DATA_ROOT to Docker's exact data-root path}
+        target: /run/intervalis/docker-root
+        read_only: true
+        bind:
+          create_host_path: false

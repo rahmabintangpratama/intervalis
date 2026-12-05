@@ -33,6 +33,7 @@ This is the target behavior. Repository initialization and early implementation 
 
 - Surface waiting reasons: dependency, not-yet-eligible, retry delay, concurrency, resource capacity/pressure, and runner unavailable.
 - Show the most recent authenticated Runner resource profile, telemetry freshness/state, effective CPU and memory capacity, and current admission waiting reason; missing and stale reports must remain visibly unavailable.
+- Instance administrators can inspect authenticated Docker data-root free-space telemetry and the deployment-configured reserve; when a positive reserve is enabled, unavailable/stale or below-reserve measurements defer work.
 - Record attempt owner, lease/heartbeat, fencing generation, exit result, start/end, effective limits, and measured resources where available.
 - Represent unknown outcomes and reconciliation explicitly. Do not silently label a possibly executed task as never started.
 - Logs, structured outputs, artifacts, runner health/capacity, audit events, and retention are discoverable and access-controlled.

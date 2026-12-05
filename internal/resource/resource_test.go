@@ -149,6 +149,45 @@ func TestDecideFailsClosedOnMissingCapacity(t *testing.T) {
 	}
 }
 
+func TestDecideEnforcesConfiguredDockerStorageReserve(t *testing.T) {
+	policy := testPolicy()
+	policy.MinimumDockerFreeBytes = 200
+	snapshot := testSnapshot()
+	snapshot.StorageTelemetry = StorageTelemetryAvailable
+	snapshot.DockerRootFreeBytes = 201
+	snapshot.DockerStorageObservedAt = time.Now()
+	if got := Decide(snapshot, policy.DefaultRequest(), Reservations{}, policy); !got.Admitted || got.MinimumDockerFreeBytes != 200 || got.DockerRootFreeBytes != 201 {
+		t.Fatalf("sufficient Docker storage should admit and expose reserve values: %+v", got)
+	}
+
+	snapshot.DockerRootFreeBytes = 199
+	if got := Decide(snapshot, policy.DefaultRequest(), Reservations{}, policy); got.Admitted || got.Reason != WaitDockerStorageReserve {
+		t.Fatalf("low Docker free space should wait: %+v", got)
+	}
+
+	snapshot.DockerRootFreeBytes = 201
+	snapshot.StorageTelemetry = StorageTelemetryUnavailable
+	if got := Decide(snapshot, policy.DefaultRequest(), Reservations{}, policy); got.Admitted || got.Reason != WaitDockerStorageUnavailable {
+		t.Fatalf("missing Docker storage measurement should fail closed: %+v", got)
+	}
+
+	snapshot.StorageTelemetry = StorageTelemetryAvailable
+	snapshot.DockerStorageObservedAt = time.Now().Add(-MaxSnapshotAge - time.Second)
+	if got := Decide(snapshot, policy.DefaultRequest(), Reservations{}, policy); got.Admitted || got.Reason != WaitDockerStorageUnavailable || got.StorageTelemetry != StorageTelemetryInvalid {
+		t.Fatalf("stale Docker storage measurement should fail closed: %+v", got)
+	}
+}
+
+func TestUnconfiguredDockerStorageDoesNotChangeExistingAdmission(t *testing.T) {
+	policy := testPolicy()
+	snapshot := testSnapshot()
+	snapshot.StorageTelemetry = StorageTelemetryUnavailable
+	decision := Decide(snapshot, policy.DefaultRequest(), Reservations{}, policy)
+	if !decision.Admitted || decision.StorageTelemetry != StorageTelemetryUnavailable || decision.MinimumDockerFreeBytes != 0 {
+		t.Fatalf("zero reserve should preserve current admission while reporting unavailable storage: %+v", decision)
+	}
+}
+
 func TestDefaultPolicyFailsClosedWhenHostIOPressureIsMissing(t *testing.T) {
 	policy := DefaultPolicy()
 	snapshot := testSnapshot()

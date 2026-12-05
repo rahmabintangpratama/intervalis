@@ -28,9 +28,12 @@ type RunnerResourceStatus struct {
 	RunnerID                 string    `json:"runner_id"`
 	Profile                  string    `json:"profile"`
 	Telemetry                string    `json:"telemetry"`
+	StorageTelemetry         string    `json:"storage_telemetry"`
 	WaitReason               string    `json:"wait_reason"`
 	EffectiveMemoryFreeBytes int64     `json:"effective_memory_free_bytes"`
 	EffectiveCPUCores        float64   `json:"effective_cpu_cores"`
+	DockerRootFreeBytes      int64     `json:"docker_root_free_bytes"`
+	MinimumDockerFreeBytes   int64     `json:"minimum_docker_free_bytes"`
 	UpdatedAt                time.Time `json:"updated_at"`
 }
 
@@ -83,7 +86,8 @@ func (s *Store) AuthenticateRunner(ctx context.Context, tokenHash string) (strin
 
 func (s *Store) ListRunners(ctx context.Context) ([]RunnerAdminItem, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT r.runner_id,r.name,r.enabled,r.created_at,r.updated_at,r.last_seen_at,r.revoked_at,
-		s.runner_id,s.profile,s.telemetry,s.wait_reason,s.effective_memory_free_bytes,s.effective_cpu_cores,s.updated_at
+		s.runner_id,s.profile,s.telemetry,s.storage_telemetry,s.wait_reason,s.effective_memory_free_bytes,s.effective_cpu_cores,
+		s.docker_root_free_bytes,s.minimum_docker_free_bytes,s.updated_at
 		FROM intervalis_runners r LEFT JOIN intervalis_runner_resource_status s ON s.runner_id=r.runner_id
 		ORDER BY lower(r.name),r.runner_id`)
 	if err != nil {
@@ -93,18 +97,20 @@ func (s *Store) ListRunners(ctx context.Context) ([]RunnerAdminItem, error) {
 	items := make([]RunnerAdminItem, 0)
 	for rows.Next() {
 		var item RunnerAdminItem
-		var statusRunnerID, profile, telemetry, waitReason *string
+		var statusRunnerID, profile, telemetry, storageTelemetry, waitReason *string
 		var memory *int64
 		var cpu *float64
+		var dockerFree, dockerReserve *int64
 		var statusUpdated *time.Time
 		if err := rows.Scan(&item.ID, &item.Name, &item.Enabled, &item.CreatedAt, &item.UpdatedAt, &item.LastSeenAt, &item.RevokedAt,
-			&statusRunnerID, &profile, &telemetry, &waitReason, &memory, &cpu, &statusUpdated); err != nil {
+			&statusRunnerID, &profile, &telemetry, &storageTelemetry, &waitReason, &memory, &cpu, &dockerFree, &dockerReserve, &statusUpdated); err != nil {
 			return nil, err
 		}
 		if statusRunnerID != nil {
 			item.ResourceStatus = &RunnerResourceStatus{
-				RunnerID: *statusRunnerID, Profile: *profile, Telemetry: *telemetry, WaitReason: *waitReason,
-				EffectiveMemoryFreeBytes: *memory, EffectiveCPUCores: *cpu, UpdatedAt: *statusUpdated,
+				RunnerID: *statusRunnerID, Profile: *profile, Telemetry: *telemetry, StorageTelemetry: *storageTelemetry, WaitReason: *waitReason,
+				EffectiveMemoryFreeBytes: *memory, EffectiveCPUCores: *cpu, DockerRootFreeBytes: *dockerFree,
+				MinimumDockerFreeBytes: *dockerReserve, UpdatedAt: *statusUpdated,
 			}
 			item.StatusStale = time.Since(*statusUpdated) > 30*time.Second
 		}
@@ -191,18 +197,21 @@ func (s *Store) RotateRunnerToken(ctx context.Context, actor uuid.UUID, runnerID
 }
 
 func (s *Store) RecordRunnerResourceStatus(ctx context.Context, status RunnerResourceStatus) error {
-	_, err := s.Pool.Exec(ctx, `INSERT INTO intervalis_runner_resource_status(runner_id,profile,telemetry,wait_reason,effective_memory_free_bytes,effective_cpu_cores,updated_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7)
-		ON CONFLICT (runner_id) DO UPDATE SET profile=EXCLUDED.profile,telemetry=EXCLUDED.telemetry,wait_reason=EXCLUDED.wait_reason,
-		effective_memory_free_bytes=EXCLUDED.effective_memory_free_bytes,effective_cpu_cores=EXCLUDED.effective_cpu_cores,updated_at=EXCLUDED.updated_at`,
-		status.RunnerID, status.Profile, status.Telemetry, status.WaitReason, status.EffectiveMemoryFreeBytes, status.EffectiveCPUCores, status.UpdatedAt)
+	_, err := s.Pool.Exec(ctx, `INSERT INTO intervalis_runner_resource_status(runner_id,profile,telemetry,storage_telemetry,wait_reason,effective_memory_free_bytes,effective_cpu_cores,docker_root_free_bytes,minimum_docker_free_bytes,updated_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		ON CONFLICT (runner_id) DO UPDATE SET profile=EXCLUDED.profile,telemetry=EXCLUDED.telemetry,storage_telemetry=EXCLUDED.storage_telemetry,wait_reason=EXCLUDED.wait_reason,
+		effective_memory_free_bytes=EXCLUDED.effective_memory_free_bytes,effective_cpu_cores=EXCLUDED.effective_cpu_cores,
+		docker_root_free_bytes=EXCLUDED.docker_root_free_bytes,minimum_docker_free_bytes=EXCLUDED.minimum_docker_free_bytes,updated_at=EXCLUDED.updated_at`,
+		status.RunnerID, status.Profile, status.Telemetry, status.StorageTelemetry, status.WaitReason, status.EffectiveMemoryFreeBytes,
+		status.EffectiveCPUCores, status.DockerRootFreeBytes, status.MinimumDockerFreeBytes, status.UpdatedAt)
 	return err
 }
 
 func (s *Store) LatestRunnerResourceStatus(ctx context.Context) (RunnerResourceStatus, error) {
 	var status RunnerResourceStatus
-	err := s.Pool.QueryRow(ctx, `SELECT runner_id,profile,telemetry,wait_reason,effective_memory_free_bytes,effective_cpu_cores,updated_at
+	err := s.Pool.QueryRow(ctx, `SELECT runner_id,profile,telemetry,storage_telemetry,wait_reason,effective_memory_free_bytes,effective_cpu_cores,docker_root_free_bytes,minimum_docker_free_bytes,updated_at
 		FROM intervalis_runner_resource_status ORDER BY updated_at DESC,runner_id LIMIT 1`).
-		Scan(&status.RunnerID, &status.Profile, &status.Telemetry, &status.WaitReason, &status.EffectiveMemoryFreeBytes, &status.EffectiveCPUCores, &status.UpdatedAt)
+		Scan(&status.RunnerID, &status.Profile, &status.Telemetry, &status.StorageTelemetry, &status.WaitReason,
+			&status.EffectiveMemoryFreeBytes, &status.EffectiveCPUCores, &status.DockerRootFreeBytes, &status.MinimumDockerFreeBytes, &status.UpdatedAt)
 	return status, err
 }

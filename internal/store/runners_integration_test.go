@@ -69,16 +69,16 @@ func TestPostgresRunnerRegistrationRotationRevocationAndStatus(t *testing.T) {
 	if _, err := st.AuthenticateRunner(ctx, auth.HashToken("invalid-token")); !errors.Is(err, ErrRunnerNotFound) {
 		t.Fatalf("invalid token error=%v", err)
 	}
-	status := RunnerResourceStatus{RunnerID: runner.ID, Profile: "development", Telemetry: "degraded", WaitReason: "pressure", EffectiveMemoryFreeBytes: 4096, EffectiveCPUCores: 1.25, UpdatedAt: time.Now().UTC()}
+	status := RunnerResourceStatus{RunnerID: runner.ID, Profile: "development", Telemetry: "degraded", StorageTelemetry: "available", WaitReason: "pressure", EffectiveMemoryFreeBytes: 4096, EffectiveCPUCores: 1.25, DockerRootFreeBytes: 987654321, MinimumDockerFreeBytes: 100000, UpdatedAt: time.Now().UTC()}
 	if err := st.RecordRunnerResourceStatus(ctx, status); err != nil {
 		t.Fatal(err)
 	}
 	latest, err := st.LatestRunnerResourceStatus(ctx)
-	if err != nil || latest.RunnerID != runner.ID || latest.Telemetry != status.Telemetry {
+	if err != nil || latest.RunnerID != runner.ID || latest.Telemetry != status.Telemetry || latest.StorageTelemetry != status.StorageTelemetry || latest.DockerRootFreeBytes != status.DockerRootFreeBytes || latest.MinimumDockerFreeBytes != status.MinimumDockerFreeBytes {
 		t.Fatalf("latest runner status=%#v err=%v", latest, err)
 	}
 	items, err := st.ListRunners(ctx)
-	if err != nil || len(items) != 1 || items[0].ResourceStatus == nil || items[0].ResourceStatus.Profile != status.Profile || items[0].StatusStale {
+	if err != nil || len(items) != 1 || items[0].ResourceStatus == nil || items[0].ResourceStatus.Profile != status.Profile || items[0].ResourceStatus.DockerRootFreeBytes != status.DockerRootFreeBytes || items[0].ResourceStatus.MinimumDockerFreeBytes != status.MinimumDockerFreeBytes || items[0].StatusStale {
 		t.Fatalf("runner status list=%#v err=%v", items, err)
 	}
 	rotated, secondToken, err := st.RotateRunnerToken(ctx, actor, runner.ID)

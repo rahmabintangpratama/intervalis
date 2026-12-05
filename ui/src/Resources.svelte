@@ -31,6 +31,13 @@
 
   async function refresh() { refreshing = true; await load(); refreshing = false; }
   function bytes(value: number) { return value >= 1024 ** 3 ? `${(value / 1024 ** 3).toFixed(2)} GiB` : `${(value / 1024 ** 2).toFixed(0)} MiB`; }
+  function storageBytes(value: number) {
+    if (!Number.isFinite(value) || value < 0) return 'Unavailable';
+    if (value < 1024) return `${value} B`;
+    if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KiB`;
+    if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MiB`;
+    return `${(value / 1024 ** 3).toFixed(2)} GiB`;
+  }
 </script>
 
 <svelte:head><title>Resources · Intervalis</title></svelte:head>
@@ -59,17 +66,21 @@
   </section>
   <section class="resource-status" aria-labelledby="telemetry-heading">
     <div class="resource-status-heading"><div><h2 id="telemetry-heading">Runner diagnostics</h2><p>Reported capacity and admission condition for registered Runners.</p></div></div>
+    <p class="resource-status-message">Storage readings cover only the filesystem at a Runner's explicitly mounted Docker data-root. A configured free-space reserve blocks admission when its reading is unavailable or below the reserve. Intervalis does not inspect other host paths or remove images.</p>
     {#if !runners.length}<p class="resource-status-message">No Runner has been registered.</p>
     {:else}{#each runners as runner (runner.id)}
       {@const status = runner.resource_status}
+      {@const storageTelemetry = runner.status_stale ? 'stale' : (status?.storage_telemetry ?? 'unavailable')}
       <article class="resource-runner-diagnostic">
         <h3>{runner.name} <span class="muted-value">{runner.id}</span></h3>
-        {#if !status}<p class="resource-status-message">{runner.enabled ? 'No resource report has been received.' : 'Runner is disabled.'}</p>
+        {#if !status}<p class="resource-status-message">{runner.enabled ? 'No resource report has been received.' : 'Runner is disabled.'} Docker data-root free space is unavailable; no configured reserve was reported.</p>
         {:else}<div class="resource-status-values">
           <div><span>Profile</span><strong>{status.profile}</strong></div>
           <div><span>Telemetry</span><strong class:warning-text={runner.status_stale || status.telemetry !== 'healthy'}>{runner.status_stale ? 'stale' : status.telemetry}</strong></div>
           <div><span>Effective memory capacity</span><strong>{bytes(status.effective_memory_free_bytes)}</strong></div>
           <div><span>Effective CPU capacity</span><strong>{status.effective_cpu_cores.toFixed(2)} cores</strong></div>
+          <div><span>Docker data-root free space</span><strong class:warning-text={storageTelemetry !== 'available'}>{storageTelemetry === 'available' ? storageBytes(status.docker_root_free_bytes) : storageTelemetry}</strong></div>
+          <div><span>Configured free-space reserve</span><strong>{status.minimum_docker_free_bytes > 0 ? storageBytes(status.minimum_docker_free_bytes) : 'Not configured'}</strong></div>
           <div><span>Admission wait reason</span><strong>{status.wait_reason || 'None reported'}</strong></div>
         </div><p class="resource-status-updated">Updated {timeLabel(status.updated_at)}</p>{/if}
       </article>

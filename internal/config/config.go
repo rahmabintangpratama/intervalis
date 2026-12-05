@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,29 +13,32 @@ import (
 )
 
 type Config struct {
-	DatabaseURL           string
-	ListenAddr            string
-	UIDir                 string
-	ArtifactDir           string
-	CoreTLSCertFile       string
-	CoreTLSKeyFile        string
-	RunnerAddr            string
-	RunnerToken           string
-	RunnerID              string
-	SetupToken            string
-	SecretEncryptionKey   []byte
-	SecretEncryptionKeyID string
-	AllowedOrigins        []string
-	SessionCookieSecure   bool
-	AllowedImages         []string
-	AllowMutableImages    bool
-	PollInterval          time.Duration
-	LeaseDuration         time.Duration
-	MaxLogBytes           int
-	DBMaxConns            int32
-	ExecutionEnabled      bool
-	ResourceProfile       string
-	AllowPressureFallback bool
+	DatabaseURL            string
+	ListenAddr             string
+	UIDir                  string
+	ArtifactDir            string
+	CoreTLSCertFile        string
+	CoreTLSKeyFile         string
+	RunnerAddr             string
+	RunnerToken            string
+	RunnerID               string
+	SetupToken             string
+	SecretEncryptionKey    []byte
+	SecretEncryptionKeyID  string
+	AllowedOrigins         []string
+	SessionCookieSecure    bool
+	AllowedImages          []string
+	AllowMutableImages     bool
+	PollInterval           time.Duration
+	LeaseDuration          time.Duration
+	MaxLogBytes            int
+	DBMaxConns             int32
+	ExecutionEnabled       bool
+	ResourceProfile        string
+	AllowPressureFallback  bool
+	DockerDataRoot         string
+	DockerRootPath         string
+	MinimumDockerFreeBytes int64
 }
 
 func LoadCore() (Config, error) {
@@ -119,11 +124,46 @@ func LoadRunner() (Config, error) {
 	if _, err := resource.PolicyForProfile(profile, fallback); err != nil {
 		return Config{}, fmt.Errorf("invalid resource policy: %w", err)
 	}
-	c := Config{RunnerAddr: env("CORE_URL", "http://core:8080"), RunnerToken: os.Getenv("INTERVALIS_RUNNER_TOKEN"), RunnerID: env("RUNNER_ID", "runner-1"), PollInterval: 2 * time.Second, LeaseDuration: 30 * time.Second, MaxLogBytes: 64 * 1024, ResourceProfile: profile, AllowPressureFallback: fallback}
+	minimumDockerFreeBytes, err := parseNonnegativeBytesEnv("INTERVALIS_MIN_DOCKER_FREE_BYTES")
+	if err != nil {
+		return Config{}, err
+	}
+	dockerDataRoot := strings.TrimSpace(os.Getenv("INTERVALIS_DOCKER_DATA_ROOT"))
+	dockerRootPath := strings.TrimSpace(os.Getenv("INTERVALIS_DOCKER_ROOT_PATH"))
+	if (dockerDataRoot == "") != (dockerRootPath == "") {
+		return Config{}, fmt.Errorf("INTERVALIS_DOCKER_DATA_ROOT and INTERVALIS_DOCKER_ROOT_PATH must be configured together")
+	}
+	if minimumDockerFreeBytes > 0 && (dockerDataRoot == "" || dockerRootPath == "") {
+		return Config{}, fmt.Errorf("a positive INTERVALIS_MIN_DOCKER_FREE_BYTES requires both Docker root paths")
+	}
+	if dockerDataRoot != "" && (!filepath.IsAbs(dockerDataRoot) || filepath.Clean(dockerDataRoot) != dockerDataRoot || dockerDataRoot == string(filepath.Separator)) {
+		return Config{}, fmt.Errorf("INTERVALIS_DOCKER_DATA_ROOT must be a clean absolute path other than the host root")
+	}
+	if dockerRootPath != "" && (!filepath.IsAbs(dockerRootPath) || filepath.Clean(dockerRootPath) != dockerRootPath || dockerRootPath == string(filepath.Separator)) {
+		return Config{}, fmt.Errorf("INTERVALIS_DOCKER_ROOT_PATH must be a clean absolute mount path other than the filesystem root")
+	}
+	c := Config{RunnerAddr: env("CORE_URL", "http://core:8080"), RunnerToken: os.Getenv("INTERVALIS_RUNNER_TOKEN"), RunnerID: env("RUNNER_ID", "runner-1"), PollInterval: 2 * time.Second, LeaseDuration: 30 * time.Second, MaxLogBytes: 64 * 1024, ResourceProfile: profile, AllowPressureFallback: fallback, DockerDataRoot: dockerDataRoot, DockerRootPath: dockerRootPath, MinimumDockerFreeBytes: minimumDockerFreeBytes}
 	if c.RunnerToken == "" {
 		return c, fmt.Errorf("INTERVALIS_RUNNER_TOKEN is required")
 	}
 	return c, nil
+}
+
+func parseNonnegativeBytesEnv(name string) (int64, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return 0, nil
+	}
+	for _, character := range value {
+		if character < '0' || character > '9' {
+			return 0, fmt.Errorf("%s must be a nonnegative decimal integer", name)
+		}
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a nonnegative decimal integer", name)
+	}
+	return parsed, nil
 }
 
 func parseBoolEnv(name string, fallback bool) (bool, error) {

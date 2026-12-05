@@ -478,14 +478,17 @@ func TestAdmissionReportIsSentOnChangeAndPeriodically(t *testing.T) {
 			t.Errorf("missing Runner authorization")
 		}
 		var payload struct {
-			Profile    string `json:"profile"`
-			Telemetry  string `json:"telemetry"`
-			WaitReason string `json:"wait_reason"`
+			Profile                string `json:"profile"`
+			Telemetry              string `json:"telemetry"`
+			WaitReason             string `json:"wait_reason"`
+			StorageTelemetry       string `json:"storage_telemetry"`
+			DockerRootFreeBytes    int64  `json:"docker_root_free_bytes"`
+			MinimumDockerFreeBytes int64  `json:"minimum_docker_free_bytes"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Errorf("decode report: %v", err)
 		}
-		if payload.Profile != "development" || payload.Telemetry != "degraded" || payload.WaitReason != "host_memory_pressure" {
+		if payload.Profile != "development" || payload.Telemetry != "degraded" || payload.WaitReason != "host_memory_pressure" || payload.StorageTelemetry != "available" || payload.DockerRootFreeBytes != 2*resource.MiB || payload.MinimumDockerFreeBytes != resource.MiB {
 			t.Errorf("unexpected report payload: %+v", payload)
 		}
 		requests.Add(1)
@@ -496,7 +499,7 @@ func TestAdmissionReportIsSentOnChangeAndPeriodically(t *testing.T) {
 		cfg:    config.Config{RunnerAddr: srv.URL, RunnerID: "runner-test", RunnerToken: "token", ResourceProfile: "development"},
 		client: srv.Client(), logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	decision := resource.Decision{Telemetry: resource.TelemetryDegraded, EffectiveMemoryFreeBytes: 256 * resource.MiB, EffectiveCPUCores: 2}
+	decision := resource.Decision{Telemetry: resource.TelemetryDegraded, EffectiveMemoryFreeBytes: 256 * resource.MiB, EffectiveCPUCores: 2, StorageTelemetry: resource.StorageTelemetryAvailable, DockerRootFreeBytes: 2 * resource.MiB, MinimumDockerFreeBytes: resource.MiB}
 	r.reportAdmission(context.Background(), decision, resource.WaitMemoryPressure)
 	r.reportAdmission(context.Background(), decision, resource.WaitMemoryPressure)
 	if requests.Load() != 1 {
@@ -507,6 +510,88 @@ func TestAdmissionReportIsSentOnChangeAndPeriodically(t *testing.T) {
 	if requests.Load() != 2 {
 		t.Fatalf("periodic refresh was not sent, requests=%d", requests.Load())
 	}
+}
+
+func TestDockerStorageMeasurementRequiresMatchingDaemonRootAndDefersWhenLow(t *testing.T) {
+	dir := t.TempDir()
+	docker := filepath.Join(dir, "docker")
+	rootOutput := filepath.Join(dir, "docker-root-output")
+	script := "#!/bin/sh\n[ \"$1\" = info ] && [ \"$2\" = '--format={{.DockerRootDir}}' ] || exit 2\ncat \"$DOCKER_ROOT_OUTPUT\"\n"
+	if err := os.WriteFile(docker, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootOutput, []byte("/var/lib/docker\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("DOCKER_ROOT_OUTPUT", rootOutput)
+
+	freeBytes := int64(2 * 1024 * resource.MiB)
+	measureCalls := 0
+	r := &runner{
+		cfg: config.Config{DockerDataRoot: "/var/lib/docker", DockerRootPath: "/run/intervalis/docker-root", MinimumDockerFreeBytes: 1024 * resource.MiB},
+		dockerRootFreeBytes: func(path string) (int64, error) {
+			measureCalls++
+			if path != "/run/intervalis/docker-root" {
+				t.Errorf("measured unexpected Docker root path %q", path)
+			}
+			return freeBytes, nil
+		},
+	}
+	policy := testAdmissionPolicy()
+	applyRunnerStoragePolicy(&policy, r.cfg)
+	decisionFor := func() resource.Decision {
+		t.Helper()
+		snapshot := admissionTestSnapshot()
+		r.observeDockerStorage(context.Background(), &snapshot)
+		return resource.Decide(snapshot, policy.DefaultRequest(), resource.Reservations{}, policy)
+	}
+	if got := decisionFor(); !got.Admitted || got.StorageTelemetry != resource.StorageTelemetryAvailable {
+		t.Fatalf("sufficient measured space should admit: %+v", got)
+	}
+	if got := decisionFor(); !got.Admitted || measureCalls != 1 {
+		t.Fatalf("fresh storage sample should be reused between bounded measurement cycles: %+v calls=%d", got, measureCalls)
+	}
+	r.storageCheckedAt = time.Now().Add(-storageCheckInterval)
+	freeBytes = 512 * resource.MiB
+	if got := decisionFor(); got.Admitted || got.Reason != resource.WaitDockerStorageReserve || got.DockerRootFreeBytes != freeBytes {
+		t.Fatalf("low measured space should defer: %+v", got)
+	}
+	if measureCalls != 2 {
+		t.Fatalf("storage measurement calls=%d want 2", measureCalls)
+	}
+
+	if err := os.WriteFile(rootOutput, []byte("/var/lib/other\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.storageCheckedAt = time.Now().Add(-storageCheckInterval)
+	if got := decisionFor(); got.Admitted || got.Reason != resource.WaitDockerStorageUnavailable || got.StorageTelemetry != resource.StorageTelemetryInvalid {
+		t.Fatalf("mismatched Docker daemon root should fail closed: %+v", got)
+	}
+	if measureCalls != 2 {
+		t.Fatalf("mismatched root was measured; calls=%d want 2", measureCalls)
+	}
+	if err := os.WriteFile(rootOutput, []byte("/var/lib/docker\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.storageCheckedAt = time.Now().Add(-storageCheckInterval)
+	r.dockerRootFreeBytes = func(string) (int64, error) { return 0, errors.New("synthetic statfs failure") }
+	if got := decisionFor(); got.Admitted || got.Reason != resource.WaitDockerStorageUnavailable || got.StorageTelemetry != resource.StorageTelemetryInvalid {
+		t.Fatalf("failed filesystem measurement should fail closed: %+v", got)
+	}
+}
+
+func TestRunnerStorageReservePropagatesToAdmissionPolicy(t *testing.T) {
+	policy := testAdmissionPolicy()
+	applyRunnerStoragePolicy(&policy, config.Config{MinimumDockerFreeBytes: 768 * resource.MiB})
+	if policy.MinimumDockerFreeBytes != 768*resource.MiB {
+		t.Fatalf("minimum Docker free bytes=%d want %d", policy.MinimumDockerFreeBytes, 768*resource.MiB)
+	}
+}
+
+func testAdmissionPolicy() resource.Policy {
+	policy, _ := resource.PolicyForProfile("development", true)
+	return policy
 }
 
 func TestPollDoesNotClaimWhenCoreExecutionIsDisabled(t *testing.T) {

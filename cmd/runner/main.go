@@ -31,23 +31,31 @@ import (
 )
 
 type runner struct {
-	cfg                    config.Config
-	client                 *http.Client
-	logger                 *slog.Logger
-	heartbeatInterval      time.Duration
-	waitReason             string
-	lastTelemetry          resource.TelemetryState
-	lastWaitReason         resource.WaitReason
-	lastReportAt           time.Time
-	lastReportedTelemetry  resource.TelemetryState
-	lastReportedWaitReason resource.WaitReason
-	lastReconcile          time.Time
-	runtimeCheckedAt       time.Time
-	runtimeCheckErr        error
-	runtimeInfo            dockerRuntimeInfo
+	cfg                          config.Config
+	client                       *http.Client
+	logger                       *slog.Logger
+	heartbeatInterval            time.Duration
+	waitReason                   string
+	lastTelemetry                resource.TelemetryState
+	lastWaitReason               resource.WaitReason
+	lastStorageTelemetry         resource.StorageTelemetryState
+	lastReportAt                 time.Time
+	lastReportedTelemetry        resource.TelemetryState
+	lastReportedWaitReason       resource.WaitReason
+	lastReportedStorageTelemetry resource.StorageTelemetryState
+	lastReconcile                time.Time
+	runtimeCheckedAt             time.Time
+	runtimeCheckErr              error
+	runtimeInfo                  dockerRuntimeInfo
+	dockerRootFreeBytes          func(string) (int64, error)
+	storageCheckedAt             time.Time
+	storageTelemetry             resource.StorageTelemetryState
+	storageFreeBytes             int64
+	storageObservedAt            time.Time
 }
 
 type dockerRuntimeInfo struct {
+	DockerRootDir string `json:"DockerRootDir"`
 	OSType        string `json:"OSType"`
 	CgroupVersion string `json:"CgroupVersion"`
 	NCPU          int    `json:"NCPU"`
@@ -59,6 +67,7 @@ type dockerRuntimeInfo struct {
 }
 
 const runtimeCheckInterval = 30 * time.Second
+const storageCheckInterval = 5 * time.Second
 
 type completion struct {
 	RunnerID     string          `json:"runner_id"`
@@ -226,7 +235,11 @@ func (r *runner) poll(ctx context.Context) error {
 }
 
 func (r *runner) reportAdmission(ctx context.Context, decision resource.Decision, reason resource.WaitReason) {
-	if r.lastReportedTelemetry == decision.Telemetry && r.lastReportedWaitReason == reason && time.Since(r.lastReportAt) < 30*time.Second {
+	storageTelemetry := decision.StorageTelemetry
+	if storageTelemetry == "" {
+		storageTelemetry = resource.StorageTelemetryUnavailable
+	}
+	if r.lastReportedTelemetry == decision.Telemetry && r.lastReportedWaitReason == reason && r.lastReportedStorageTelemetry == storageTelemetry && time.Since(r.lastReportAt) < 30*time.Second {
 		return
 	}
 	report := struct {
@@ -236,10 +249,14 @@ func (r *runner) reportAdmission(ctx context.Context, decision resource.Decision
 		WaitReason               string  `json:"wait_reason"`
 		EffectiveMemoryFreeBytes int64   `json:"effective_memory_free_bytes"`
 		EffectiveCPUCores        float64 `json:"effective_cpu_cores"`
+		StorageTelemetry         string  `json:"storage_telemetry"`
+		DockerRootFreeBytes      int64   `json:"docker_root_free_bytes"`
+		MinimumDockerFreeBytes   int64   `json:"minimum_docker_free_bytes"`
 	}{
 		RunnerID: r.cfg.RunnerID, Profile: r.cfg.ResourceProfile, Telemetry: string(decision.Telemetry),
 		WaitReason: string(reason), EffectiveMemoryFreeBytes: decision.EffectiveMemoryFreeBytes,
-		EffectiveCPUCores: decision.EffectiveCPUCores,
+		EffectiveCPUCores: decision.EffectiveCPUCores, StorageTelemetry: string(storageTelemetry),
+		DockerRootFreeBytes: decision.DockerRootFreeBytes, MinimumDockerFreeBytes: decision.MinimumDockerFreeBytes,
 	}
 	body, err := json.Marshal(report)
 	if err != nil {
@@ -266,22 +283,27 @@ func (r *runner) reportAdmission(ctx context.Context, decision resource.Decision
 	r.lastReportAt = time.Now()
 	r.lastReportedTelemetry = decision.Telemetry
 	r.lastReportedWaitReason = reason
+	r.lastReportedStorageTelemetry = storageTelemetry
 }
 
 // logAdmission emits operator-facing capacity and telemetry state only when
 // the admission state changes, keeping idle Runner logs bounded.
 func (r *runner) logAdmission(decision resource.Decision, reason resource.WaitReason) {
-	if r.lastTelemetry == decision.Telemetry && r.lastWaitReason == reason {
+	if r.lastTelemetry == decision.Telemetry && r.lastWaitReason == reason && r.lastStorageTelemetry == decision.StorageTelemetry {
 		return
 	}
 	r.lastTelemetry = decision.Telemetry
 	r.lastWaitReason = reason
+	r.lastStorageTelemetry = decision.StorageTelemetry
 	r.logger.Info("resource admission state",
 		"profile", r.cfg.ResourceProfile,
 		"telemetry", decision.Telemetry,
 		"wait_reason", reason,
 		"effective_memory_free_bytes", decision.EffectiveMemoryFreeBytes,
 		"effective_cpu_cores", decision.EffectiveCPUCores,
+		"storage_telemetry", decision.StorageTelemetry,
+		"docker_root_free_bytes", decision.DockerRootFreeBytes,
+		"minimum_docker_free_bytes", decision.MinimumDockerFreeBytes,
 	)
 }
 
@@ -316,6 +338,7 @@ func (r *runner) admissionDecision(ctx context.Context) (resource.Decision, erro
 	if err := r.verifyRuntime(ctx, snapshot); err != nil {
 		return resource.Decision{Reason: resource.WaitEnforcementUnavailable, Telemetry: resource.TelemetryUnavailable}, err
 	}
+	r.observeDockerStorage(ctx, &snapshot)
 	reservations, err := r.taskReservations(ctx)
 	if err != nil {
 		return resource.Decision{Reason: resource.WaitMetricsUnavailable}, err
@@ -324,7 +347,60 @@ func (r *runner) admissionDecision(ctx context.Context) (resource.Decision, erro
 	if err != nil {
 		return resource.Decision{Reason: resource.WaitPolicyInvalid}, err
 	}
+	applyRunnerStoragePolicy(&policy, r.cfg)
 	return resource.Decide(snapshot, policy.DefaultRequest(), reservations, policy), nil
+}
+
+func applyRunnerStoragePolicy(policy *resource.Policy, cfg config.Config) {
+	policy.MinimumDockerFreeBytes = cfg.MinimumDockerFreeBytes
+}
+
+func (r *runner) observeDockerStorage(ctx context.Context, snapshot *resource.Snapshot) {
+	if !r.storageCheckedAt.IsZero() && time.Since(r.storageCheckedAt) < storageCheckInterval {
+		snapshot.StorageTelemetry = r.storageTelemetry
+		snapshot.DockerRootFreeBytes = r.storageFreeBytes
+		snapshot.DockerStorageObservedAt = r.storageObservedAt
+		return
+	}
+	r.storageCheckedAt = time.Now()
+	snapshot.StorageTelemetry = resource.StorageTelemetryUnavailable
+	snapshot.DockerStorageObservedAt = time.Time{}
+	snapshot.DockerRootFreeBytes = 0
+	if r.cfg.DockerDataRoot == "" || r.cfg.DockerRootPath == "" {
+		r.storeDockerStorageSample(snapshot)
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	root, err := exec.CommandContext(checkCtx, "docker", "info", "--format={{.DockerRootDir}}").Output()
+	if err != nil {
+		r.storeDockerStorageSample(snapshot)
+		return
+	}
+	if strings.TrimSpace(string(root)) != r.cfg.DockerDataRoot {
+		snapshot.StorageTelemetry = resource.StorageTelemetryInvalid
+		r.storeDockerStorageSample(snapshot)
+		return
+	}
+	measure := r.dockerRootFreeBytes
+	if measure == nil {
+		measure = resource.DockerRootAvailableBytes
+	}
+	freeBytes, err := measure(r.cfg.DockerRootPath)
+	if err != nil || freeBytes < 0 {
+		r.storeDockerStorageSample(snapshot)
+		return
+	}
+	snapshot.StorageTelemetry = resource.StorageTelemetryAvailable
+	snapshot.DockerRootFreeBytes = freeBytes
+	snapshot.DockerStorageObservedAt = time.Now()
+	r.storeDockerStorageSample(snapshot)
+}
+
+func (r *runner) storeDockerStorageSample(snapshot *resource.Snapshot) {
+	r.storageTelemetry = snapshot.StorageTelemetry
+	r.storageFreeBytes = snapshot.DockerRootFreeBytes
+	r.storageObservedAt = snapshot.DockerStorageObservedAt
 }
 
 func (r *runner) verifyRuntime(ctx context.Context, snapshot resource.Snapshot) error {

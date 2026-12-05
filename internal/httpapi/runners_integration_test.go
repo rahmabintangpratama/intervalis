@@ -168,19 +168,41 @@ func TestRegisteredRunnerAuthBindsIdentityAndFencingPostgres(t *testing.T) {
 	if wrongCompletion := internal(betaToken, http.MethodPost, "/internal/v1/attempts/"+claimed.ID.String()+"/complete", string(completeBody)); wrongCompletion.Code != http.StatusConflict {
 		t.Fatalf("other runner completion status=%d body=%s", wrongCompletion.Code, wrongCompletion.Body.String())
 	}
-	resourceBody := `{"runner_id":"runner-beta","profile":"development","telemetry":"healthy","wait_reason":"","effective_memory_free_bytes":8192,"effective_cpu_cores":1}`
+	resourceBody := `{"runner_id":"runner-beta","profile":"development","telemetry":"healthy","storage_telemetry":"available","wait_reason":"","effective_memory_free_bytes":8192,"effective_cpu_cores":1,"docker_root_free_bytes":987654321,"minimum_docker_free_bytes":100000}`
 	if report := internal(betaToken, http.MethodPost, "/internal/v1/resource-status", resourceBody); report.Code != http.StatusNoContent {
 		t.Fatalf("runner status report=%d body=%s", report.Code, report.Body.String())
+	}
+	for _, body := range []string{
+		`{"runner_id":"runner-beta","profile":"development","telemetry":"healthy","storage_telemetry":"bogus","docker_root_free_bytes":0,"minimum_docker_free_bytes":0}`,
+		`{"runner_id":"runner-beta","profile":"development","telemetry":"healthy","storage_telemetry":"available","docker_root_free_bytes":-1,"minimum_docker_free_bytes":0}`,
+		`{"runner_id":"runner-beta","profile":"development","telemetry":"healthy","storage_telemetry":"available","docker_root_free_bytes":1,"minimum_docker_free_bytes":-1}`,
+		`{"runner_id":"runner-beta","profile":"development","telemetry":"healthy","storage_telemetry":"unavailable","docker_root_free_bytes":1,"minimum_docker_free_bytes":0}`,
+	} {
+		if invalid := internal(betaToken, http.MethodPost, "/internal/v1/resource-status", body); invalid.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("invalid storage status accepted: status=%d body=%s", invalid.Code, invalid.Body.String())
+		}
 	}
 	srv.resourceStatusMu.Lock()
 	srv.resourceStatus = nil
 	srv.resourceStatusMu.Unlock()
 	persistedStatus := adminRequest(http.MethodGet, "/api/v1/system/resources", "")
-	if persistedStatus.Code != http.StatusOK || !strings.Contains(persistedStatus.Body.String(), `"runner_id":"runner-beta"`) {
+	if persistedStatus.Code != http.StatusOK || !strings.Contains(persistedStatus.Body.String(), `"runner_id":"runner-beta"`) ||
+		!strings.Contains(persistedStatus.Body.String(), `"storage_telemetry":"available"`) || !strings.Contains(persistedStatus.Body.String(), `"docker_root_free_bytes":987654321`) ||
+		!strings.Contains(persistedStatus.Body.String(), `"minimum_docker_free_bytes":100000`) {
 		t.Fatalf("persisted latest runner status=%d body=%s", persistedStatus.Code, persistedStatus.Body.String())
 	}
+	viewerResources := viewerRequest(http.MethodGet, "/api/v1/system/resources", "")
+	if viewerResources.Code != http.StatusOK || strings.Contains(viewerResources.Body.String(), `"docker_root_free_bytes"`) || strings.Contains(viewerResources.Body.String(), `"storage_telemetry"`) {
+		t.Fatalf("non-admin resource summary disclosed Docker storage: status=%d body=%s", viewerResources.Code, viewerResources.Body.String())
+	}
+	legacyResourceBody := `{"runner_id":"runner-alpha","profile":"development","telemetry":"degraded","wait_reason":"legacy runner","effective_memory_free_bytes":4096,"effective_cpu_cores":0.5}`
+	if legacyReport := internal(alphaToken, http.MethodPost, "/internal/v1/resource-status", legacyResourceBody); legacyReport.Code != http.StatusNoContent {
+		t.Fatalf("legacy Runner report was rejected: status=%d body=%s", legacyReport.Code, legacyReport.Body.String())
+	}
 	list := adminRequest(http.MethodGet, "/api/v1/system/runners", "")
-	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), alphaToken) || strings.Contains(list.Body.String(), betaToken) || !strings.Contains(list.Body.String(), `"runner-beta"`) || !strings.Contains(list.Body.String(), `"resource_status"`) {
+	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), alphaToken) || strings.Contains(list.Body.String(), betaToken) ||
+		!strings.Contains(list.Body.String(), `"runner-beta"`) || !strings.Contains(list.Body.String(), `"resource_status"`) ||
+		!strings.Contains(list.Body.String(), `"storage_telemetry":"unavailable"`) || !strings.Contains(list.Body.String(), `"docker_root_free_bytes":0`) {
 		t.Fatalf("runner list exposed credentials or lost status: status=%d body=%s", list.Code, list.Body.String())
 	}
 	rotation := adminRequest(http.MethodPost, "/api/v1/system/runners/runner-beta/rotate-token", `{}`)

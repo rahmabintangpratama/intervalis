@@ -76,8 +76,9 @@ export interface UsageReport {
   artifacts: { count: number; bytes: number };
 }
 export interface RunnerResourceStatus {
-  runner_id: string; profile: string; telemetry: string; wait_reason: string;
-  effective_memory_free_bytes: number; effective_cpu_cores: number; updated_at: string;
+  runner_id: string; profile: string; telemetry: string; storage_telemetry: 'available' | 'unavailable' | 'invalid'; wait_reason: string;
+  effective_memory_free_bytes: number; effective_cpu_cores: number;
+  docker_root_free_bytes: number; minimum_docker_free_bytes: number; updated_at: string;
 }
 export interface RegisteredRunner {
   id: string; name: string; enabled: boolean; created_at: string; updated_at: string;
@@ -98,9 +99,12 @@ export interface ResourceStatus {
   runner_id?: string;
   profile?: 'development' | 'dedicated' | 'shared' | string;
   telemetry: 'healthy' | 'degraded' | 'unavailable' | 'invalid' | 'stale' | string;
+  storage_telemetry?: 'available' | 'unavailable' | 'invalid' | string;
   wait_reason?: string;
   effective_memory_free_bytes?: number;
   effective_cpu_cores?: number;
+  docker_root_free_bytes?: number;
+  minimum_docker_free_bytes?: number;
   updated_at?: string;
 }
 export interface ResourcePolicy {

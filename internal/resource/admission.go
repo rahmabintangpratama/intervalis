@@ -11,22 +11,24 @@ const MiB int64 = 1024 * 1024
 type WaitReason string
 
 const (
-	Admitted                   WaitReason = ""
-	WaitMetricsUnavailable     WaitReason = "resource_metrics_unavailable"
-	WaitPressureMetricsMissing WaitReason = "pressure_metrics_unavailable"
-	WaitPolicyInvalid          WaitReason = "resource_policy_invalid"
-	WaitRequestInvalid         WaitReason = "resource_request_invalid"
-	WaitRequestOverLimit       WaitReason = "per_attempt_limit_exceeded"
-	WaitConcurrency            WaitReason = "aggregate_concurrency_limit"
-	WaitAggregateMemory        WaitReason = "aggregate_memory_limit"
-	WaitAggregateCPU           WaitReason = "aggregate_cpu_limit"
-	WaitMemoryHeadroom         WaitReason = "host_memory_headroom"
-	WaitCPUHeadroom            WaitReason = "host_cpu_headroom"
-	WaitMemoryPressure         WaitReason = "host_memory_pressure"
-	WaitCPUPressure            WaitReason = "host_cpu_pressure"
-	WaitIOPressure             WaitReason = "host_io_pressure"
-	WaitTelemetryStale         WaitReason = "resource_telemetry_stale"
-	WaitEnforcementUnavailable WaitReason = "resource_enforcement_unavailable"
+	Admitted                     WaitReason = ""
+	WaitMetricsUnavailable       WaitReason = "resource_metrics_unavailable"
+	WaitPressureMetricsMissing   WaitReason = "pressure_metrics_unavailable"
+	WaitPolicyInvalid            WaitReason = "resource_policy_invalid"
+	WaitRequestInvalid           WaitReason = "resource_request_invalid"
+	WaitRequestOverLimit         WaitReason = "per_attempt_limit_exceeded"
+	WaitConcurrency              WaitReason = "aggregate_concurrency_limit"
+	WaitAggregateMemory          WaitReason = "aggregate_memory_limit"
+	WaitAggregateCPU             WaitReason = "aggregate_cpu_limit"
+	WaitMemoryHeadroom           WaitReason = "host_memory_headroom"
+	WaitCPUHeadroom              WaitReason = "host_cpu_headroom"
+	WaitMemoryPressure           WaitReason = "host_memory_pressure"
+	WaitCPUPressure              WaitReason = "host_cpu_pressure"
+	WaitIOPressure               WaitReason = "host_io_pressure"
+	WaitTelemetryStale           WaitReason = "resource_telemetry_stale"
+	WaitEnforcementUnavailable   WaitReason = "resource_enforcement_unavailable"
+	WaitDockerStorageUnavailable WaitReason = "docker_storage_unavailable"
+	WaitDockerStorageReserve     WaitReason = "docker_storage_below_reserve"
 )
 
 type TelemetryState string
@@ -37,6 +39,14 @@ const (
 	TelemetryUnavailable TelemetryState = "unavailable"
 	TelemetryInvalid     TelemetryState = "invalid"
 	TelemetryStale       TelemetryState = "stale"
+)
+
+type StorageTelemetryState string
+
+const (
+	StorageTelemetryAvailable   StorageTelemetryState = "available"
+	StorageTelemetryUnavailable StorageTelemetryState = "unavailable"
+	StorageTelemetryInvalid     StorageTelemetryState = "invalid"
 )
 
 const MaxSnapshotAge = 10 * time.Second
@@ -69,6 +79,7 @@ type Policy struct {
 	MemoryHeadroomBytes    int64
 	MemoryHeadroomFraction float64
 	CPUHeadroomCores       float64
+	MinimumDockerFreeBytes int64
 
 	DefaultAttemptMemoryBytes int64
 	DefaultAttemptCPUCores    float64
@@ -144,6 +155,9 @@ type Decision struct {
 	RequiredCPUHeadroomCores         float64
 	AggregateMemoryAfterRequestBytes int64
 	AggregateCPUAfterRequestCores    float64
+	StorageTelemetry                 StorageTelemetryState
+	DockerRootFreeBytes              int64
+	MinimumDockerFreeBytes           int64
 }
 
 func (p Policy) DefaultRequest() Request {
@@ -153,7 +167,18 @@ func (p Policy) DefaultRequest() Request {
 // Decide fails closed: missing capacity or required pressure metrics always
 // return a wait reason. It never counts swap as memory capacity.
 func Decide(s Snapshot, request Request, reservations Reservations, policy Policy) Decision {
-	d := Decision{EffectiveMemoryFreeBytes: s.EffectiveMemoryFreeBytes, EffectiveCPUCores: s.EffectiveCPUCores, Telemetry: TelemetryHealthy}
+	storageTelemetry := s.StorageTelemetry
+	if storageTelemetry == "" {
+		storageTelemetry = StorageTelemetryUnavailable
+	}
+	d := Decision{
+		EffectiveMemoryFreeBytes: s.EffectiveMemoryFreeBytes,
+		EffectiveCPUCores:        s.EffectiveCPUCores,
+		Telemetry:                TelemetryHealthy,
+		StorageTelemetry:         storageTelemetry,
+		DockerRootFreeBytes:      s.DockerRootFreeBytes,
+		MinimumDockerFreeBytes:   policy.MinimumDockerFreeBytes,
+	}
 	if !validPolicy(policy) {
 		d.Reason = WaitPolicyInvalid
 		return d
@@ -165,6 +190,17 @@ func Decide(s Snapshot, request Request, reservations Reservations, policy Polic
 	if request.MemoryLimitBytes > policy.MaxAttemptMemoryBytes || request.CPUQuotaCores > policy.MaxAttemptCPUCores {
 		d.Reason = WaitRequestOverLimit
 		return d
+	}
+	if policy.MinimumDockerFreeBytes > 0 {
+		if storageTelemetry != StorageTelemetryAvailable || s.DockerRootFreeBytes < 0 || s.DockerStorageObservedAt.IsZero() || time.Since(s.DockerStorageObservedAt) > MaxSnapshotAge || time.Until(s.DockerStorageObservedAt) > time.Second {
+			d.StorageTelemetry = StorageTelemetryInvalid
+			d.Reason = WaitDockerStorageUnavailable
+			return d
+		}
+		if s.DockerRootFreeBytes < policy.MinimumDockerFreeBytes {
+			d.Reason = WaitDockerStorageReserve
+			return d
+		}
 	}
 	if s.HostMemoryTotalBytes <= 0 || s.HostMemoryAvailableBytes < 0 || s.EffectiveMemoryFreeBytes < 0 || !finitePositive(s.HostCPUCores) || !finitePositive(s.EffectiveCPUCores) || !finiteNonnegative(s.HostLoadAverage1) || !finiteNonnegative(s.HostLoadPerCPU) {
 		d.Reason = WaitMetricsUnavailable
@@ -262,7 +298,7 @@ func Decide(s Snapshot, request Request, reservations Reservations, policy Polic
 }
 
 func validPolicy(p Policy) bool {
-	if p.MemoryHeadroomBytes < 0 || !finiteNonnegative(p.MemoryHeadroomFraction) || p.MemoryHeadroomFraction > 1 || !finiteNonnegative(p.CPUHeadroomCores) {
+	if p.MemoryHeadroomBytes < 0 || p.MinimumDockerFreeBytes < 0 || !finiteNonnegative(p.MemoryHeadroomFraction) || p.MemoryHeadroomFraction > 1 || !finiteNonnegative(p.CPUHeadroomCores) {
 		return false
 	}
 	if p.DefaultAttemptMemoryBytes <= 0 || !finitePositive(p.DefaultAttemptCPUCores) || p.MaxAttemptMemoryBytes < p.DefaultAttemptMemoryBytes || !finitePositive(p.MaxAttemptCPUCores) || p.MaxAttemptCPUCores < p.DefaultAttemptCPUCores {
