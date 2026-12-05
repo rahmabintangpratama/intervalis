@@ -78,6 +78,70 @@ type WorkflowValidationError struct{ Issues []workflow.Issue }
 
 func (e *WorkflowValidationError) Error() string { return "workflow definition is invalid" }
 
+// CreateScriptDraftTest queues a bounded ad-hoc run using one saved unpublished
+// version. The version row lock ensures the source, runtime, schema and image
+// are snapshotted from the same draft revision checked against the allowlist.
+func (s *Store) CreateScriptDraftTest(ctx context.Context, scriptID uuid.UUID, inputs json.RawMessage, allowedImages []string) (Attempt, error) {
+	var attempt Attempt
+	if len(inputs) == 0 {
+		inputs = json.RawMessage(`{}`)
+	}
+	if len(inputs) > 32*1024 || !json.Valid(inputs) {
+		return attempt, fmt.Errorf("%w: JSON object must be valid and no larger than 32 KiB", ErrInvalidScriptTestInput)
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return attempt, err
+	}
+	defer tx.Rollback(ctx)
+	var workspace uuid.UUID
+	var runtime, image, source string
+	var parameters, outputs json.RawMessage
+	query, args := `SELECT d.workspace_id,v.runtime,v.image,v.source,v.parameters,v.outputs
+		FROM script_definitions d JOIN script_versions v ON v.script_id=d.id
+		WHERE d.id=$1 AND v.published_at IS NULL`, []any{scriptID}
+	if selected, scoped := workspaceID(ctx); scoped {
+		query += ` AND d.workspace_id=$2`
+		args = append(args, selected)
+	}
+	if err := tx.QueryRow(ctx, query+` FOR UPDATE OF v`, args...).Scan(&workspace, &runtime, &image, &source, &parameters, &outputs); err != nil {
+		return attempt, err
+	}
+	allowed := false
+	for _, candidate := range allowedImages {
+		if image == candidate {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return attempt, fmt.Errorf("draft image is not in the administrator allowlist")
+	}
+	if strings.TrimSpace(source) == "" || (runtime != "python" && runtime != "node") {
+		return attempt, fmt.Errorf("saved draft must include a supported runtime and source")
+	}
+	if err := workflow.ValidateValues(inputs, parameters); err != nil {
+		return attempt, fmt.Errorf("%w: %v", ErrInvalidScriptTestInput, err)
+	}
+	if len(outputs) == 0 {
+		outputs = json.RawMessage(`{}`)
+	}
+	if err := workflow.ValidateSchema(outputs); err != nil {
+		return attempt, fmt.Errorf("saved draft output schema is invalid: %w", err)
+	}
+	err = tx.QueryRow(ctx, `INSERT INTO execution_attempts(workspace_id,image,runtime,script,timeout_seconds,state,input_snapshot,output_schema)
+		VALUES($1,$2,$3,$4,300,'queued',$5::jsonb,$6::jsonb)
+		RETURNING id,image,runtime,script,timeout_seconds,state,created_at,fencing_token,attempt_number,logs,input_snapshot,output_schema`, workspace, image, runtime, source, inputs, outputs).
+		Scan(&attempt.ID, &attempt.Image, &attempt.Runtime, &attempt.Script, &attempt.TimeoutSeconds, &attempt.State, &attempt.CreatedAt, &attempt.FencingToken, &attempt.AttemptNumber, &attempt.Logs, &attempt.InputSnapshot, &attempt.OutputSchema)
+	if err != nil {
+		return Attempt{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Attempt{}, err
+	}
+	return attempt, nil
+}
+
 func (s *Store) CreateScript(ctx context.Context, input ScriptInput) (Script, error) {
 	input = normalizeScriptInput(input)
 	if err := validateScriptInput(input, true); err != nil {

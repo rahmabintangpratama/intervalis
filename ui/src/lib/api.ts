@@ -524,6 +524,11 @@ export class IntervalisApi {
   updateScriptDraft(id: string, input: ScriptInput): Promise<ScriptVersion> {
     return this.request('/scripts/' + encodeURIComponent(id) + '/draft', { method: 'PATCH', body: JSON.stringify(input) });
   }
+  testScriptDraft(id: string, inputs: Record<string, unknown>): Promise<{ id: string; state: RunState }> {
+    return this.request('/scripts/' + encodeURIComponent(id) + '/test', {
+      method: 'POST', body: JSON.stringify({ inputs })
+    });
+  }
   publishScript(id: string): Promise<ScriptVersion> {
     return this.request('/scripts/' + encodeURIComponent(id) + '/publish', { method: 'POST', body: '{}' });
   }

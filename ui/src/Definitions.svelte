@@ -50,6 +50,8 @@
   let form: ScriptInput = emptyScript();
   let paramsText = '{}';
   let outputsText = '{}';
+  let scriptTestInputsText = '{}';
+  let scriptTestInputsByScriptId: Record<string, string> = {};
   let workflowName = '';
   let workflowDescription = '';
   let tasks: WorkflowTask[] = [];
@@ -87,6 +89,7 @@
   $: scriptReadOnly = !!activeScriptVersion?.published_at;
   $: workflowReadOnly = !!activeWorkflowVersion?.published_at;
   $: scriptDirty = mode === 'detail' && !scriptReadOnly && JSON.stringify({ form, paramsText, outputsText }) !== savedScriptSnapshot;
+  $: scriptTestInputBytes = new TextEncoder().encode(scriptTestInputsText).byteLength;
   $: workflowDirty = mode === 'detail' && !workflowReadOnly && JSON.stringify({ tasks, taskInputsText, taskSecretsText, taskConditionValueText }) !== savedWorkflowSnapshot;
   $: if (scriptDirty) success = '';
   $: if (workflowDirty) { success = ''; validationIssues = []; issues = []; }
@@ -216,6 +219,7 @@
         } else {
           const result = await Promise.all([api.getScript(id), api.listRuntimeProfiles()]);
           scriptDetail = result[0];
+          scriptTestInputsText = scriptTestInputsByScriptId[id] ?? '{}';
           runtimeProfiles = result[1];
           const current = scriptDetail.versions?.find((version) => !version.published_at) ?? scriptDetail.versions?.[0];
           if (current) {
@@ -362,12 +366,21 @@
       error = 'Choose a runtime image before starting a test.';
       return;
     }
-    const testSource = form.source;
-    const testImage = form.image;
+    let inputs: Record<string, unknown>;
+    try {
+      inputs = parseJSONObject(scriptTestInputsText, 'Test inputs');
+      if (scriptTestInputBytes > 32 * 1024) throw new Error('Test inputs must be 32 KiB or smaller.');
+    } catch (value) {
+      error = errorText(value);
+      return;
+    }
     saving = true;
     try {
-      if (scriptDirty) await api.updateScriptDraft(scriptDetail.id, scriptPayload());
-      const result = await api.createRun({ image: testImage, script: testSource, timeout_seconds: 300 });
+      if (scriptDirty) {
+        await api.updateScriptDraft(scriptDetail.id, scriptPayload());
+        savedScriptSnapshot = scriptFormSnapshot();
+      }
+      const result = await api.testScriptDraft(scriptDetail.id, inputs);
       navigate('/runs/' + encodeURIComponent(result.id));
     } catch (value) {
       error = errorText(value);
@@ -957,12 +970,12 @@
   {:else if resource === 'scripts' && mode === 'detail' && scriptDetail}
     <div class="definition-detail-heading"><div><p class="record-id mono">{scriptDetail.id}</p><p class="detail-subtitle">{scriptDetail.description || 'No description'}</p></div><div class="definition-actions">
       {#if canOperate && !scriptDraft && scriptDetail.versions?.length}<button class="button quiet" onclick={createScriptDraft} disabled={saving}>Create draft from latest</button>{/if}
-      {#if canOperate && scriptDraft && !scriptReadOnly}<button class="button quiet" onclick={testScriptDraft} disabled={saving || !form.source.trim() || !form.image.trim()}>{saving ? 'Testing draft…' : 'Save and test draft'}</button>{/if}
+      {#if canOperate && scriptDraft && !scriptReadOnly}<button class="button quiet" onclick={testScriptDraft} disabled={saving || !form.source.trim() || !form.image.trim() || scriptTestInputBytes > 32 * 1024}>{saving ? 'Saving and testing…' : 'Save and test draft'}</button>{/if}
       {#if canOperate && scriptDraft && !scriptReadOnly}<button class="button quiet" onclick={saveScript} disabled={saving || !scriptDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishScript} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
     </div></div>
     <div class="version-bar"><label for="script-version">Version history</label><div class="select-control-wrap version-select"><select id="script-version" class="text-input select-control" bind:value={selectedScriptVersionId} onchange={(event) => chooseScriptVersion(event.currentTarget.value)}>{#each scriptDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if scriptReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
     {#if activeScriptVersion}<div class="definition-form">
-      <section class="definition-panel"><div class="definition-panel-heading"><div><h2>{scriptReadOnly ? 'Published source' : 'Draft source'}</h2><p>Published versions are immutable. Create a new draft to make changes.</p>{#if !scriptReadOnly && canOperate}<p>Save and test runs the current source and image as an ad-hoc execution. Declared workflow parameter schemas are not applied, and no version is published.</p>{/if}</div></div>
+      <section class="definition-panel"><div class="definition-panel-heading"><div><h2>{scriptReadOnly ? 'Published source' : 'Draft source'}</h2><p>Published versions are immutable. Create a new draft to make changes.</p>{#if !scriptReadOnly && canOperate}<p>Save and test uses the workspace-scoped saved draft. Inputs are validated against its declared parameter schema, and testing does not publish a version.</p>{/if}</div></div>
         <div class="form-grid"><div class="field full"><label for="script-name-detail">Name</label><input id="script-name-detail" class="text-input" bind:value={form.name} readonly={scriptReadOnly || !canOperate} /></div>
         <div class="field full"><label for="script-description-detail">Description</label><textarea id="script-description-detail" class="text-input text-area" bind:value={form.description} rows="2" readonly={scriptReadOnly || !canOperate}></textarea></div>
         {#if !scriptReadOnly && (runtimeProfiles.some((profile) => profile.active) || pinnedProfileInactive)}
@@ -972,6 +985,7 @@
         <div class="field full"><label for="script-source-detail">Source</label><textarea id="script-source-detail" class="code-editor definition-code" bind:value={form.source} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
         <div class="field"><label for="script-parameters-detail">Parameters schema (JSON)</label><textarea id="script-parameters-detail" class="code-editor json-editor" bind:value={paramsText} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
         <div class="field"><label for="script-outputs-detail">Outputs schema (JSON)</label><textarea id="script-outputs-detail" class="code-editor json-editor" bind:value={outputsText} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
+        {#if scriptDraft && !scriptReadOnly && canOperate}<div class="field full"><label for="script-test-inputs">Test inputs (JSON object)</label><textarea id="script-test-inputs" class="code-editor json-editor script-test-inputs" value={scriptTestInputsText} spellcheck="false" readonly={saving} aria-describedby="script-test-inputs-help" oninput={(event) => { scriptTestInputsText = event.currentTarget.value; scriptTestInputsByScriptId = { ...scriptTestInputsByScriptId, [scriptDetail!.id]: scriptTestInputsText }; }}></textarea><small id="script-test-inputs-help">Provide the inputs for this test. Core validates them against the declared parameter schema when you save and test. Maximum size: 32 KiB ({scriptTestInputBytes} bytes).</small></div>{/if}
         <div class="field full"><label for="script-hash">Source SHA-256</label><code id="script-hash" class="hash-value">{activeScriptVersion.source_sha256}</code></div></div>
       </section>
     </div>{/if}

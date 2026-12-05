@@ -28,6 +28,9 @@ globalThis.fetch = async (url, init = {}) => {
   if (String(url).endsWith('/workflow-runs/run-31/tasks/task-1/reconcile')) {
     return Response.json({ workflow_run_id: 'run-31', task_key: 'task-1', decision: JSON.parse(init.body).decision });
   }
+  if (String(url).endsWith('/scripts/script-7/test')) {
+    return Response.json({ id: 'run-test-1', state: 'queued' }, { status: 202 });
+  }
   if (String(url).endsWith('/workflows/workflow-8/publish')) {
     return Response.json({ error: 'workflow validation failed', issues: [{ task_id: 'task-1', field: 'script_version_id', message: 'Version is not published' }] }, { status: 422 });
   }
@@ -126,4 +129,11 @@ assert.equal(updatedSchedule.enabled, false);
 assert.equal(requests.at(-1).init.method, 'POST');
 assert.equal(requests.at(-1).init.body, JSON.stringify({ enabled: false }));
 
-console.log('API adapter smoke passed: workspace-scoped workflow/recovery/schedule edit, history, and validation routes.');
+const draftTest = await api.testScriptDraft('script-7', { region: 'eu-west', dry_run: true });
+assert.deepEqual(draftTest, { id: 'run-test-1', state: 'queued' });
+assert.equal(requests.at(-1).url, '/api/v1/scripts/script-7/test');
+assert.equal(requests.at(-1).init.method, 'POST');
+assert.equal(requests.at(-1).init.headers.get('X-Intervalis-Workspace-ID'), 'workspace-9');
+assert.deepEqual(JSON.parse(requests.at(-1).init.body), { inputs: { region: 'eu-west', dry_run: true } });
+
+console.log('API adapter smoke passed: workspace-scoped draft testing, workflow/recovery, schedules, and validation routes.');

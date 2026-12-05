@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -24,6 +25,7 @@ func RegisterWorkflowRoutes(mux *http.ServeMux, s *Server) {
 	mux.Handle("POST /api/v1/scripts/{id}/draft", s.workspaceEditor(http.HandlerFunc(s.createScriptDraft)))
 	mux.Handle("PATCH /api/v1/scripts/{id}/draft", s.workspaceEditor(http.HandlerFunc(s.updateScriptDraft)))
 	mux.Handle("POST /api/v1/scripts/{id}/publish", s.workspaceEditor(http.HandlerFunc(s.publishScript)))
+	mux.Handle("POST /api/v1/scripts/{id}/test", s.workspaceEditor(http.HandlerFunc(s.testScriptDraft)))
 
 	mux.Handle("POST /api/v1/workflows", s.workspaceEditor(http.HandlerFunc(s.createWorkflow)))
 	mux.Handle("GET /api/v1/workflows", s.workspaceSelected(http.HandlerFunc(s.listWorkflows)))
@@ -183,6 +185,34 @@ func (s *Server) publishScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+type scriptDraftTestRequest struct {
+	Inputs json.RawMessage `json:"inputs"`
+}
+
+func (s *Server) testScriptDraft(w http.ResponseWriter, r *http.Request) {
+	id, ok := definitionID(w, r)
+	if !ok {
+		return
+	}
+	var req scriptDraftTestRequest
+	if err := decode(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	attempt, err := s.Store.CreateScriptDraftTest(ctx, id, req.Inputs, s.Config.AllowedImages)
+	if errors.Is(err, store.ErrInvalidScriptTestInput) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		writeStoreError(w, err, "could not queue script draft test")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, summary(attempt))
 }
 
 func (s *Server) createWorkflow(w http.ResponseWriter, r *http.Request) {

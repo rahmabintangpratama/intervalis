@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added parameter-aware saved-draft testing with workspace-scoped authorization, transactional source/runtime/image/schema snapshots, bounded input validation, Runner delivery, output schema validation, and successful-only structured output inspection.
 - Added workflow task conditions over declared dependency outputs with bounded JSON comparisons, immutable task-run snapshots, skip propagation without attempts, and correct successful workflow completion for intentional skips. Added an accessible condition editor and PostgreSQL progression coverage.
 - Persisted nominal scheduled times and half-open data intervals for scheduled and backfilled runs, including fixed, cron, DST, year-2500, and one-time semantics; run details expose this separately from actual execution timing, and reruns retain the source schedule context.
 - Added workspace-authorized schedule editing with atomic cursor updates, immutable configuration revisions, creator/change attribution, audited pause/resume, and explicit conflicts for due or exhausted occurrences.

@@ -581,20 +581,21 @@ func allowedImage(images []string, image string) bool {
 }
 
 type runSummary struct {
-	ID            string     `json:"id"`
-	State         string     `json:"state"`
-	Image         string     `json:"image"`
-	CreatedAt     time.Time  `json:"created_at"`
-	StartedAt     *time.Time `json:"started_at,omitempty"`
-	FinishedAt    *time.Time `json:"finished_at,omitempty"`
-	ExitCode      *int       `json:"exit_code,omitempty"`
-	Logs          string     `json:"logs"`
-	Error         string     `json:"error,omitempty"`
-	AttemptNumber int        `json:"attempt_number"`
+	ID            string          `json:"id"`
+	State         string          `json:"state"`
+	Image         string          `json:"image"`
+	CreatedAt     time.Time       `json:"created_at"`
+	StartedAt     *time.Time      `json:"started_at,omitempty"`
+	FinishedAt    *time.Time      `json:"finished_at,omitempty"`
+	ExitCode      *int            `json:"exit_code,omitempty"`
+	Logs          string          `json:"logs"`
+	Error         string          `json:"error,omitempty"`
+	AttemptNumber int             `json:"attempt_number"`
+	Output        json.RawMessage `json:"output,omitempty"`
 }
 
 func summary(a store.Attempt) runSummary {
-	return runSummary{a.ID.String(), a.State, a.Image, a.CreatedAt, a.StartedAt, a.FinishedAt, a.ExitCode, a.Logs, a.Error, a.AttemptNumber}
+	return runSummary{ID: a.ID.String(), State: a.State, Image: a.Image, CreatedAt: a.CreatedAt, StartedAt: a.StartedAt, FinishedAt: a.FinishedAt, ExitCode: a.ExitCode, Logs: a.Logs, Error: a.Error, AttemptNumber: a.AttemptNumber, Output: a.OutputSnapshot}
 }
 func queryInt(r *http.Request, key string, fallback int) int {
 	n, err := strconv.Atoi(r.URL.Query().Get(key))

@@ -630,7 +630,7 @@
             <div><span class="eyebrow">Exit code</span><span class="mono value-line">{selectedRun.exit_code == null ? 'Not recorded' : selectedRun.exit_code}</span></div>
           </section>
           {#if selectedRun.error}<section class="detail-error"><h2>Execution error</h2><pre>{selectedRun.error}</pre></section>{/if}
-          {#if selectedRun.output !== undefined && selectedRun.output !== null}<section class="detail-error output-panel"><h2>Structured output</h2><pre>{typeof selectedRun.output === 'string' ? selectedRun.output : JSON.stringify(selectedRun.output, null, 2)}</pre></section>{/if}
+          {#if selectedRun.state === 'succeeded' && selectedRun.output !== undefined && selectedRun.output !== null}<section class="detail-error output-panel"><h2>Structured output</h2><pre>{typeof selectedRun.output === 'string' ? selectedRun.output : JSON.stringify(selectedRun.output, null, 2)}</pre></section>{/if}
           <section class="log-panel">
             <div class="log-heading"><div><h2>Output</h2><span class="log-caption">Captured from the task container</span></div><button class="button quiet compact" onclick={() => copyText(logText(selectedRun?.logs), 'Output copied')} disabled={!logText(selectedRun?.logs)}>Copy output</button></div>
             {#if logText(selectedRun.logs)}<pre class="log-content" aria-label="Execution output">{logText(selectedRun.logs)}</pre>

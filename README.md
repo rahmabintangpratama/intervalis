@@ -6,7 +6,7 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. This reposi
 
 - Submit Python or Node.js scripts for manual execution through the UI or `POST /api/v1/runs` (the ad-hoc endpoint uses Python).
 - Persist and inspect runs in PostgreSQL.
-- Create, edit, publish, and inspect immutable script and workflow definition versions through the authenticated API. The script editor can save and execute the current draft as an ad-hoc test before publishing; this uses the draft source/image with an empty input object and does not apply declared workflow parameter schemas.
+- Create, edit, publish, and inspect immutable script and workflow definition versions through the authenticated API. Script authors can test a saved draft before publication with a bounded JSON input object validated against its declared parameter schema; the source, image, input, and output schema are snapshotted into the attempt, and successful structured outputs are validated and inspectable.
 - Validate workflow DAG structure and published script-version references.
 - Start manual workflow runs; independent tasks and dependencies are queued durably and workflow state advances transactionally.
 - Pass bounded JSON inputs to workflow runs, map literals and workflow/task output references into declared script parameters, and persist schema-validated structured task outputs for dependency tasks and run inspection.

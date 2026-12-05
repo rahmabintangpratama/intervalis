@@ -25,6 +25,7 @@ var migrationFiles embed.FS
 var ErrNotOwned = errors.New("attempt ownership lost")
 var ErrNotCancelable = errors.New("attempt is already terminal")
 var ErrInvalidTaskOutput = errors.New("invalid task output")
+var ErrInvalidScriptTestInput = errors.New("invalid script test inputs")
 
 type Attempt struct {
 	ID                uuid.UUID         `json:"id"`
@@ -45,6 +46,7 @@ type Attempt struct {
 	WorkflowTaskRunID uuid.UUID         `json:"-"`
 	InputSnapshot     json.RawMessage   `json:"input_snapshot,omitempty"`
 	OutputSchema      json.RawMessage   `json:"output_schema,omitempty"`
+	OutputSnapshot    json.RawMessage   `json:"output_snapshot,omitempty"`
 	SecretValues      map[string]string `json:"-"`
 }
 
@@ -163,12 +165,17 @@ func (s *Store) Create(ctx context.Context, image, script string, timeout int) (
 }
 
 func (s *Store) Get(ctx context.Context, id uuid.UUID) (Attempt, error) {
-	query, args := selectAttempt+` WHERE id=$1`, []any{id}
+	query, args := `SELECT id,image,runtime,script,timeout_seconds,state,created_at,started_at,finished_at,COALESCE(runner_id,''),fencing_token,attempt_number,exit_code,logs,error,output_snapshot FROM execution_attempts WHERE id=$1`, []any{id}
 	if workspace, scoped := workspaceID(ctx); scoped {
 		query += ` AND workspace_id=$2`
 		args = append(args, workspace)
 	}
-	return scanAttempt(s.Pool.QueryRow(ctx, query, args...))
+	var attempt Attempt
+	err := s.Pool.QueryRow(ctx, query, args...).Scan(&attempt.ID, &attempt.Image, &attempt.Runtime, &attempt.Script, &attempt.TimeoutSeconds, &attempt.State, &attempt.CreatedAt, &attempt.StartedAt, &attempt.FinishedAt, &attempt.RunnerID, &attempt.FencingToken, &attempt.AttemptNumber, &attempt.ExitCode, &attempt.Logs, &attempt.Error, &attempt.OutputSnapshot)
+	if err == nil && (attempt.State != "succeeded" || len(attempt.OutputSnapshot) == 0 || jsonRawEqual(attempt.OutputSnapshot, json.RawMessage(`{}`))) {
+		attempt.OutputSnapshot = nil
+	}
+	return attempt, err
 }
 
 func (s *Store) List(ctx context.Context, limit int, before *Cursor) ([]Attempt, error) {
@@ -341,7 +348,7 @@ func (s *Store) ClaimSecure(ctx context.Context, runner string, lease time.Durat
 	)
 	SELECT c.id,COALESCE(sv.image,c.image),c.runtime,COALESCE(sv.source,c.script),COALESCE(wtr.timeout_seconds,c.timeout_seconds),
 		c.state,c.created_at,c.started_at,c.finished_at,c.runner_id,c.fencing_token,c.attempt_number,c.exit_code,c.logs,c.error,
-		COALESCE(wtr.id,'00000000-0000-0000-0000-000000000000'::uuid),COALESCE(wtr.input_snapshot,'{}'::jsonb),COALESCE(sv.outputs,'{}'::jsonb)
+		COALESCE(wtr.id,'00000000-0000-0000-0000-000000000000'::uuid),COALESCE(wtr.input_snapshot,c.input_snapshot),COALESCE(sv.outputs,c.output_schema)
 	FROM claimed c
 	LEFT JOIN workflow_task_runs wtr ON wtr.id=c.workflow_task_run_id
 		LEFT JOIN script_versions sv ON sv.id=wtr.script_version_id`, runner, lease.String(), maxConcurrent, allowSecretDelivery).
@@ -534,8 +541,14 @@ func (s *Store) CompleteWithOutputs(ctx context.Context, id uuid.UUID, runner st
 			if err := validateTaskOutputsTx(ctx, tx, id, outputs); err != nil {
 				return err
 			}
+			var existing json.RawMessage
+			if err := tx.QueryRow(ctx, `SELECT output_snapshot FROM execution_attempts WHERE id=$1`, id).Scan(&existing); err != nil {
+				return err
+			}
+			if !jsonRawEqual(existing, outputs) {
+				return fmt.Errorf("%w: idempotent completion changed output values", ErrInvalidTaskOutput)
+			}
 			if taskID.Valid {
-				var existing json.RawMessage
 				if err := tx.QueryRow(ctx, `SELECT output_snapshot FROM workflow_task_runs WHERE id=$1`, taskID.UUID).Scan(&existing); err != nil {
 					return err
 				}
@@ -555,8 +568,8 @@ func (s *Store) CompleteWithOutputs(ctx context.Context, id uuid.UUID, runner st
 			return err
 		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE execution_attempts SET state=$4,exit_code=$5,logs=$6,error=$7,finished_at=clock_timestamp(),lease_until=NULL
-		WHERE id=$1 AND state IN ('running','cancel_requested') AND runner_id=$2 AND fencing_token=$3`, id, runner, fence, state, exitCode, logs, msg)
+	_, err = tx.Exec(ctx, `UPDATE execution_attempts SET state=$4,exit_code=$5,logs=$6,error=$7,finished_at=clock_timestamp(),lease_until=NULL,output_snapshot=$8::jsonb
+		WHERE id=$1 AND state IN ('running','cancel_requested') AND runner_id=$2 AND fencing_token=$3`, id, runner, fence, state, exitCode, logs, msg, outputs)
 	if err != nil {
 		return err
 	}
@@ -572,14 +585,11 @@ func IsNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
 
 func validateTaskOutputsTx(ctx context.Context, tx pgx.Tx, attemptID uuid.UUID, outputs json.RawMessage) error {
 	var schema json.RawMessage
-	err := tx.QueryRow(ctx, `SELECT sv.outputs FROM execution_attempts e
-		JOIN workflow_task_runs task ON task.id=e.workflow_task_run_id
-		JOIN script_versions sv ON sv.id=task.script_version_id WHERE e.id=$1`, attemptID).Scan(&schema)
+	err := tx.QueryRow(ctx, `SELECT COALESCE(sv.outputs,e.output_schema) FROM execution_attempts e
+		LEFT JOIN workflow_task_runs task ON task.id=e.workflow_task_run_id
+		LEFT JOIN script_versions sv ON sv.id=task.script_version_id WHERE e.id=$1`, attemptID).Scan(&schema)
 	if errors.Is(err, pgx.ErrNoRows) {
-		if string(outputs) == "{}" {
-			return nil
-		}
-		return fmt.Errorf("%w: outputs are only accepted for workflow task attempts", ErrInvalidTaskOutput)
+		return err
 	}
 	if err != nil {
 		return err
