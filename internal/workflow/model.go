@@ -20,7 +20,17 @@ type Task struct {
 	ScriptVersionID string                     `json:"script_version_id"`
 	DependsOn       []string                   `json:"depends_on,omitempty"`
 	Inputs          map[string]json.RawMessage `json:"inputs,omitempty"`
+	Condition       *Condition                 `json:"condition,omitempty"`
 	Secrets         map[string]SecretBinding   `json:"secrets,omitempty"`
+}
+
+// Condition is evaluated after every dependency succeeds and before task inputs
+// are resolved or an execution attempt is created. Value is used only by the
+// equality operators; Exists ignores it.
+type Condition struct {
+	Ref      Reference       `json:"ref"`
+	Operator string          `json:"operator"`
+	Value    json.RawMessage `json:"value,omitempty"`
 }
 
 // SecretBinding maps one task environment variable name to a workspace secret.
@@ -111,6 +121,20 @@ func validate(def Definition, checkCycles bool) []Issue {
 				if _, declared := seen[ref.Task]; !declared {
 					issues = append(issues, Issue{TaskID: task.ID, Field: "inputs." + name, Message: fmt.Sprintf("task reference %q must also be declared in depends_on", ref.Task)})
 				}
+			}
+		}
+		if task.Condition != nil {
+			field := "condition"
+			if len(task.DependsOn) == 0 {
+				issues = append(issues, Issue{TaskID: task.ID, Field: field, Message: "requires at least one dependency"})
+			}
+			if task.Condition.Ref.Scope != "task" {
+				issues = append(issues, Issue{TaskID: task.ID, Field: field + ".ref", Message: "must reference a task output"})
+			} else if _, declared := seen[task.Condition.Ref.Task]; !declared {
+				issues = append(issues, Issue{TaskID: task.ID, Field: field + ".ref", Message: fmt.Sprintf("task reference %q must also be declared in depends_on", task.Condition.Ref.Task)})
+			}
+			if err := ValidateCondition(*task.Condition); err != nil {
+				issues = append(issues, Issue{TaskID: task.ID, Field: field, Message: err.Error()})
 			}
 		}
 		if len(task.Secrets) > 32 {

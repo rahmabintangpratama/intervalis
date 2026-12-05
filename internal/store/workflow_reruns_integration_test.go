@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/intervalis/intervalis/internal/workflow"
@@ -35,10 +36,15 @@ func TestWorkflowRerunPreservesInputsAndPinsSelectedVersionPostgres(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	if source.ScheduledAt != nil || source.DataIntervalStart != nil || source.DataIntervalEnd != nil {
+		t.Fatalf("manual run unexpectedly has schedule metadata: scheduled=%v start=%v end=%v", source.ScheduledAt, source.DataIntervalStart, source.DataIntervalEnd)
+	}
 	if _, err := st.RerunWorkflow(ctx, source.ID, firstVersion.ID, actor); !errors.Is(err, ErrWorkflowRunNotTerminal) {
 		t.Fatalf("rerun of active run returned %v", err)
 	}
-	if _, err := st.Pool.Exec(ctx, `UPDATE workflow_runs SET state='succeeded',finished_at=clock_timestamp() WHERE id=$1`, source.ID); err != nil {
+	scheduledAt := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	intervalStart := scheduledAt.Add(-time.Hour)
+	if _, err := st.Pool.Exec(ctx, `UPDATE workflow_runs SET state='succeeded',finished_at=clock_timestamp(),scheduled_at=$2,data_interval_start=$3,data_interval_end=$2 WHERE id=$1`, source.ID, scheduledAt, intervalStart); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.CreateWorkflowDraft(ctx, wf.ID); err != nil {
@@ -51,6 +57,16 @@ func TestWorkflowRerunPreservesInputsAndPinsSelectedVersionPostgres(t *testing.T
 	run, err := st.RerunWorkflow(ctx, source.ID, secondVersion.ID, actor)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if run.ScheduledAt == nil || run.DataIntervalStart == nil || run.DataIntervalEnd == nil || !run.ScheduledAt.Equal(scheduledAt) || !run.DataIntervalStart.Equal(intervalStart) || !run.DataIntervalEnd.Equal(scheduledAt) {
+		t.Fatalf("rerun did not preserve schedule context: scheduled=%v start=%v end=%v", run.ScheduledAt, run.DataIntervalStart, run.DataIntervalEnd)
+	}
+	storedRun, err := st.GetWorkflowRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedRun.ScheduledAt == nil || storedRun.DataIntervalStart == nil || storedRun.DataIntervalEnd == nil || !storedRun.ScheduledAt.Equal(scheduledAt) || !storedRun.DataIntervalStart.Equal(intervalStart) || !storedRun.DataIntervalEnd.Equal(scheduledAt) {
+		t.Fatalf("stored rerun did not preserve schedule context: scheduled=%v start=%v end=%v", storedRun.ScheduledAt, storedRun.DataIntervalStart, storedRun.DataIntervalEnd)
 	}
 	if run.WorkflowVersionID != secondVersion.ID || !jsonEqual(run.InputSnapshot, input) || run.RerunOfID == nil || *run.RerunOfID != source.ID {
 		t.Fatalf("rerun did not preserve input, selected version, and lineage: %#v", run)

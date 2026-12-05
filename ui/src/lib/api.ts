@@ -113,10 +113,16 @@ export interface ScriptInput {
   runtime_profile_version_id?: string;
   parameters: unknown; outputs: unknown;
 }
+export interface WorkflowTaskCondition {
+  ref: { scope: 'task'; task: string; path: string };
+  operator: 'equals' | 'not_equals' | 'exists';
+  value?: unknown;
+}
 export interface WorkflowTask {
   id: string; name: string; script_version_id: string; depends_on?: string[];
   inputs?: Record<string, unknown>;
   secrets?: Record<string, { connection_id: string; secret_name: string }>;
+  condition?: WorkflowTaskCondition;
 }
 export interface WorkflowDefinition { tasks: WorkflowTask[] }
 export interface WorkflowVersion {
@@ -136,6 +142,7 @@ export interface WorkflowTaskRun {
 export interface WorkflowRunRecord {
   id: string; workflow_id: string; workflow_version_id: string; rerun_of_id?: string; state: string; input_snapshot: unknown;
   created_at: string; started_at?: string | null; finished_at?: string | null;
+  scheduled_at: string | null; data_interval_start: string | null; data_interval_end: string | null;
   error?: string; tasks?: WorkflowTaskRun[];
 }
 export interface WorkflowTaskRetryResult { attempt_id: string; state: string; pinned_version_preserved: boolean }

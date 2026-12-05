@@ -77,6 +77,58 @@ func TestIntervalCursorAndOneTime(t *testing.T) {
 	}
 }
 
+func TestDataIntervalBoundaries(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	spec := Spec{Kind: KindInterval, Interval: 15 * time.Minute, Timezone: "UTC", StartsAt: start, MisfirePolicy: MisfireCatchUp, CatchupLimit: 2, OverlapPolicy: OverlapForbid, MaxConcurrent: 1}
+	gotStart, gotEnd, err := DataInterval(spec, start)
+	if err != nil || !gotStart.Equal(start.Add(-15*time.Minute)) || !gotEnd.Equal(start) {
+		t.Fatalf("first fixed interval = [%s,%s), %v", gotStart, gotEnd, err)
+	}
+
+	loc := mustLocation(t, "America/New_York")
+	cronSpec := Spec{Kind: KindCron, CronExpression: "0 9 * * *", Timezone: loc.String(), StartsAt: time.Date(2026, 3, 7, 0, 0, 0, 0, loc), MisfirePolicy: MisfireCatchUp, CatchupLimit: 2, OverlapPolicy: OverlapForbid, MaxConcurrent: 1}
+	first, err := FirstOccurrence(cronSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotStart, gotEnd, err = DataInterval(cronSpec, first)
+	if err != nil || !gotStart.Equal(cronSpec.StartsAt) || !gotEnd.Equal(first) {
+		t.Fatalf("first cron interval = [%s,%s), %v", gotStart, gotEnd, err)
+	}
+	second, ok, err := NextOccurrence(cronSpec, first)
+	if err != nil || !ok {
+		t.Fatalf("next cron occurrence: %s %v %v", second, ok, err)
+	}
+	gotStart, gotEnd, err = DataInterval(cronSpec, second)
+	if err != nil || !gotStart.Equal(first.UTC()) || !gotEnd.Equal(second.UTC()) || second.Sub(first) != 23*time.Hour {
+		t.Fatalf("DST cron interval = [%s,%s), occurrence gap %s, error %v", gotStart, gotEnd, second.Sub(first), err)
+	}
+
+	once := start.Add(time.Hour)
+	oneSpec := Spec{Kind: KindOnce, Timezone: "UTC", OnceAt: &once, MisfirePolicy: MisfireCatchUp, CatchupLimit: 1, OverlapPolicy: OverlapForbid, MaxConcurrent: 1}
+	gotStart, gotEnd, err = DataInterval(oneSpec, once)
+	if err != nil || !gotStart.Equal(once) || !gotEnd.Equal(once) {
+		t.Fatalf("one-time interval = [%s,%s), %v", gotStart, gotEnd, err)
+	}
+}
+
+func TestCronDataIntervalBeyondUnixNanoRange(t *testing.T) {
+	start := time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC)
+	spec := Spec{Kind: KindCron, CronExpression: "0 0 * * *", Timezone: "UTC", StartsAt: start, MisfirePolicy: MisfireCatchUp, CatchupLimit: 2, OverlapPolicy: OverlapForbid, MaxConcurrent: 1}
+	first, err := FirstOccurrence(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, ok, err := NextOccurrence(spec, first)
+	if err != nil || !ok {
+		t.Fatalf("next cron occurrence: %s %v %v", second, ok, err)
+	}
+	intervalStart, intervalEnd, err := DataInterval(spec, second)
+	if err != nil || !intervalStart.Equal(first.UTC()) || !intervalEnd.Equal(second.UTC()) {
+		t.Fatalf("year 2500 interval = [%s,%s), error %v", intervalStart, intervalEnd, err)
+	}
+}
+
 func TestPreviewOccurrencesIsBoundedAndReturnsNominalInstants(t *testing.T) {
 	spec := baseSpec()
 	got, err := PreviewOccurrences(spec, 3)

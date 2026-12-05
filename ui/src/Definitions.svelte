@@ -6,7 +6,7 @@
   import AttemptArtifacts from './AttemptArtifacts.svelte';
   import {
     ApiError, type IntervalisApi, type ScriptInput, type ScriptRecord, type ScriptVersion, type RuntimeProfileRecord,
-    type WorkflowDefinition, type WorkflowRecord, type WorkflowTask, type WorkflowVersion,
+    type WorkflowDefinition, type WorkflowRecord, type WorkflowTask, type WorkflowTaskCondition, type WorkflowVersion,
     type ValidationIssue, type WorkflowRunRecord, type WorkflowTaskRun, type WorkflowTaskReconciliationInput
   } from './lib/api';
   import { timeLabel } from './lib/format';
@@ -56,6 +56,7 @@
   let dagSource = '';
   let taskInputsText: Record<string, string> = {};
   let taskSecretsText: Record<string, string> = {};
+  let taskConditionValueText: Record<string, string> = {};
   let workflowRunInputText = '{}';
   let savedScriptSnapshot = '';
   let savedWorkflowSnapshot = '';
@@ -86,7 +87,7 @@
   $: scriptReadOnly = !!activeScriptVersion?.published_at;
   $: workflowReadOnly = !!activeWorkflowVersion?.published_at;
   $: scriptDirty = mode === 'detail' && !scriptReadOnly && JSON.stringify({ form, paramsText, outputsText }) !== savedScriptSnapshot;
-  $: workflowDirty = mode === 'detail' && !workflowReadOnly && JSON.stringify({ tasks, taskInputsText, taskSecretsText }) !== savedWorkflowSnapshot;
+  $: workflowDirty = mode === 'detail' && !workflowReadOnly && JSON.stringify({ tasks, taskInputsText, taskSecretsText, taskConditionValueText }) !== savedWorkflowSnapshot;
   $: if (scriptDirty) success = '';
   $: if (workflowDirty) { success = ''; validationIssues = []; issues = []; }
   $: workflowHasMappedInputs = !!activeWorkflowVersion?.definition.tasks.some((task) => Object.keys(task.inputs ?? {}).length > 0);
@@ -284,11 +285,13 @@
       name: task.name,
       script_version_id: task.script_version_id,
       depends_on: [...(task.depends_on ?? [])],
-      inputs: task.inputs ?? {}
+      inputs: task.inputs ?? {},
+      condition: task.condition ? { ...task.condition, ref: { ...task.condition.ref } } : undefined
     }));
     taskInputsText = Object.fromEntries(tasks.map((task) => [task.id, JSON.stringify(task.inputs ?? {}, null, 2)]));
     taskSecretsText = Object.fromEntries((definition.tasks ?? []).map((task) => [task.id, JSON.stringify(task.secrets ?? {}, null, 2)]));
-    savedWorkflowSnapshot = JSON.stringify({ tasks, taskInputsText, taskSecretsText });
+    taskConditionValueText = Object.fromEntries(tasks.map((task) => [task.id, task.condition && task.condition.operator !== 'exists' ? JSON.stringify(task.condition.value, null, 2) : '']));
+    savedWorkflowSnapshot = JSON.stringify({ tasks, taskInputsText, taskSecretsText, taskConditionValueText });
   }
 
   function parseJSONField(value: string, label: string): unknown {
@@ -441,6 +444,7 @@
     tasks = [...tasks, task];
     taskInputsText = { ...taskInputsText, [task.id]: '{}' };
     taskSecretsText = { ...taskSecretsText, [task.id]: '{}' };
+    taskConditionValueText = { ...taskConditionValueText, [task.id]: '' };
   }
 
   function updateTask(index: number, changes: Partial<WorkflowTask>) {
@@ -452,8 +456,14 @@
     const nextId = changes.id ?? previousId;
     tasks = tasks.map((task, taskIndex) => {
       if (taskIndex === index) return { ...task, ...changes };
-      if (nextId !== previousId && task.depends_on?.includes(previousId)) {
-        return { ...task, depends_on: task.depends_on.map((id) => id === previousId ? nextId : id) };
+      if (nextId !== previousId && (task.depends_on?.includes(previousId) || task.condition?.ref.task === previousId)) {
+        return {
+          ...task,
+          depends_on: task.depends_on?.map((id) => id === previousId ? nextId : id),
+          condition: task.condition?.ref.task === previousId
+            ? { ...task.condition, ref: { ...task.condition.ref, task: nextId } }
+            : task.condition
+        };
       }
       return task;
     });
@@ -467,6 +477,11 @@
       delete secrets[previousId];
       taskSecretsText = secrets;
     }
+    if (nextId !== previousId && taskConditionValueText[previousId] !== undefined) {
+      const values = { ...taskConditionValueText, [nextId]: taskConditionValueText[previousId] };
+      delete values[previousId];
+      taskConditionValueText = values;
+    }
   }
 
   function removeTask(index: number) {
@@ -475,14 +490,25 @@
     validationIssues = [];
     issues = [];
     const removedId = tasks[index].id;
+    const clearedConditionIds = new Set(tasks
+      .filter((task) => task.id !== removedId && task.condition?.ref.task === removedId)
+      .map((task) => task.id));
     tasks = tasks.filter((_, taskIndex) => taskIndex !== index)
-      .map((task) => ({ ...task, depends_on: (task.depends_on ?? []).filter((id) => id !== removedId) }));
+      .map((task) => ({
+        ...task,
+        depends_on: (task.depends_on ?? []).filter((id) => id !== removedId),
+        condition: clearedConditionIds.has(task.id) ? undefined : task.condition
+      }));
     const inputs = { ...taskInputsText };
     delete inputs[removedId];
     taskInputsText = inputs;
     const secrets = { ...taskSecretsText };
     delete secrets[removedId];
     taskSecretsText = secrets;
+    const conditionValues = { ...taskConditionValueText };
+    delete conditionValues[removedId];
+    for (const taskId of clearedConditionIds) delete conditionValues[taskId];
+    taskConditionValueText = conditionValues;
   }
 
   function toggleDependency(taskIndex: number, dependencyId: string, checked: boolean) {
@@ -491,13 +517,28 @@
     updateTask(taskIndex, { depends_on: dependencies });
   }
 
+  function updateTaskCondition(index: number, condition: WorkflowTaskCondition | undefined) {
+    updateTask(index, { condition });
+  }
+
+  function workflowCondition(task: WorkflowTask): WorkflowTaskCondition | undefined {
+    if (!task.condition) return undefined;
+    const { ref, operator } = task.condition;
+    return {
+      ref: { scope: 'task', task: ref.task, path: ref.path },
+      operator,
+      ...(operator === 'exists' ? {} : { value: parseJSONField(taskConditionValueText[task.id] ?? '', 'Condition value for ' + task.id) })
+    };
+  }
+
   function workflowDefinition(): WorkflowDefinition {
     const payload = {
       tasks: tasks.map((task) => ({
         ...task,
         depends_on: task.depends_on?.length ? task.depends_on : undefined,
         inputs: parseJSONObject(taskInputsText[task.id] ?? '{}', 'Inputs for ' + task.id),
-        secrets: parseJSONObject(taskSecretsText[task.id] ?? '{}', 'Secret bindings for ' + task.id)
+        secrets: parseJSONObject(taskSecretsText[task.id] ?? '{}', 'Secret bindings for ' + task.id),
+        condition: workflowCondition(task)
       }))
     };
     return payload as unknown as WorkflowDefinition;
@@ -520,6 +561,14 @@
       }
       try { parseJSONObject(taskInputsText[task.id] ?? '{}', 'Inputs for ' + task.id); }
       catch (value) { found.push({ task_id: task.id, field: 'inputs', message: errorText(value) }); }
+      if (task.condition) {
+        if (!(task.depends_on ?? []).includes(task.condition.ref.task)) found.push({ task_id: task.id, field: 'condition.ref.task', message: 'The condition must reference one of this task’s dependencies.' });
+        if (!task.condition.ref.path.trim() || task.condition.ref.path.split('.').some((part) => !part.trim() || part === '$ref')) found.push({ task_id: task.id, field: 'condition.ref.path', message: 'Enter a valid output path using dot notation.' });
+        if (task.condition.operator !== 'exists') {
+          try { parseJSONField(taskConditionValueText[task.id] ?? '', 'Condition value for ' + task.id); }
+          catch (value) { found.push({ task_id: task.id, field: 'condition.value', message: errorText(value) }); }
+        }
+      }
       try {
         const bindings = parseJSONObject(taskSecretsText[task.id] ?? '{}', 'Secret bindings for ' + task.id);
         if (Object.keys(bindings).length > 32) throw new Error('A task can bind at most 32 secrets.');
@@ -840,6 +889,15 @@
       <div><span class="eyebrow">Started</span><span>{timeLabel(workflowRun.started_at)}</span></div>
       <div><span class="eyebrow">Finished</span><span>{timeLabel(workflowRun.finished_at)}</span></div>
     </section>
+    {#if workflowRun.scheduled_at || workflowRun.data_interval_start || workflowRun.data_interval_end}
+      <section class="definition-panel schedule-run-context" aria-labelledby="schedule-run-context-title">
+        <div class="definition-panel-heading"><div><h2 id="schedule-run-context-title">Schedule timing</h2><p>Nominal timing is separate from actual start and finish above.</p></div></div>
+        <dl class="schedule-run-meta">
+          <div><dt>Scheduled time</dt><dd><time datetime={workflowRun.scheduled_at ?? undefined}>{timeLabel(workflowRun.scheduled_at)}</time></dd></div>
+          <div class="data-interval"><dt>Data interval · start inclusive, end exclusive</dt><dd><time datetime={workflowRun.data_interval_start ?? undefined}>{timeLabel(workflowRun.data_interval_start)}</time><span aria-hidden="true">to</span><time datetime={workflowRun.data_interval_end ?? undefined}>{timeLabel(workflowRun.data_interval_end)}</time></dd></div>
+        </dl>
+      </section>
+    {/if}
     {#if canOperate && ['succeeded','failed','unknown'].includes(workflowRun.state)}<section class="definition-panel rerun-panel"><div class="definition-panel-heading"><div><h2>Rerun workflow</h2><p>Reuse this run's inputs and choose the exact published workflow version.</p></div></div><div class="rerun-controls"><div class="field"><label for="rerun-workflow-version">Published version</label><div class="select-control-wrap"><select id="rerun-workflow-version" class="text-input select-control" bind:value={rerunVersionId} disabled={!rerunWorkflowVersions.length}><option value="" disabled>Select a published version</option>{#each rerunWorkflowVersions as version (version.id)}<option value={version.id}>v{version.version}{version.id === workflowRun.workflow_version_id ? ' · original version' : ''}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div></div><button class="button primary" onclick={askToRerunWorkflow} disabled={saving || !rerunVersionId}>{saving ? 'Creating…' : 'Rerun'}</button></div>{#if workflowRun.state === 'unknown'}<p class="field-hint">This previous run has an unknown outcome. Rerunning may repeat external work that already occurred.</p>{/if}</section>{/if}
     {#if workflowRun.error}<section class="run-error"><h2>Workflow error</h2><pre>{workflowRun.error}</pre></section>{/if}
     <section class="definition-panel run-task-panel"><div class="definition-panel-heading"><h2>Task runs</h2><span class="task-count">{taskCountLabel(workflowRun.tasks?.length ?? 0)}</span></div>
@@ -965,6 +1023,26 @@
                 <div class="field"><label for={'task-id-' + index}>Task ID</label><input id={'task-id-' + index} class="text-input mono" value={task.id} readonly={workflowReadOnly || !canOperate} oninput={(event) => updateTask(index, { id: event.currentTarget.value })} /></div>
                 <div class="field full"><label for={'task-script-' + index}>Published script version</label><div class="select-control-wrap"><select id={'task-script-' + index} class="text-input select-control" value={task.script_version_id} disabled={workflowReadOnly || !canOperate || scriptVersions.length === 0} onchange={(event) => updateTask(index, { script_version_id: event.currentTarget.value })}><option value="">Choose a published version</option>{#each scriptVersions as option (option.id)}<option value={option.id}>{option.label} · {option.runtime} · {option.image}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !scriptVersions.length}<small>No published script versions found. <a href="/scripts" onclick={(event) => { event.preventDefault(); navigate('/scripts'); }}>Open scripts</a> to publish one.</small>{/if}</div>
                 <fieldset class="field full dependency-field" disabled={workflowReadOnly || !canOperate}><legend>Depends on</legend>{#if tasks.length < 2}<small>Add another task to connect dependencies.</small>{:else}<div class="dependency-options">{#each tasks as option (option.id)}{#if option.id !== task.id}<label class="check-option"><input type="checkbox" checked={(task.depends_on ?? []).includes(option.id)} onchange={(event) => toggleDependency(index, option.id, event.currentTarget.checked)} /><span>{option.name || option.id}</span></label>{/if}{/each}</div>{/if}</fieldset>
+                <fieldset class="field full condition-field" disabled={workflowReadOnly || !canOperate}>
+                  <legend>Run condition</legend>
+                  <label class="check-option condition-toggle"><input type="checkbox" checked={!!task.condition} disabled={!(task.depends_on ?? []).length} onchange={(event) => {
+                    if (event.currentTarget.checked) {
+                      const dependency = task.depends_on?.[0] ?? '';
+                      updateTaskCondition(index, { ref: { scope: 'task', task: dependency, path: '' }, operator: 'equals', value: null });
+                      taskConditionValueText = { ...taskConditionValueText, [task.id]: 'null' };
+                    } else updateTaskCondition(index, undefined);
+                  }} /><span>Evaluate a dependency output before running this task</span></label>
+                  {#if !((task.depends_on ?? []).length)}<small>Add a dependency to configure a condition.</small>{/if}
+                  {#if task.condition}
+                    <div class="condition-controls">
+                      <div class="field"><label for={'task-condition-dependency-' + index}>Dependency output</label><div class="select-control-wrap"><select id={'task-condition-dependency-' + index} class="text-input select-control" value={task.condition.ref.task} onchange={(event) => updateTaskCondition(index, { ...task.condition!, ref: { ...task.condition!.ref, task: event.currentTarget.value } })}><option value="">Choose a dependency</option>{#each task.depends_on ?? [] as dependency (dependency)}<option value={dependency}>{tasks.find((item) => item.id === dependency)?.name || dependency}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div></div>
+                      <div class="field"><label for={'task-condition-path-' + index}>Output path</label><input id={'task-condition-path-' + index} class="text-input mono" value={task.condition.ref.path} placeholder="result.status" oninput={(event) => updateTaskCondition(index, { ...task.condition!, ref: { ...task.condition!.ref, path: event.currentTarget.value } })} /></div>
+                      <div class="field"><label for={'task-condition-operator-' + index}>Operator</label><div class="select-control-wrap"><select id={'task-condition-operator-' + index} class="text-input select-control" value={task.condition.operator} onchange={(event) => updateTaskCondition(index, { ...task.condition!, operator: event.currentTarget.value as WorkflowTaskCondition['operator'] })}><option value="equals">Equals</option><option value="not_equals">Does not equal</option><option value="exists">Exists</option></select><Icon className="select-indicator" name="chevron-down" size="sm" /></div></div>
+                      {#if task.condition.operator !== 'exists'}<div class="field full"><label for={'task-condition-value-' + index}>Compare with (JSON value)</label><textarea id={'task-condition-value-' + index} class="code-editor json-editor condition-value" value={taskConditionValueText[task.id] ?? ''} spellcheck="false" oninput={(event) => { taskConditionValueText = { ...taskConditionValueText, [task.id]: event.currentTarget.value }; error = ''; success = ''; validationIssues = []; issues = []; }}></textarea><small>Use any valid JSON value, such as <code>true</code>, <code>"ready"</code>, or <code>3</code>.</small></div>{/if}
+                    </div>
+                    <p class="condition-help">Conditions are stored in the published workflow version and checked after dependencies succeed. If the condition is false, this task is skipped and its descendants will not run.</p>
+                  {/if}
+                </fieldset>
                 <div class="field full"><label for={'task-inputs-' + index}>Input mapping (JSON object)</label><textarea id={'task-inputs-' + index} class="code-editor json-editor" value={taskInputsText[task.id] ?? '{}'} readonly={workflowReadOnly || !canOperate} spellcheck="false" oninput={(event) => { taskInputsText = { ...taskInputsText, [task.id]: event.currentTarget.value }; error = ''; success = ''; validationIssues = []; issues = []; }}></textarea><small>Use JSON literals or a reference such as {`{"$ref":{"scope":"workflow","path":"region"}}`}. Task output references require that task in Depends on.</small></div>
                 <div class="field full"><label for={'task-secrets-' + index}>Secret bindings (JSON object)</label><textarea id={'task-secrets-' + index} class="code-editor json-editor" value={taskSecretsText[task.id] ?? '{}'} readonly={workflowReadOnly || !canOperate} spellcheck="false" oninput={(event) => { taskSecretsText = { ...taskSecretsText, [task.id]: event.currentTarget.value }; error = ''; success = ''; validationIssues = []; issues = []; }}></textarea><small>Map environment names to stored secret references only, for example {`{"API_TOKEN":{"connection_id":"<connection-id>","secret_name":"API_TOKEN"}}`}. Copy the connection ID from <a href="/connections" onclick={(event) => { event.preventDefault(); navigate('/connections'); }}>Connections</a>. Values are never entered here; Core resolves the pinned version and Runner delivers it over TLS.</small></div>
                 <div class="task-edge-summary"><span class="eyebrow">Incoming edges</span><span>{(task.depends_on ?? []).length ? (task.depends_on ?? []).join(', ') : 'None, task is eligible at workflow start'}</span></div>
@@ -1087,6 +1165,13 @@
   .task-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 15px; padding-left: 35px; }
   .dependency-field { min-width: 0; margin: 0; border: 0; padding: 0; }
   .dependency-field legend { margin-bottom: 7px; color: var(--ink); font-size: 12px; font-weight: 500; }
+  .condition-field { min-width: 0; margin: 0; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 11px; }
+  .condition-field legend { padding: 0 5px; color: var(--ink); font-size: 12px; font-weight: 500; }
+  .condition-toggle { width: fit-content; }
+  .condition-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 11px; margin-top: 10px; }
+  .condition-controls .field.full { grid-column: 1 / -1; }
+  .condition-value { min-height: 76px; }
+  .condition-help { margin: 10px 0 0; color: var(--muted); font-size: 11px; line-height: 1.55; }
   .dependency-options { display: flex; flex-wrap: wrap; gap: 6px; }
   .check-option { display: inline-flex; min-height: 32px; align-items: center; gap: 7px; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); padding: 0 9px; color: var(--muted); font-size: 11px; cursor: pointer; }
   .check-option:has(input:checked) { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
@@ -1102,6 +1187,14 @@
   .workflow-footnote { margin-top: 12px; color: var(--muted); font-size: 11px; }
   .run-summary { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 14px; margin-bottom: 14px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 15px; }
   .run-summary > div { display: grid; align-content: start; gap: 8px; }
+  .schedule-run-context { margin-bottom: 14px; }
+  .schedule-run-context .definition-panel-heading { margin-bottom: 12px; }
+  .schedule-run-meta { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px 18px; margin: 0; }
+  .schedule-run-meta > div { display: grid; min-width: 0; align-content: start; gap: 5px; }
+  .schedule-run-meta dt { color: var(--muted); font-size: 10px; }
+  .schedule-run-meta dd { display: flex; min-width: 0; flex-wrap: wrap; align-items: baseline; gap: 5px 8px; margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+  .schedule-run-meta time { overflow-wrap: anywhere; }
+  .schedule-run-meta .data-interval dd > span { color: var(--muted); }
   .run-error { margin: 0 0 14px; border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line)); border-left: 3px solid var(--danger); border-radius: var(--control-radius); background: var(--surface); padding: 12px 14px; }
   .run-error h2, .run-error h3 { margin: 0; color: var(--danger); font-size: 12px; }
   .run-error pre, .task-logs pre { overflow: auto; max-height: 220px; margin: 8px 0 0; color: var(--ink); font: 11px/1.6 var(--code); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1139,6 +1232,7 @@
     .version-bar { align-items: flex-start; flex-direction: column; }
     .version-select { width: 100%; }
     .run-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .schedule-run-meta { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 560px) {
     .definition-center .page-heading { gap: 12px; }
@@ -1167,6 +1261,8 @@
     .task-card { padding: 11px; }
     .task-fields { grid-template-columns: minmax(0, 1fr); gap: 12px; padding-left: 0; }
     .task-edge-summary { grid-column: 1; }
+    .condition-controls { grid-template-columns: minmax(0, 1fr); }
+    .condition-controls .field.full { grid-column: 1; }
     .task-card-head { align-items: flex-start; }
     .remove-task { min-height: 44px; }
     .check-option { min-height: 44px; }

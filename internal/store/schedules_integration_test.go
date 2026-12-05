@@ -131,6 +131,56 @@ func TestScheduleTickRecoveryAndDuplicateSafetyPostgres(t *testing.T) {
 	}
 }
 
+func TestCronRunDataIntervalAcrossDSTPostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("d", 64)
+	script := createPublishedScript(t, st, ctx, "cron-interval-script-"+integrationSuffix(), image)
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "cron-interval-workflow-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Run", ScriptVersionID: script.ID.String()}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfv, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	location, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	startsAt := time.Date(2026, 3, 7, 0, 0, 0, 0, location)
+	schedule, err := st.CreateSchedule(ctx, ScheduleInput{Name: "cron-dst-" + integrationSuffix(), WorkflowVersionID: wfv.ID, Kind: "cron", CronExpression: "0 9 * * *", Timezone: location.String(), StartsAt: startsAt, MisfireGraceSeconds: 86400, CatchupLimit: 3, OverlapPolicy: "allow", MaxConcurrent: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, schedule.ID) })
+	firstAt := time.Date(2026, 3, 7, 9, 0, 0, 0, location)
+	secondAt := time.Date(2026, 3, 8, 9, 0, 0, 0, location)
+	if secondAt.Sub(firstAt) != 23*time.Hour {
+		t.Fatalf("fixture must cross DST by 23 hours, got %s", secondAt.Sub(firstAt))
+	}
+	for _, at := range []time.Time{firstAt, secondAt} {
+		processed, err := st.TickSchedules(ctx, at, 10)
+		if err != nil || processed != 1 {
+			t.Fatalf("tick at %s processed %d, err %v", at, processed, err)
+		}
+	}
+	occurrences, err := st.ListScheduledOccurrences(ctx, schedule.ID, 10)
+	if err != nil || len(occurrences) != 2 {
+		t.Fatalf("cron occurrences=%#v err=%v", occurrences, err)
+	}
+	// History is newest first, so the second nominal run is at index zero.
+	run, err := st.GetWorkflowRun(ctx, *occurrences[0].WorkflowRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.ScheduledAt == nil || run.DataIntervalStart == nil || run.DataIntervalEnd == nil || !run.ScheduledAt.Equal(secondAt) || !run.DataIntervalStart.Equal(firstAt.UTC()) || !run.DataIntervalEnd.Equal(secondAt.UTC()) {
+		t.Fatalf("cron DST boundaries = scheduled %v [%v,%v), want %s [%s,%s)", run.ScheduledAt, run.DataIntervalStart, run.DataIntervalEnd, secondAt, firstAt, secondAt)
+	}
+}
+
 func TestScheduleCatchupLimitPersistsAcrossSmallTicksPostgres(t *testing.T) {
 	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
 		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
@@ -401,6 +451,9 @@ func TestScheduledWorkflowInputsAndDependencyMappingsPostgres(t *testing.T) {
 	if !jsonEqual(run.InputSnapshot, inputs) {
 		t.Fatalf("scheduled run input snapshot=%s want %s", run.InputSnapshot, inputs)
 	}
+	if run.ScheduledAt == nil || run.DataIntervalStart == nil || run.DataIntervalEnd == nil || !run.ScheduledAt.Equal(occurrenceAt) || !run.DataIntervalStart.Equal(occurrenceAt) || !run.DataIntervalEnd.Equal(occurrenceAt) {
+		t.Fatalf("one-time run interval metadata = scheduled %v start %v end %v", run.ScheduledAt, run.DataIntervalStart, run.DataIntervalEnd)
+	}
 	if len(run.Tasks) != 2 || workflowTaskState(run.Tasks, "producer") != "queued" || workflowTaskState(run.Tasks, "consumer") != "waiting" {
 		t.Fatalf("scheduled workflow tasks have unexpected states: %#v", run.Tasks)
 	}
@@ -457,6 +510,9 @@ func TestScheduledWorkflowInputsAndDependencyMappingsPostgres(t *testing.T) {
 	}
 	if !jsonEqual(backfillRun.InputSnapshot, inputs) || workflowTaskState(backfillRun.Tasks, "producer") != "queued" {
 		t.Fatalf("backfill did not preserve schedule inputs/mapping: %#v", backfillRun)
+	}
+	if backfillRun.ScheduledAt == nil || backfillRun.DataIntervalStart == nil || backfillRun.DataIntervalEnd == nil || !backfillRun.ScheduledAt.Equal(backfillAt) || !backfillRun.DataIntervalStart.Equal(backfillAt) || !backfillRun.DataIntervalEnd.Equal(backfillAt) {
+		t.Fatalf("one-time backfill interval metadata = scheduled %v start %v end %v", backfillRun.ScheduledAt, backfillRun.DataIntervalStart, backfillRun.DataIntervalEnd)
 	}
 }
 

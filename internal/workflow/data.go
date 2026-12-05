@@ -4,9 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
+	"reflect"
 	"strconv"
 	"strings"
 )
+
+const maxReferencePathBytes = 1024
+const maxReferencePathSegments = 32
+const maxConditionValueBytes = 64 * 1024
+const maxComparedJSONNumberBytes = 4096
+const maxComparedJSONNumberExponent = 10000
 
 // Reference is a data dependency embedded in one task input mapping. Paths use
 // dot-separated object keys; array indexing is intentionally not implicit.
@@ -30,7 +38,13 @@ func ParseReference(raw json.RawMessage) (Reference, bool, error) {
 	if err := json.Unmarshal(refJSON, &ref); err != nil || ref.Path == "" {
 		return Reference{}, true, fmt.Errorf("reference must include a non-empty path")
 	}
+	if len(ref.Path) > maxReferencePathBytes {
+		return Reference{}, true, fmt.Errorf("reference path exceeds %d bytes", maxReferencePathBytes)
+	}
 	parts := strings.Split(ref.Path, ".")
+	if len(parts) > maxReferencePathSegments {
+		return Reference{}, true, fmt.Errorf("reference path exceeds %d segments", maxReferencePathSegments)
+	}
 	for _, part := range parts {
 		if strings.TrimSpace(part) == "" || part == "$ref" {
 			return Reference{}, true, fmt.Errorf("reference path contains an invalid segment")
@@ -49,6 +63,184 @@ func ParseReference(raw json.RawMessage) (Reference, bool, error) {
 		return Reference{}, true, fmt.Errorf("reference scope must be workflow or task")
 	}
 	return ref, true, nil
+}
+
+// ValidateCondition checks the bounded condition data contract. Conditions can
+// inspect task outputs only; workflow values and executable expressions are
+// intentionally unsupported.
+func ValidateCondition(condition Condition) error {
+	if condition.Ref.Scope != "task" || condition.Ref.Task == "" {
+		return fmt.Errorf("reference must name a task output")
+	}
+	if condition.Ref.Path == "" || len(condition.Ref.Path) > maxReferencePathBytes {
+		return fmt.Errorf("reference path must be non-empty and at most %d bytes", maxReferencePathBytes)
+	}
+	parts := strings.Split(condition.Ref.Path, ".")
+	if len(parts) > maxReferencePathSegments {
+		return fmt.Errorf("reference path exceeds %d segments", maxReferencePathSegments)
+	}
+	for _, part := range parts {
+		if strings.TrimSpace(part) == "" || part == "$ref" {
+			return fmt.Errorf("reference path contains an invalid segment")
+		}
+	}
+	switch condition.Operator {
+	case "exists":
+		if len(condition.Value) != 0 {
+			return fmt.Errorf("exists condition cannot include a value")
+		}
+	case "equals", "not_equals":
+		if len(condition.Value) == 0 || len(condition.Value) > maxConditionValueBytes || !json.Valid(condition.Value) {
+			return fmt.Errorf("condition value must be valid JSON no larger than %d bytes", maxConditionValueBytes)
+		}
+		if err := validateJSONDepth(condition.Value, 32); err != nil {
+			return fmt.Errorf("condition value %w", err)
+		}
+	default:
+		return fmt.Errorf("operator must be equals, not_equals, or exists")
+	}
+	return nil
+}
+
+func validateJSONDepth(raw json.RawMessage, maximum int) error {
+	depth := 0
+	inString, escaped := false, false
+	for _, character := range raw {
+		if inString {
+			if escaped {
+				escaped = false
+			} else if character == '\\' {
+				escaped = true
+			} else if character == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch character {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > maximum {
+				return fmt.Errorf("exceeds %d nested levels", maximum)
+			}
+		case '}', ']':
+			depth--
+		}
+	}
+	return nil
+}
+
+// EvaluateCondition evaluates a condition against successful task output
+// snapshots. Missing paths produce false for all operators, including
+// not_equals, so absence cannot accidentally satisfy a negative comparison.
+func EvaluateCondition(condition Condition, taskOutputs map[string]json.RawMessage) (bool, error) {
+	if err := ValidateCondition(condition); err != nil {
+		return false, err
+	}
+	var root map[string]json.RawMessage
+	if raw := taskOutputs[condition.Ref.Task]; len(raw) == 0 || json.Unmarshal(raw, &root) != nil || root == nil {
+		return false, nil
+	}
+	actual := rawObjectPath(root, condition.Ref.Path)
+	if condition.Operator == "exists" {
+		return len(actual) != 0, nil
+	}
+	if len(actual) == 0 {
+		return false, nil
+	}
+	var left, right any
+	if err := decodeJSONValue(actual, &left); err != nil {
+		return false, fmt.Errorf("task output at %q is invalid JSON: %w", condition.Ref.Path, err)
+	}
+	if err := decodeJSONValue(condition.Value, &right); err != nil {
+		return false, fmt.Errorf("condition value is invalid JSON: %w", err)
+	}
+	equal, err := jsonValuesEqual(left, right)
+	if err != nil {
+		return false, err
+	}
+	if condition.Operator == "not_equals" {
+		return !equal, nil
+	}
+	return equal, nil
+}
+
+func decodeJSONValue(raw json.RawMessage, target *any) error {
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.UseNumber()
+	return decoder.Decode(target)
+}
+
+func jsonValuesEqual(left, right any) (bool, error) {
+	switch l := left.(type) {
+	case json.Number:
+		r, ok := right.(json.Number)
+		if !ok {
+			return false, nil
+		}
+		lr, err := boundedJSONRational(l)
+		if err != nil {
+			return false, err
+		}
+		rr, err := boundedJSONRational(r)
+		if err != nil {
+			return false, err
+		}
+		return lr.Cmp(rr) == 0, nil
+	case map[string]any:
+		r, ok := right.(map[string]any)
+		if !ok || len(l) != len(r) {
+			return false, nil
+		}
+		for key, value := range l {
+			other, exists := r[key]
+			if !exists {
+				return false, nil
+			}
+			equal, err := jsonValuesEqual(value, other)
+			if err != nil || !equal {
+				return equal, err
+			}
+		}
+		return true, nil
+	case []any:
+		r, ok := right.([]any)
+		if !ok || len(l) != len(r) {
+			return false, nil
+		}
+		for i := range l {
+			equal, err := jsonValuesEqual(l[i], r[i])
+			if err != nil || !equal {
+				return equal, err
+			}
+		}
+		return true, nil
+	default:
+		return reflect.DeepEqual(left, right), nil
+	}
+}
+
+// boundedJSONRational limits both input precision and exponent before Rat
+// builds powers of ten. JSON permits exponents large enough to exhaust memory
+// when expanded into an exact rational, even when the encoded number is short.
+func boundedJSONRational(value json.Number) (*big.Rat, error) {
+	text := string(value)
+	if len(text) > maxComparedJSONNumberBytes {
+		return nil, fmt.Errorf("JSON number exceeds the %d-byte comparison limit", maxComparedJSONNumberBytes)
+	}
+	if exponentAt := strings.IndexAny(text, "eE"); exponentAt >= 0 {
+		exponentText := text[exponentAt+1:]
+		exponent, err := strconv.ParseInt(exponentText, 10, 64)
+		if err != nil || exponent < -maxComparedJSONNumberExponent || exponent > maxComparedJSONNumberExponent {
+			return nil, fmt.Errorf("JSON number exponent exceeds the comparison limit of ±%d", maxComparedJSONNumberExponent)
+		}
+	}
+	rational, ok := new(big.Rat).SetString(text)
+	if !ok {
+		return nil, fmt.Errorf("invalid JSON number for comparison")
+	}
+	return rational, nil
 }
 
 // ResolveInputs materializes one task's declared input mappings. Literal JSON

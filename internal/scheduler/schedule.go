@@ -139,6 +139,58 @@ func NextOccurrence(spec Spec, previous time.Time) (time.Time, bool, error) {
 	}
 }
 
+// DataInterval returns the UTC data interval associated with a nominal schedule
+// occurrence. Cron windows begin at the preceding nominal match, except the
+// first occurrence whose window begins at StartsAt. One-time occurrences have
+// an empty interval at their scheduled instant.
+func DataInterval(spec Spec, occurrence time.Time) (time.Time, time.Time, error) {
+	if err := Validate(spec); err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	end := occurrence.UTC()
+	switch spec.Kind {
+	case KindInterval:
+		return end.Add(-spec.Interval), end, nil
+	case KindOnce:
+		return end, end, nil
+	case KindCron:
+		loc, _ := time.LoadLocation(spec.Timezone)
+		start := spec.StartsAt.In(loc)
+		cronSchedule, _ := newCron(spec.CronExpression)
+		first := cronSchedule.Next(start)
+		if first.IsZero() || occurrence.Before(first) {
+			return time.Time{}, time.Time{}, errors.New("occurrence precedes schedule")
+		}
+		if first.Equal(occurrence) {
+			return start.UTC(), end, nil
+		}
+		// Find the instant immediately before the target's preceding match.
+		// Cron.Next is monotonic, so binary search is bounded by timestamp
+		// precision even for schedules that have existed for many years.
+		// PostgreSQL stores timestamptz at microsecond precision and supports
+		// a wider range than UnixNano. Search at that storage precision so
+		// historical/future valid schedule instants do not overflow.
+		lo, hi := start.UnixMicro(), occurrence.UnixMicro()-1
+		var previous time.Time
+		for lo <= hi {
+			mid := lo + (hi-lo)/2
+			next := cronSchedule.Next(time.UnixMicro(mid).In(loc))
+			if next.IsZero() || !next.Before(occurrence) {
+				hi = mid - 1
+			} else {
+				previous = next
+				lo = mid + 1
+			}
+		}
+		if previous.IsZero() {
+			return time.Time{}, time.Time{}, errors.New("could not locate previous cron occurrence")
+		}
+		return previous.UTC(), end, nil
+	default:
+		panic("validated schedule kind")
+	}
+}
+
 func newCron(expression string) (cron.Schedule, error) {
 	parser := cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 	schedule, err := parser.Parse(expression)

@@ -97,6 +97,18 @@ func TestPostgresScheduleBackfillIsBoundedAndIdempotent(t *testing.T) {
 	if err != nil || len(occurrences) != 3 {
 		t.Fatalf("unexpected backfill history: %d, %v", len(occurrences), err)
 	}
+	for _, occurrence := range occurrences {
+		if occurrence.WorkflowRunID == nil {
+			t.Fatalf("backfilled occurrence has no run: %#v", occurrence)
+		}
+		run, err := st.GetWorkflowRun(ctx, *occurrence.WorkflowRunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run.ScheduledAt == nil || run.DataIntervalStart == nil || run.DataIntervalEnd == nil || !run.ScheduledAt.Equal(occurrence.OccurrenceAt) || !run.DataIntervalStart.Equal(occurrence.OccurrenceAt.Add(-time.Hour)) || !run.DataIntervalEnd.Equal(occurrence.OccurrenceAt) {
+			t.Fatalf("fixed interval backfill run boundaries = scheduled %v [%v,%v), occurrence %s", run.ScheduledAt, run.DataIntervalStart, run.DataIntervalEnd, occurrence.OccurrenceAt)
+		}
+	}
 	var queuedRuns int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM workflow_runs WHERE workflow_version_id=$1 AND state='queued'`, workflowVersion.ID).Scan(&queuedRuns); err != nil || queuedRuns != 3 {
 		t.Fatalf("backfill produced %d workflow runs, want 3: %v", queuedRuns, err)

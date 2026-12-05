@@ -152,7 +152,11 @@ func (s *Store) BackfillSchedule(ctx context.Context, id, actor uuid.UUID, from,
 			result.SkippedOverlap++
 			continue
 		}
-		runID, err := createScheduledWorkflowRunTx(ctx, tx, item.WorkflowVersionID, item.Inputs, time.Now().UTC())
+		intervalStart, intervalEnd, err := scheduler.DataInterval(spec, occurrenceAt)
+		if err != nil {
+			return result, err
+		}
+		runID, err := createScheduledWorkflowRunTx(ctx, tx, item.WorkflowVersionID, item.Inputs, occurrenceAt, intervalStart, intervalEnd, time.Now().UTC())
 		if err != nil {
 			return result, err
 		}
@@ -846,7 +850,11 @@ func (s *Store) TickSchedules(ctx context.Context, now time.Time, batchSize int)
 			}
 			occurrence := ScheduledOccurrence{ScheduleID: item.ID, OccurrenceAt: occurrenceAt, State: state, Reason: reason}
 			if state == "queued" {
-				workflowRun, err := createScheduledWorkflowRunTx(ctx, tx, item.WorkflowVersionID, item.Inputs, now)
+				intervalStart, intervalEnd, err := scheduler.DataInterval(scheduleSpec(item), occurrenceAt)
+				if err != nil {
+					return 0, err
+				}
+				workflowRun, err := createScheduledWorkflowRunTx(ctx, tx, item.WorkflowVersionID, item.Inputs, occurrenceAt, intervalStart, intervalEnd, now)
 				if err != nil {
 					return 0, err
 				}
@@ -918,7 +926,7 @@ func coalescedMisfires(item Schedule, first, now time.Time) (int64, time.Time, b
 	return count, next, false, nil
 }
 
-func createScheduledWorkflowRunTx(ctx context.Context, tx pgx.Tx, workflowVersionID uuid.UUID, inputSnapshot json.RawMessage, now time.Time) (uuid.UUID, error) {
+func createScheduledWorkflowRunTx(ctx context.Context, tx pgx.Tx, workflowVersionID uuid.UUID, inputSnapshot json.RawMessage, scheduledAt, intervalStart, intervalEnd, now time.Time) (uuid.UUID, error) {
 	var definitionJSON []byte
 	var workspace uuid.UUID
 	if err := tx.QueryRow(ctx, `SELECT v.definition,d.workspace_id FROM workflow_versions v JOIN workflow_definitions d ON d.id=v.workflow_id WHERE v.id=$1 AND v.published_at IS NOT NULL`, workflowVersionID).Scan(&definitionJSON, &workspace); err != nil {
@@ -942,7 +950,7 @@ func createScheduledWorkflowRunTx(ctx context.Context, tx pgx.Tx, workflowVersio
 		return uuid.Nil, fmt.Errorf("scheduled workflow inputs are invalid: %s", issues[0].Error())
 	}
 	var runID uuid.UUID
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs(workspace_id,workflow_version_id,state,input_snapshot,created_at) VALUES($1,$2,'queued',$3::jsonb,$4) RETURNING id`, workspace, workflowVersionID, inputSnapshot, now).Scan(&runID); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs(workspace_id,workflow_version_id,state,input_snapshot,created_at,scheduled_at,data_interval_start,data_interval_end) VALUES($1,$2,'queued',$3::jsonb,$4,$5,$6,$7) RETURNING id`, workspace, workflowVersionID, inputSnapshot, now, scheduledAt.UTC(), intervalStart.UTC(), intervalEnd.UTC()).Scan(&runID); err != nil {
 		return uuid.Nil, err
 	}
 	order, err := workflow.TopologicalOrder(definition)
@@ -974,6 +982,13 @@ func createScheduledWorkflowRunTx(ctx context.Context, tx pgx.Tx, workflowVersio
 		if len(task.Inputs) == 0 {
 			inputMapping = json.RawMessage(`{}`)
 		}
+		var conditionJSON any
+		if task.Condition != nil {
+			conditionJSON, err = json.Marshal(task.Condition)
+			if err != nil {
+				return uuid.Nil, err
+			}
+		}
 		inputValues := json.RawMessage(`{}`)
 		if state == "queued" {
 			inputValues, err = workflow.ResolveInputs(task, workflowInputs, nil)
@@ -992,7 +1007,7 @@ func createScheduledWorkflowRunTx(ctx context.Context, tx pgx.Tx, workflowVersio
 			return uuid.Nil, fmt.Errorf("scheduled task %q has an unavailable secret binding", task.ID)
 		}
 		var taskRunID uuid.UUID
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workspace_id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,input_mapping,timeout_seconds,state,secret_refs) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11::jsonb) RETURNING id`, workspace, runID, task.ID, task.Name, versionID, dependencies, inputValues, inputMapping, workflowTaskTimeoutSeconds, state, secretRefs).Scan(&taskRunID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workspace_id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,input_mapping,condition,timeout_seconds,state,secret_refs) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11,$12::jsonb) RETURNING id`, workspace, runID, task.ID, task.Name, versionID, dependencies, inputValues, inputMapping, conditionJSON, workflowTaskTimeoutSeconds, state, secretRefs).Scan(&taskRunID); err != nil {
 			return uuid.Nil, err
 		}
 		if state == "queued" {

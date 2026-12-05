@@ -29,6 +29,9 @@ type WorkflowRun struct {
 	CreatedAt         time.Time         `json:"created_at"`
 	StartedAt         *time.Time        `json:"started_at,omitempty"`
 	FinishedAt        *time.Time        `json:"finished_at,omitempty"`
+	ScheduledAt       *time.Time        `json:"scheduled_at"`
+	DataIntervalStart *time.Time        `json:"data_interval_start"`
+	DataIntervalEnd   *time.Time        `json:"data_interval_end"`
 	Error             string            `json:"error,omitempty"`
 	Tasks             []WorkflowTaskRun `json:"tasks,omitempty"`
 }
@@ -43,6 +46,7 @@ type WorkflowTaskRun struct {
 	DependsOn          []string        `json:"depends_on"`
 	InputSnapshot      json.RawMessage `json:"input_snapshot"`
 	InputMapping       json.RawMessage `json:"input_mapping"`
+	Condition          json.RawMessage `json:"condition,omitempty"`
 	OutputSnapshot     json.RawMessage `json:"output_snapshot"`
 	TimeoutSeconds     int             `json:"timeout_seconds"`
 	State              string          `json:"state"`
@@ -57,7 +61,7 @@ type WorkflowTaskRun struct {
 // StartWorkflow creates a run pinned to one published version, snapshots its
 // input values and queues root tasks with their resolved input mappings.
 func (s *Store) StartWorkflow(ctx context.Context, workflowVersionID uuid.UUID, inputSnapshot json.RawMessage) (WorkflowRun, error) {
-	return s.startWorkflow(ctx, workflowVersionID, inputSnapshot, nil, uuid.Nil, uuid.Nil)
+	return s.startWorkflow(ctx, workflowVersionID, inputSnapshot, nil, nil, uuid.Nil, uuid.Nil)
 }
 
 // RerunWorkflow creates a new run from the original run's immutable input snapshot.
@@ -66,21 +70,32 @@ func (s *Store) RerunWorkflow(ctx context.Context, sourceRunID, workflowVersionI
 	var input json.RawMessage
 	var sourceState string
 	var sourceWorkflowID uuid.UUID
-	query, args := `SELECT r.input_snapshot,r.state,v.workflow_id FROM workflow_runs r JOIN workflow_versions v ON v.id=r.workflow_version_id WHERE r.id=$1`, []any{sourceRunID}
+	var scheduleContext *workflowScheduleContext
+	var scheduledAt, intervalStart, intervalEnd *time.Time
+	query, args := `SELECT r.input_snapshot,r.state,v.workflow_id,r.scheduled_at,r.data_interval_start,r.data_interval_end FROM workflow_runs r JOIN workflow_versions v ON v.id=r.workflow_version_id WHERE r.id=$1`, []any{sourceRunID}
 	if workspace, scoped := workspaceID(ctx); scoped {
 		query += ` AND r.workspace_id=$2`
 		args = append(args, workspace)
 	}
-	if err := s.Pool.QueryRow(ctx, query, args...).Scan(&input, &sourceState, &sourceWorkflowID); err != nil {
+	if err := s.Pool.QueryRow(ctx, query, args...).Scan(&input, &sourceState, &sourceWorkflowID, &scheduledAt, &intervalStart, &intervalEnd); err != nil {
 		return WorkflowRun{}, err
 	}
 	if sourceState == "queued" || sourceState == "running" || sourceState == "cancel_requested" {
 		return WorkflowRun{}, ErrWorkflowRunNotTerminal
 	}
-	return s.startWorkflow(ctx, workflowVersionID, input, &sourceRunID, actor, sourceWorkflowID)
+	if scheduledAt != nil && intervalStart != nil && intervalEnd != nil {
+		scheduleContext = &workflowScheduleContext{ScheduledAt: *scheduledAt, DataIntervalStart: *intervalStart, DataIntervalEnd: *intervalEnd}
+	}
+	return s.startWorkflow(ctx, workflowVersionID, input, &sourceRunID, scheduleContext, actor, sourceWorkflowID)
 }
 
-func (s *Store) startWorkflow(ctx context.Context, workflowVersionID uuid.UUID, inputSnapshot json.RawMessage, rerunOf *uuid.UUID, actor, expectedWorkflowID uuid.UUID) (WorkflowRun, error) {
+type workflowScheduleContext struct {
+	ScheduledAt       time.Time
+	DataIntervalStart time.Time
+	DataIntervalEnd   time.Time
+}
+
+func (s *Store) startWorkflow(ctx context.Context, workflowVersionID uuid.UUID, inputSnapshot json.RawMessage, rerunOf *uuid.UUID, scheduleContext *workflowScheduleContext, actor, expectedWorkflowID uuid.UUID) (WorkflowRun, error) {
 	if len(inputSnapshot) == 0 {
 		inputSnapshot = json.RawMessage(`{}`)
 	}
@@ -155,8 +170,14 @@ func (s *Store) startWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 	result.WorkflowVersionID = workflowVersionID
 	result.State = "queued"
 	result.InputSnapshot = append(json.RawMessage(nil), inputSnapshot...)
-	err = tx.QueryRow(ctx, `INSERT INTO workflow_runs(workspace_id,workflow_version_id,state,input_snapshot,rerun_of_id) VALUES($1,$2,'queued',$3::jsonb,$4)
-		RETURNING id,state,input_snapshot,created_at,started_at,finished_at,error,rerun_of_id`, workspace, workflowVersionID, inputSnapshot, rerunOf).Scan(&result.ID, &result.State, &result.InputSnapshot, &result.CreatedAt, &result.StartedAt, &result.FinishedAt, &result.Error, &result.RerunOfID)
+	var scheduledAt, intervalStart, intervalEnd any
+	if scheduleContext != nil {
+		scheduledAt = scheduleContext.ScheduledAt.UTC()
+		intervalStart = scheduleContext.DataIntervalStart.UTC()
+		intervalEnd = scheduleContext.DataIntervalEnd.UTC()
+	}
+	err = tx.QueryRow(ctx, `INSERT INTO workflow_runs(workspace_id,workflow_version_id,state,input_snapshot,rerun_of_id,scheduled_at,data_interval_start,data_interval_end) VALUES($1,$2,'queued',$3::jsonb,$4,$5,$6,$7)
+		RETURNING id,state,input_snapshot,created_at,started_at,finished_at,error,rerun_of_id,scheduled_at,data_interval_start,data_interval_end`, workspace, workflowVersionID, inputSnapshot, rerunOf, scheduledAt, intervalStart, intervalEnd).Scan(&result.ID, &result.State, &result.InputSnapshot, &result.CreatedAt, &result.StartedAt, &result.FinishedAt, &result.Error, &result.RerunOfID, &result.ScheduledAt, &result.DataIntervalStart, &result.DataIntervalEnd)
 	if err != nil {
 		return WorkflowRun{}, err
 	}
@@ -195,6 +216,13 @@ func (s *Store) startWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 		if len(task.Inputs) == 0 {
 			inputMapping = json.RawMessage(`{}`)
 		}
+		var conditionJSON any
+		if task.Condition != nil {
+			conditionJSON, err = json.Marshal(task.Condition)
+			if err != nil {
+				return WorkflowRun{}, err
+			}
+		}
 		inputValues := json.RawMessage(`{}`)
 		if state == "queued" {
 			inputValues, err = workflow.ResolveInputs(task, runInputs, nil)
@@ -213,11 +241,11 @@ func (s *Store) startWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 			return WorkflowRun{}, &WorkflowRunInputError{Message: fmt.Sprintf("task %q has an unavailable secret binding", task.ID)}
 		}
 		var taskRun WorkflowTaskRun
-		err = tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workspace_id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,input_mapping,timeout_seconds,state,secret_refs)
-			VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11::jsonb)
-			RETURNING id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,input_mapping,output_snapshot,timeout_seconds,state,created_at,started_at,finished_at,exit_code,logs,error`,
-			workspace, result.ID, task.ID, task.Name, versionID, dependencies, inputValues, inputMapping, workflowTaskTimeoutSeconds, state, secretRefs).
-			Scan(&taskRun.ID, &taskRun.WorkflowRunID, &taskRun.TaskKey, &taskRun.TaskName, &taskRun.ScriptVersionID, &taskRun.DependsOn, &taskRun.InputSnapshot, &taskRun.InputMapping, &taskRun.OutputSnapshot, &taskRun.TimeoutSeconds, &taskRun.State, &taskRun.CreatedAt, &taskRun.StartedAt, &taskRun.FinishedAt, &taskRun.ExitCode, &taskRun.Logs, &taskRun.Error)
+		err = tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workspace_id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,input_mapping,condition,timeout_seconds,state,secret_refs)
+			VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11,$12::jsonb)
+			RETURNING id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,input_mapping,condition,output_snapshot,timeout_seconds,state,created_at,started_at,finished_at,exit_code,logs,error`,
+			workspace, result.ID, task.ID, task.Name, versionID, dependencies, inputValues, inputMapping, conditionJSON, workflowTaskTimeoutSeconds, state, secretRefs).
+			Scan(&taskRun.ID, &taskRun.WorkflowRunID, &taskRun.TaskKey, &taskRun.TaskName, &taskRun.ScriptVersionID, &taskRun.DependsOn, &taskRun.InputSnapshot, &taskRun.InputMapping, &taskRun.Condition, &taskRun.OutputSnapshot, &taskRun.TimeoutSeconds, &taskRun.State, &taskRun.CreatedAt, &taskRun.StartedAt, &taskRun.FinishedAt, &taskRun.ExitCode, &taskRun.Logs, &taskRun.Error)
 		if err != nil {
 			return WorkflowRun{}, err
 		}
@@ -240,16 +268,16 @@ func (s *Store) startWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 
 func (s *Store) GetWorkflowRun(ctx context.Context, id uuid.UUID) (WorkflowRun, error) {
 	var result WorkflowRun
-	query, args := `SELECT r.id,r.workflow_version_id,r.state,r.input_snapshot,r.created_at,r.started_at,r.finished_at,r.error,r.rerun_of_id,d.id FROM workflow_runs r JOIN workflow_versions v ON v.id=r.workflow_version_id JOIN workflow_definitions d ON d.id=v.workflow_id WHERE r.id=$1`, []any{id}
+	query, args := `SELECT r.id,r.workflow_version_id,r.state,r.input_snapshot,r.created_at,r.started_at,r.finished_at,r.error,r.rerun_of_id,d.id,r.scheduled_at,r.data_interval_start,r.data_interval_end FROM workflow_runs r JOIN workflow_versions v ON v.id=r.workflow_version_id JOIN workflow_definitions d ON d.id=v.workflow_id WHERE r.id=$1`, []any{id}
 	if workspace, scoped := workspaceID(ctx); scoped {
 		query += ` AND r.workspace_id=$2`
 		args = append(args, workspace)
 	}
-	err := s.Pool.QueryRow(ctx, query, args...).Scan(&result.ID, &result.WorkflowVersionID, &result.State, &result.InputSnapshot, &result.CreatedAt, &result.StartedAt, &result.FinishedAt, &result.Error, &result.RerunOfID, &result.WorkflowID)
+	err := s.Pool.QueryRow(ctx, query, args...).Scan(&result.ID, &result.WorkflowVersionID, &result.State, &result.InputSnapshot, &result.CreatedAt, &result.StartedAt, &result.FinishedAt, &result.Error, &result.RerunOfID, &result.WorkflowID, &result.ScheduledAt, &result.DataIntervalStart, &result.DataIntervalEnd)
 	if err != nil {
 		return WorkflowRun{}, err
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT task.id,task.workflow_run_id,attempt.id,task.task_key,task.task_name,task.script_version_id,task.depends_on,task.input_snapshot,task.input_mapping,task.output_snapshot,task.timeout_seconds,task.state,task.created_at,task.started_at,task.finished_at,task.exit_code,task.logs,task.error
+	rows, err := s.Pool.Query(ctx, `SELECT task.id,task.workflow_run_id,attempt.id,task.task_key,task.task_name,task.script_version_id,task.depends_on,task.input_snapshot,task.input_mapping,task.condition,task.output_snapshot,task.timeout_seconds,task.state,task.created_at,task.started_at,task.finished_at,task.exit_code,task.logs,task.error
 		FROM workflow_task_runs task
 		LEFT JOIN LATERAL (
 			SELECT id FROM execution_attempts WHERE workflow_task_run_id=task.id ORDER BY created_at DESC,id DESC LIMIT 1
@@ -263,7 +291,7 @@ func (s *Store) GetWorkflowRun(ctx context.Context, id uuid.UUID) (WorkflowRun, 
 	for rows.Next() {
 		var task WorkflowTaskRun
 		var executionAttemptID uuid.NullUUID
-		if err := rows.Scan(&task.ID, &task.WorkflowRunID, &executionAttemptID, &task.TaskKey, &task.TaskName, &task.ScriptVersionID, &task.DependsOn, &task.InputSnapshot, &task.InputMapping, &task.OutputSnapshot, &task.TimeoutSeconds, &task.State, &task.CreatedAt, &task.StartedAt, &task.FinishedAt, &task.ExitCode, &task.Logs, &task.Error); err != nil {
+		if err := rows.Scan(&task.ID, &task.WorkflowRunID, &executionAttemptID, &task.TaskKey, &task.TaskName, &task.ScriptVersionID, &task.DependsOn, &task.InputSnapshot, &task.InputMapping, &task.Condition, &task.OutputSnapshot, &task.TimeoutSeconds, &task.State, &task.CreatedAt, &task.StartedAt, &task.FinishedAt, &task.ExitCode, &task.Logs, &task.Error); err != nil {
 			return WorkflowRun{}, err
 		}
 		if executionAttemptID.Valid {
@@ -418,7 +446,7 @@ func completeWorkflowTaskWithOutputsTx(ctx context.Context, tx pgx.Tx, taskRunID
 }
 
 func queueReadyDependentsTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) error {
-	rows, err := tx.Query(ctx, `SELECT t.id,t.task_key,t.script_version_id,t.depends_on,t.input_mapping,t.timeout_seconds FROM workflow_task_runs t
+	rows, err := tx.Query(ctx, `SELECT t.id,t.task_key,t.script_version_id,t.depends_on,t.input_mapping,t.condition,t.timeout_seconds FROM workflow_task_runs t
 		WHERE t.workflow_run_id=$1 AND t.state='waiting'
 		AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id=t.workflow_run_id AND r.state IN ('queued','running','unknown'))
 		AND cardinality(t.depends_on)>0
@@ -436,12 +464,13 @@ func queueReadyDependentsTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) err
 		versionID uuid.UUID
 		dependsOn []string
 		mapping   json.RawMessage
+		condition json.RawMessage
 		timeout   int
 	}
 	ready := make([]readyTask, 0)
 	for rows.Next() {
 		var item readyTask
-		if err := rows.Scan(&item.id, &item.key, &item.versionID, &item.dependsOn, &item.mapping, &item.timeout); err != nil {
+		if err := rows.Scan(&item.id, &item.key, &item.versionID, &item.dependsOn, &item.mapping, &item.condition, &item.timeout); err != nil {
 			rows.Close()
 			return err
 		}
@@ -468,6 +497,29 @@ func queueReadyDependentsTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) err
 				return err
 			}
 			outputs[dependency] = output
+		}
+		if len(task.condition) > 0 {
+			var condition workflow.Condition
+			if err := json.Unmarshal(task.condition, &condition); err != nil {
+				return fmt.Errorf("stored condition for task %q is invalid: %w", task.key, err)
+			}
+			matches, err := workflow.EvaluateCondition(condition, outputs)
+			if err != nil {
+				if err := failWorkflowTaskInputTx(ctx, tx, task.id, runID, task.key, fmt.Errorf("condition could not be evaluated: %w", err)); err != nil {
+					return err
+				}
+				continue
+			}
+			if !matches {
+				const reason = "condition evaluated false"
+				if _, err := tx.Exec(ctx, `UPDATE workflow_task_runs SET state='skipped',error=$2,finished_at=clock_timestamp() WHERE id=$1 AND state='waiting'`, task.id, reason); err != nil {
+					return err
+				}
+				if err := skipBlockedDependentsTx(ctx, tx, runID, task.key, "a prerequisite condition evaluated false"); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		var mapping map[string]json.RawMessage
 		if err := json.Unmarshal(task.mapping, &mapping); err != nil {
@@ -584,7 +636,7 @@ func skipBlockedDependentsTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID, fa
 }
 
 func closeWorkflowRunIfTerminalTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) error {
-	var pending, failures, unknown, cancelled, skipped int
+	var pending, failures, unknown, cancelled int
 	var runState string
 	if err := tx.QueryRow(ctx, `SELECT state FROM workflow_runs WHERE id=$1`, runID).Scan(&runState); err != nil {
 		return err
@@ -593,9 +645,8 @@ func closeWorkflowRunIfTerminalTx(ctx context.Context, tx pgx.Tx, runID uuid.UUI
 		count(*) FILTER (WHERE state IN ('waiting','queued','running','cancel_requested')),
 		count(*) FILTER (WHERE state IN ('failed','timed_out')),
 		count(*) FILTER (WHERE state='unknown'),
-		count(*) FILTER (WHERE state='cancelled'),
-		count(*) FILTER (WHERE state='skipped')
-		FROM workflow_task_runs WHERE workflow_run_id=$1`, runID).Scan(&pending, &failures, &unknown, &cancelled, &skipped)
+		count(*) FILTER (WHERE state='cancelled')
+		FROM workflow_task_runs WHERE workflow_run_id=$1`, runID).Scan(&pending, &failures, &unknown, &cancelled)
 	if err != nil {
 		return err
 	}
@@ -611,9 +662,7 @@ func closeWorkflowRunIfTerminalTx(ctx context.Context, tx pgx.Tx, runID uuid.UUI
 		state = "failed"
 	} else if cancelled > 0 {
 		state = "cancelled"
-	} else if skipped > 0 {
-		state = "failed"
 	}
-	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET state=$2,finished_at=COALESCE(finished_at,clock_timestamp()),error=CASE WHEN $2='succeeded' THEN '' WHEN $2='failed' THEN 'one or more tasks failed or were skipped' WHEN $2='unknown' THEN 'one or more task outcomes are unknown' WHEN $2='cancelled' THEN 'workflow cancellation completed' ELSE error END WHERE id=$1 AND state IN ('queued','running','cancel_requested','unknown')`, runID, state)
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET state=$2,finished_at=COALESCE(finished_at,clock_timestamp()),error=CASE WHEN $2='succeeded' THEN '' WHEN $2='failed' THEN 'one or more tasks failed' WHEN $2='unknown' THEN 'one or more task outcomes are unknown' WHEN $2='cancelled' THEN 'workflow cancellation completed' ELSE error END WHERE id=$1 AND state IN ('queued','running','cancel_requested','unknown')`, runID, state)
 	return err
 }

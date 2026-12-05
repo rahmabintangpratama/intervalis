@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -47,6 +48,55 @@ func TestResolveInputsFromWorkflowAndDependencyOutputs(t *testing.T) {
 	}
 }
 
+func TestEvaluateConditionUsesSuccessfulDependencyOutputSnapshot(t *testing.T) {
+	outputs := map[string]json.RawMessage{"build": json.RawMessage(`{"meta":{"ready":true},"count":1}`)}
+	tests := []struct {
+		name      string
+		condition Condition
+		want      bool
+	}{
+		{"equals", Condition{Ref: Reference{Scope: "task", Task: "build", Path: "meta.ready"}, Operator: "equals", Value: json.RawMessage(`true`)}, true},
+		{"not equals", Condition{Ref: Reference{Scope: "task", Task: "build", Path: "count"}, Operator: "not_equals", Value: json.RawMessage(`2`)}, true},
+		{"numeric equivalence", Condition{Ref: Reference{Scope: "task", Task: "build", Path: "count"}, Operator: "equals", Value: json.RawMessage(`1.0`)}, true},
+		{"exists", Condition{Ref: Reference{Scope: "task", Task: "build", Path: "meta.ready"}, Operator: "exists"}, true},
+		{"missing negative comparison", Condition{Ref: Reference{Scope: "task", Task: "build", Path: "missing"}, Operator: "not_equals", Value: json.RawMessage(`2`)}, false},
+		{"missing exists", Condition{Ref: Reference{Scope: "task", Task: "build", Path: "missing"}, Operator: "exists"}, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := EvaluateCondition(test.condition, outputs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != test.want {
+				t.Fatalf("EvaluateCondition() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestEvaluateConditionUsesStructuralJSONEquality(t *testing.T) {
+	condition := Condition{
+		Ref:      Reference{Scope: "task", Task: "source", Path: "value"},
+		Operator: "equals", Value: json.RawMessage(`{"a":[1,true],"b":"x"}`),
+	}
+	got, err := EvaluateCondition(condition, map[string]json.RawMessage{"source": json.RawMessage(`{"value":{"b":"x","a":[1.0,true]}}`)})
+	if err != nil || !got {
+		t.Fatalf("structural comparison = %v, %v; want true, nil", got, err)
+	}
+}
+
+func TestEvaluateConditionRejectsExcessiveNumberExponent(t *testing.T) {
+	condition := Condition{
+		Ref:      Reference{Scope: "task", Task: "source", Path: "value"},
+		Operator: "equals", Value: json.RawMessage(`1e999999999`),
+	}
+	_, err := EvaluateCondition(condition, map[string]json.RawMessage{"source": json.RawMessage(`{"value":1}`)})
+	if err == nil || !strings.Contains(err.Error(), "exponent exceeds the comparison limit") {
+		t.Fatalf("excessive exponent comparison error = %v, want bounded exponent error", err)
+	}
+}
+
 func TestValidateRequiresTaskInputReferenceDependency(t *testing.T) {
 	def := Definition{Tasks: []Task{
 		{ID: "upstream", Name: "Upstream", ScriptVersionID: "v1"},
@@ -57,6 +107,53 @@ func TestValidateRequiresTaskInputReferenceDependency(t *testing.T) {
 	issues := Validate(def)
 	if len(issues) == 0 || issues[0].Field != "inputs.value" {
 		t.Fatalf("expected missing dependency validation issue, got %#v", issues)
+	}
+}
+
+func TestValidateConditionRequiresDeclaredDependencyOutput(t *testing.T) {
+	valid := Definition{Tasks: []Task{
+		{ID: "source", Name: "Source", ScriptVersionID: "v1"},
+		{ID: "next", Name: "Next", ScriptVersionID: "v2", DependsOn: []string{"source"}, Condition: &Condition{
+			Ref: Reference{Scope: "task", Task: "source", Path: "result.ready"}, Operator: "equals", Value: json.RawMessage(`true`),
+		}},
+	}}
+	if issues := Validate(valid); len(issues) != 0 {
+		t.Fatalf("valid condition rejected: %#v", issues)
+	}
+
+	invalid := []Task{
+		{ID: "root", Name: "Root", ScriptVersionID: "v1", Condition: &Condition{Ref: Reference{Scope: "task", Task: "other", Path: "ok"}, Operator: "exists"}},
+		{ID: "other", Name: "Other", ScriptVersionID: "v2"},
+	}
+	issues := Validate(Definition{Tasks: invalid})
+	if len(issues) == 0 {
+		t.Fatal("accepted condition on a root task")
+	}
+
+	invalid = []Task{
+		{ID: "source", Name: "Source", ScriptVersionID: "v1"},
+		{ID: "next", Name: "Next", ScriptVersionID: "v2", Condition: &Condition{Ref: Reference{Scope: "task", Task: "source", Path: "ok"}, Operator: "exists"}},
+	}
+	issues = Validate(Definition{Tasks: invalid})
+	if len(issues) == 0 {
+		t.Fatal("accepted condition referencing undeclared dependency")
+	}
+}
+
+func TestValidateConditionRejectsInvalidOperatorValueAndPath(t *testing.T) {
+	base := Condition{Ref: Reference{Scope: "task", Task: "source", Path: "result.value"}, Operator: "equals", Value: json.RawMessage(`1`)}
+	invalid := []Condition{
+		{Ref: base.Ref, Operator: "exec", Value: json.RawMessage(`1`)},
+		{Ref: base.Ref, Operator: "equals"},
+		{Ref: base.Ref, Operator: "equals", Value: json.RawMessage(`{`)},
+		{Ref: base.Ref, Operator: "exists", Value: json.RawMessage(`null`)},
+		{Ref: Reference{Scope: "workflow", Path: "x"}, Operator: "exists"},
+		{Ref: Reference{Scope: "task", Task: "source", Path: strings.Repeat("a.", maxReferencePathSegments)}, Operator: "exists"},
+	}
+	for _, condition := range invalid {
+		if err := ValidateCondition(condition); err == nil {
+			t.Errorf("accepted invalid condition %#v", condition)
+		}
 	}
 }
 

@@ -14,7 +14,13 @@ globalThis.fetch = async (url, init = {}) => {
     return Response.json({ id: 'run-31', workflow_version_id: 'version-17', state: 'queued', tasks: [] }, { status: 202 });
   }
   if (String(url).endsWith('/workflow-runs/run-31')) {
-    return Response.json({ id: 'run-31', state: 'running', tasks: [{ id: 'task-1', state: 'running' }] });
+    return Response.json({
+      id: 'run-31', state: 'running',
+      scheduled_at: '2026-12-05T12:00:00Z',
+      data_interval_start: '2026-12-05T11:00:00Z',
+      data_interval_end: '2026-12-05T12:00:00Z',
+      tasks: [{ id: 'task-1', state: 'running' }]
+    });
   }
   if (String(url).endsWith('/workflow-runs/run-31/tasks/task-1/retry')) {
     return Response.json({ attempt_id: 'attempt-2', state: 'queued', pinned_version_preserved: true }, { status: 202 });
@@ -60,6 +66,9 @@ assert.equal(requests[0].init.body, JSON.stringify({ input: {} }));
 
 const detail = await api.getWorkflowRun('run-31');
 assert.equal(detail.state, 'running');
+assert.equal(detail.scheduled_at, '2026-12-05T12:00:00Z');
+assert.equal(detail.data_interval_start, '2026-12-05T11:00:00Z');
+assert.equal(detail.data_interval_end, '2026-12-05T12:00:00Z');
 assert.equal(requests[1].url, '/api/v1/workflow-runs/run-31');
 assert.equal(requests[1].init.method, undefined);
 
