@@ -70,13 +70,14 @@ const runtimeCheckInterval = 30 * time.Second
 const storageCheckInterval = 5 * time.Second
 
 type completion struct {
-	RunnerID     string          `json:"runner_id"`
-	FencingToken int64           `json:"fencing_token"`
-	State        string          `json:"state"`
-	ExitCode     *int            `json:"exit_code"`
-	Logs         string          `json:"logs"`
-	Error        string          `json:"error"`
-	Outputs      json.RawMessage `json:"outputs,omitempty"`
+	RunnerID      string                  `json:"runner_id"`
+	FencingToken  int64                   `json:"fencing_token"`
+	State         string                  `json:"state"`
+	ExitCode      *int                    `json:"exit_code"`
+	Logs          string                  `json:"logs"`
+	Error         string                  `json:"error"`
+	Outputs       json.RawMessage         `json:"outputs,omitempty"`
+	ObservedUsage *resource.ObservedUsage `json:"observed_usage,omitempty"`
 }
 type claimResponse struct {
 	Attempt      *store.Attempt    `json:"attempt"`
@@ -534,6 +535,7 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 	var err error
 	containerMayExist := false
 	taskRan := false
+	var stopUsageSampling func() *resource.ObservedUsage
 	if runtimeErr != nil {
 		err = runtimeErr
 		output.Write([]byte(runtimeErr.Error()))
@@ -559,6 +561,7 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 			output.Write([]byte(supportErr.Error()))
 		} else {
 			taskRan = true
+			stopUsageSampling = startDockerUsageSampler(taskCtx, name)
 			execArgs := []string{"exec", "-i", name, entrypoint}
 			execArgs = append(execArgs, wrapper...)
 			cmd := exec.CommandContext(taskCtx, "docker", execArgs...)
@@ -637,6 +640,10 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 		}
 	default:
 	}
+	var observedUsage *resource.ObservedUsage
+	if stopUsageSampling != nil {
+		observedUsage = stopUsageSampling()
+	}
 	cancel()
 	var stopErr error
 	if containerMayExist {
@@ -658,7 +665,7 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 	if state == "succeeded" {
 		publishedOutputs = outputs
 	}
-	postErr := r.complete(completionCtx, a, completion{RunnerID: r.cfg.RunnerID, FencingToken: a.FencingToken, State: state, ExitCode: exitPtr, Logs: logs, Error: msg, Outputs: publishedOutputs})
+	postErr := r.complete(completionCtx, a, completion{RunnerID: r.cfg.RunnerID, FencingToken: a.FencingToken, State: state, ExitCode: exitPtr, Logs: logs, Error: msg, Outputs: publishedOutputs, ObservedUsage: observedUsage})
 	completionCancel()
 	if postErr != nil {
 		r.logger.Error("attempt completion not persisted", "attempt", id, "error", postErr)

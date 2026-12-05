@@ -23,6 +23,7 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. This reposi
 - Atomically claim queued work with a lease and fencing token.
 - Execute Python or Node.js source from stdin in an isolated Docker container with no network, read-only root filesystem, non-root UID, PID/memory/CPU limits, timeout, no persistent Docker log driver, and bounded captured output.
 - Inspect run status and output, including timeout outcomes.
+- Inspect each attempt's enforced CPU/memory/PID/tmpfs limits and best-effort sampled peak CPU/memory use; sampled peaks can miss spikes between samples and are not resource ceilings.
 - Browse workspace-scoped workflow run history across manual, scheduled, and backfilled runs, with literal workflow-name/ID search, state filters, cursor pagination, and direct links to run details.
 - Cancel queued ad-hoc runs, individual workflow task attempts, or entire workflow runs; running attempts remain pending until Runner confirms container termination and persists the result.
 - Serve the compiled frontend from Core with no persistent Node.js process.

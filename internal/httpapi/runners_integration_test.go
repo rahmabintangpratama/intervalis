@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -167,6 +168,29 @@ func TestRegisteredRunnerAuthBindsIdentityAndFencingPostgres(t *testing.T) {
 	completeBody, _ := json.Marshal(map[string]any{"runner_id": "runner-beta", "fencing_token": claimed.FencingToken, "state": "succeeded", "exit_code": 0, "logs": "", "error": ""})
 	if wrongCompletion := internal(betaToken, http.MethodPost, "/internal/v1/attempts/"+claimed.ID.String()+"/complete", string(completeBody)); wrongCompletion.Code != http.StatusConflict {
 		t.Fatalf("other runner completion status=%d body=%s", wrongCompletion.Code, wrongCompletion.Body.String())
+	}
+	invalidUsageBody := `{"runner_id":"runner-alpha","fencing_token":` + strconv.FormatInt(claimed.FencingToken, 10) + `,"state":"succeeded","exit_code":0,"observed_usage":{"peak_cpu_millicores":-1,"peak_memory_bytes":10,"samples":1}}`
+	if invalidUsage := internal(alphaToken, http.MethodPost, "/internal/v1/attempts/"+claimed.ID.String()+"/complete", invalidUsageBody); invalidUsage.Code != http.StatusBadRequest {
+		t.Fatalf("invalid observed usage status=%d body=%s", invalidUsage.Code, invalidUsage.Body.String())
+	}
+	validUsageBody := `{"runner_id":"runner-alpha","fencing_token":` + strconv.FormatInt(claimed.FencingToken, 10) + `,"state":"succeeded","exit_code":0,"observed_usage":{"peak_cpu_millicores":325,"peak_memory_bytes":8192,"samples":4}}`
+	if completed := internal(alphaToken, http.MethodPost, "/internal/v1/attempts/"+claimed.ID.String()+"/complete", validUsageBody); completed.Code != http.StatusNoContent {
+		t.Fatalf("attempt completion status=%d body=%s", completed.Code, completed.Body.String())
+	}
+	var attemptWorkspace uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT workspace_id FROM execution_attempts WHERE id=$1`, claimed.ID).Scan(&attemptWorkspace); err != nil {
+		t.Fatal(err)
+	}
+	detailRequest := httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+claimed.ID.String(), nil)
+	detailRequest.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
+	detailRequest.Header.Set("X-Intervalis-Workspace-ID", attemptWorkspace.String())
+	completedDetail := httptest.NewRecorder()
+	handler.ServeHTTP(completedDetail, detailRequest)
+	if completedDetail.Code != http.StatusOK || !strings.Contains(completedDetail.Body.String(), `"observed_usage":{"peak_cpu_millicores":325,"peak_memory_bytes":8192,"samples":4}`) {
+		t.Fatalf("authorized attempt detail lost observed usage: status=%d body=%s", completedDetail.Code, completedDetail.Body.String())
+	}
+	if !strings.Contains(completedDetail.Body.String(), `"effective_limits":{"memory_bytes":`) {
+		t.Fatalf("authorized attempt detail lost enforced limits: %s", completedDetail.Body.String())
 	}
 	resourceBody := `{"runner_id":"runner-beta","profile":"development","telemetry":"healthy","storage_telemetry":"available","wait_reason":"","effective_memory_free_bytes":8192,"effective_cpu_cores":1,"docker_root_free_bytes":987654321,"minimum_docker_free_bytes":100000}`
 	if report := internal(betaToken, http.MethodPost, "/internal/v1/resource-status", resourceBody); report.Code != http.StatusNoContent {

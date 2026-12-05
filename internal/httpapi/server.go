@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/intervalis/intervalis/internal/auth"
 	"github.com/intervalis/intervalis/internal/config"
+	"github.com/intervalis/intervalis/internal/resource"
 	"github.com/intervalis/intervalis/internal/store"
 )
 
@@ -46,13 +47,14 @@ type createRequest struct {
 	TimeoutSeconds int    `json:"timeout_seconds"`
 }
 type completionRequest struct {
-	RunnerID     string          `json:"runner_id"`
-	FencingToken int64           `json:"fencing_token"`
-	State        string          `json:"state"`
-	ExitCode     *int            `json:"exit_code"`
-	Logs         string          `json:"logs"`
-	Error        string          `json:"error"`
-	Outputs      json.RawMessage `json:"outputs,omitempty"`
+	RunnerID      string                  `json:"runner_id"`
+	FencingToken  int64                   `json:"fencing_token"`
+	State         string                  `json:"state"`
+	ExitCode      *int                    `json:"exit_code"`
+	Logs          string                  `json:"logs"`
+	Error         string                  `json:"error"`
+	Outputs       json.RawMessage         `json:"outputs,omitempty"`
+	ObservedUsage *resource.ObservedUsage `json:"observed_usage,omitempty"`
 }
 type heartbeatRequest struct {
 	RunnerID     string `json:"runner_id"`
@@ -543,15 +545,23 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid terminal state")
 		return
 	}
+	if req.ObservedUsage != nil && !req.ObservedUsage.Validate() {
+		writeError(w, http.StatusBadRequest, "invalid observed resource usage")
+		return
+	}
 	ctx, cancel := httpTimeout(r, 5*time.Second)
 	defer cancel()
-	err := s.Store.CompleteWithOutputs(ctx, id, req.RunnerID, req.FencingToken, req.State, req.ExitCode, req.Logs, req.Error, req.Outputs, s.Config.MaxLogBytes)
+	err := s.Store.CompleteWithUsage(ctx, id, req.RunnerID, req.FencingToken, req.State, req.ExitCode, req.Logs, req.Error, req.Outputs, req.ObservedUsage, s.Config.MaxLogBytes)
 	if errors.Is(err, store.ErrNotOwned) {
 		writeError(w, http.StatusConflict, "attempt ownership lost")
 		return
 	}
 	if errors.Is(err, store.ErrInvalidTaskOutput) {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	if errors.Is(err, store.ErrInvalidObservedUsage) {
+		writeError(w, http.StatusBadRequest, "invalid observed resource usage")
 		return
 	}
 	if store.IsNoRows(err) {
@@ -583,21 +593,23 @@ func allowedImage(images []string, image string) bool {
 }
 
 type runSummary struct {
-	ID            string          `json:"id"`
-	State         string          `json:"state"`
-	Image         string          `json:"image"`
-	CreatedAt     time.Time       `json:"created_at"`
-	StartedAt     *time.Time      `json:"started_at,omitempty"`
-	FinishedAt    *time.Time      `json:"finished_at,omitempty"`
-	ExitCode      *int            `json:"exit_code,omitempty"`
-	Logs          string          `json:"logs"`
-	Error         string          `json:"error,omitempty"`
-	AttemptNumber int             `json:"attempt_number"`
-	Output        json.RawMessage `json:"output,omitempty"`
+	ID              string                  `json:"id"`
+	State           string                  `json:"state"`
+	Image           string                  `json:"image"`
+	CreatedAt       time.Time               `json:"created_at"`
+	StartedAt       *time.Time              `json:"started_at,omitempty"`
+	FinishedAt      *time.Time              `json:"finished_at,omitempty"`
+	ExitCode        *int                    `json:"exit_code,omitempty"`
+	Logs            string                  `json:"logs"`
+	Error           string                  `json:"error,omitempty"`
+	AttemptNumber   int                     `json:"attempt_number"`
+	Output          json.RawMessage         `json:"output,omitempty"`
+	EffectiveLimits *resource.TaskLimits    `json:"effective_limits,omitempty"`
+	ObservedUsage   *resource.ObservedUsage `json:"observed_usage,omitempty"`
 }
 
 func summary(a store.Attempt) runSummary {
-	return runSummary{ID: a.ID.String(), State: a.State, Image: a.Image, CreatedAt: a.CreatedAt, StartedAt: a.StartedAt, FinishedAt: a.FinishedAt, ExitCode: a.ExitCode, Logs: a.Logs, Error: a.Error, AttemptNumber: a.AttemptNumber, Output: a.OutputSnapshot}
+	return runSummary{ID: a.ID.String(), State: a.State, Image: a.Image, CreatedAt: a.CreatedAt, StartedAt: a.StartedAt, FinishedAt: a.FinishedAt, ExitCode: a.ExitCode, Logs: a.Logs, Error: a.Error, AttemptNumber: a.AttemptNumber, Output: a.OutputSnapshot, EffectiveLimits: a.EffectiveLimits, ObservedUsage: a.ObservedUsage}
 }
 func queryInt(r *http.Request, key string, fallback int) int {
 	n, err := strconv.Atoi(r.URL.Query().Get(key))

@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added best-effort per-attempt sampled CPU and memory peaks from Docker stats, persisted with fenced completion and exposed in authorized run/task details alongside enforced limits.
 - Made empty-target restores copy validated artifacts before the transactional database import and remove hash-matching copied files on handled pre-commit failures; forced interruption and post-commit recovery remain documented limitations.
 - Added a guarded Compose upgrade helper that builds before maintenance, takes a matching consistent bundled or external PostgreSQL backup, applies Core migrations, waits for Core health, and only then recreates Runner; failures leave application services stopped with the backup preserved.
 - Made backup and restore helpers launch local service images by their configured Compose reference, and use a stable Alpine archive tool for external-PostgreSQL backups; this works around local multi-platform image-ID differences while retaining target image behavior.

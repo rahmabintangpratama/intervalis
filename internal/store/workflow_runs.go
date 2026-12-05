@@ -38,26 +38,27 @@ type WorkflowRun struct {
 }
 
 type WorkflowTaskRun struct {
-	ID                 uuid.UUID            `json:"id"`
-	WorkflowRunID      uuid.UUID            `json:"workflow_run_id"`
-	ExecutionAttemptID *uuid.UUID           `json:"execution_attempt_id,omitempty"`
-	TaskKey            string               `json:"task_key"`
-	TaskName           string               `json:"task_name"`
-	ScriptVersionID    uuid.UUID            `json:"script_version_id"`
-	DependsOn          []string             `json:"depends_on"`
-	InputSnapshot      json.RawMessage      `json:"input_snapshot"`
-	InputMapping       json.RawMessage      `json:"input_mapping"`
-	Condition          json.RawMessage      `json:"condition,omitempty"`
-	OutputSnapshot     json.RawMessage      `json:"output_snapshot"`
-	TimeoutSeconds     int                  `json:"timeout_seconds"`
-	State              string               `json:"state"`
-	CreatedAt          time.Time            `json:"created_at"`
-	StartedAt          *time.Time           `json:"started_at,omitempty"`
-	FinishedAt         *time.Time           `json:"finished_at,omitempty"`
-	ExitCode           *int                 `json:"exit_code,omitempty"`
-	Logs               string               `json:"logs"`
-	Error              string               `json:"error,omitempty"`
-	EffectiveLimits    *resource.TaskLimits `json:"effective_limits,omitempty"`
+	ID                 uuid.UUID               `json:"id"`
+	WorkflowRunID      uuid.UUID               `json:"workflow_run_id"`
+	ExecutionAttemptID *uuid.UUID              `json:"execution_attempt_id,omitempty"`
+	TaskKey            string                  `json:"task_key"`
+	TaskName           string                  `json:"task_name"`
+	ScriptVersionID    uuid.UUID               `json:"script_version_id"`
+	DependsOn          []string                `json:"depends_on"`
+	InputSnapshot      json.RawMessage         `json:"input_snapshot"`
+	InputMapping       json.RawMessage         `json:"input_mapping"`
+	Condition          json.RawMessage         `json:"condition,omitempty"`
+	OutputSnapshot     json.RawMessage         `json:"output_snapshot"`
+	TimeoutSeconds     int                     `json:"timeout_seconds"`
+	State              string                  `json:"state"`
+	CreatedAt          time.Time               `json:"created_at"`
+	StartedAt          *time.Time              `json:"started_at,omitempty"`
+	FinishedAt         *time.Time              `json:"finished_at,omitempty"`
+	ExitCode           *int                    `json:"exit_code,omitempty"`
+	Logs               string                  `json:"logs"`
+	Error              string                  `json:"error,omitempty"`
+	EffectiveLimits    *resource.TaskLimits    `json:"effective_limits,omitempty"`
+	ObservedUsage      *resource.ObservedUsage `json:"observed_usage,omitempty"`
 }
 
 // StartWorkflow creates a run pinned to one published version, snapshots its
@@ -279,10 +280,10 @@ func (s *Store) GetWorkflowRun(ctx context.Context, id uuid.UUID) (WorkflowRun, 
 	if err != nil {
 		return WorkflowRun{}, err
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT task.id,task.workflow_run_id,attempt.id,task.task_key,task.task_name,task.script_version_id,task.depends_on,task.input_snapshot,task.input_mapping,task.condition,task.output_snapshot,task.timeout_seconds,task.state,task.created_at,task.started_at,task.finished_at,task.exit_code,task.logs,task.error,attempt.effective_limits
+	rows, err := s.Pool.Query(ctx, `SELECT task.id,task.workflow_run_id,attempt.id,task.task_key,task.task_name,task.script_version_id,task.depends_on,task.input_snapshot,task.input_mapping,task.condition,task.output_snapshot,task.timeout_seconds,task.state,task.created_at,task.started_at,task.finished_at,task.exit_code,task.logs,task.error,attempt.effective_limits,attempt.observed_usage
 		FROM workflow_task_runs task
 		LEFT JOIN LATERAL (
-			SELECT id,effective_limits FROM execution_attempts WHERE workflow_task_run_id=task.id ORDER BY created_at DESC,id DESC LIMIT 1
+			SELECT id,effective_limits,observed_usage FROM execution_attempts WHERE workflow_task_run_id=task.id ORDER BY created_at DESC,id DESC LIMIT 1
 		) attempt ON true
 		WHERE task.workflow_run_id=$1 ORDER BY task.created_at,task.task_key`, id)
 	if err != nil {
@@ -293,7 +294,7 @@ func (s *Store) GetWorkflowRun(ctx context.Context, id uuid.UUID) (WorkflowRun, 
 	for rows.Next() {
 		var task WorkflowTaskRun
 		var executionAttemptID uuid.NullUUID
-		if err := rows.Scan(&task.ID, &task.WorkflowRunID, &executionAttemptID, &task.TaskKey, &task.TaskName, &task.ScriptVersionID, &task.DependsOn, &task.InputSnapshot, &task.InputMapping, &task.Condition, &task.OutputSnapshot, &task.TimeoutSeconds, &task.State, &task.CreatedAt, &task.StartedAt, &task.FinishedAt, &task.ExitCode, &task.Logs, &task.Error, &task.EffectiveLimits); err != nil {
+		if err := rows.Scan(&task.ID, &task.WorkflowRunID, &executionAttemptID, &task.TaskKey, &task.TaskName, &task.ScriptVersionID, &task.DependsOn, &task.InputSnapshot, &task.InputMapping, &task.Condition, &task.OutputSnapshot, &task.TimeoutSeconds, &task.State, &task.CreatedAt, &task.StartedAt, &task.FinishedAt, &task.ExitCode, &task.Logs, &task.Error, &task.EffectiveLimits, &task.ObservedUsage); err != nil {
 			return WorkflowRun{}, err
 		}
 		if executionAttemptID.Valid {

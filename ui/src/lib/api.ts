@@ -16,6 +16,12 @@ export interface EffectiveTaskLimits {
   tmpfs_bytes: number;
 }
 
+export interface ObservedResourceUsage {
+  peak_cpu_millicores: number;
+  peak_memory_bytes: number;
+  samples: number;
+}
+
 export interface RunRecord {
   id: string;
   state: RunState;
@@ -30,6 +36,7 @@ export interface RunRecord {
   output?: unknown;
   error?: string;
   effective_limits?: EffectiveTaskLimits;
+  observed_usage?: ObservedResourceUsage;
 }
 
 export interface CreateRunInput {
@@ -169,6 +176,7 @@ export interface WorkflowTaskRun {
   created_at: string; started_at?: string | null; finished_at?: string | null;
   exit_code?: number | null; logs: string; error?: string;
   effective_limits?: EffectiveTaskLimits;
+  observed_usage?: ObservedResourceUsage;
 }
 export interface WorkflowRunRecord {
   id: string; workflow_id: string; workflow_version_id: string; rerun_of_id?: string; state: string; input_snapshot: unknown;

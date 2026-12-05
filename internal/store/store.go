@@ -26,30 +26,32 @@ var migrationFiles embed.FS
 var ErrNotOwned = errors.New("attempt ownership lost")
 var ErrNotCancelable = errors.New("attempt is already terminal")
 var ErrInvalidTaskOutput = errors.New("invalid task output")
+var ErrInvalidObservedUsage = errors.New("invalid observed resource usage")
 var ErrInvalidScriptTestInput = errors.New("invalid script test inputs")
 
 type Attempt struct {
-	ID                uuid.UUID            `json:"id"`
-	Image             string               `json:"image"`
-	Runtime           string               `json:"runtime"`
-	Script            string               `json:"script"`
-	TimeoutSeconds    int                  `json:"timeout_seconds"`
-	State             string               `json:"state"`
-	CreatedAt         time.Time            `json:"created_at"`
-	StartedAt         *time.Time           `json:"started_at,omitempty"`
-	FinishedAt        *time.Time           `json:"finished_at,omitempty"`
-	RunnerID          string               `json:"runner_id,omitempty"`
-	FencingToken      int64                `json:"fencing_token"`
-	AttemptNumber     int                  `json:"attempt_number"`
-	ExitCode          *int                 `json:"exit_code,omitempty"`
-	Logs              string               `json:"logs"`
-	Error             string               `json:"error,omitempty"`
-	WorkflowTaskRunID uuid.UUID            `json:"-"`
-	InputSnapshot     json.RawMessage      `json:"input_snapshot,omitempty"`
-	OutputSchema      json.RawMessage      `json:"output_schema,omitempty"`
-	OutputSnapshot    json.RawMessage      `json:"output_snapshot,omitempty"`
-	EffectiveLimits   *resource.TaskLimits `json:"effective_limits,omitempty"`
-	SecretValues      map[string]string    `json:"-"`
+	ID                uuid.UUID               `json:"id"`
+	Image             string                  `json:"image"`
+	Runtime           string                  `json:"runtime"`
+	Script            string                  `json:"script"`
+	TimeoutSeconds    int                     `json:"timeout_seconds"`
+	State             string                  `json:"state"`
+	CreatedAt         time.Time               `json:"created_at"`
+	StartedAt         *time.Time              `json:"started_at,omitempty"`
+	FinishedAt        *time.Time              `json:"finished_at,omitempty"`
+	RunnerID          string                  `json:"runner_id,omitempty"`
+	FencingToken      int64                   `json:"fencing_token"`
+	AttemptNumber     int                     `json:"attempt_number"`
+	ExitCode          *int                    `json:"exit_code,omitempty"`
+	Logs              string                  `json:"logs"`
+	Error             string                  `json:"error,omitempty"`
+	WorkflowTaskRunID uuid.UUID               `json:"-"`
+	InputSnapshot     json.RawMessage         `json:"input_snapshot,omitempty"`
+	OutputSchema      json.RawMessage         `json:"output_schema,omitempty"`
+	OutputSnapshot    json.RawMessage         `json:"output_snapshot,omitempty"`
+	EffectiveLimits   *resource.TaskLimits    `json:"effective_limits,omitempty"`
+	ObservedUsage     *resource.ObservedUsage `json:"observed_usage,omitempty"`
+	SecretValues      map[string]string       `json:"-"`
 }
 
 type Store struct {
@@ -167,13 +169,13 @@ func (s *Store) Create(ctx context.Context, image, script string, timeout int) (
 }
 
 func (s *Store) Get(ctx context.Context, id uuid.UUID) (Attempt, error) {
-	query, args := `SELECT id,image,runtime,script,timeout_seconds,state,created_at,started_at,finished_at,COALESCE(runner_id,''),fencing_token,attempt_number,exit_code,logs,error,output_snapshot,effective_limits FROM execution_attempts WHERE id=$1`, []any{id}
+	query, args := `SELECT id,image,runtime,script,timeout_seconds,state,created_at,started_at,finished_at,COALESCE(runner_id,''),fencing_token,attempt_number,exit_code,logs,error,output_snapshot,effective_limits,observed_usage FROM execution_attempts WHERE id=$1`, []any{id}
 	if workspace, scoped := workspaceID(ctx); scoped {
 		query += ` AND workspace_id=$2`
 		args = append(args, workspace)
 	}
 	var attempt Attempt
-	err := s.Pool.QueryRow(ctx, query, args...).Scan(&attempt.ID, &attempt.Image, &attempt.Runtime, &attempt.Script, &attempt.TimeoutSeconds, &attempt.State, &attempt.CreatedAt, &attempt.StartedAt, &attempt.FinishedAt, &attempt.RunnerID, &attempt.FencingToken, &attempt.AttemptNumber, &attempt.ExitCode, &attempt.Logs, &attempt.Error, &attempt.OutputSnapshot, &attempt.EffectiveLimits)
+	err := s.Pool.QueryRow(ctx, query, args...).Scan(&attempt.ID, &attempt.Image, &attempt.Runtime, &attempt.Script, &attempt.TimeoutSeconds, &attempt.State, &attempt.CreatedAt, &attempt.StartedAt, &attempt.FinishedAt, &attempt.RunnerID, &attempt.FencingToken, &attempt.AttemptNumber, &attempt.ExitCode, &attempt.Logs, &attempt.Error, &attempt.OutputSnapshot, &attempt.EffectiveLimits, &attempt.ObservedUsage)
 	if err == nil && (attempt.State != "succeeded" || len(attempt.OutputSnapshot) == 0 || jsonRawEqual(attempt.OutputSnapshot, json.RawMessage(`{}`))) {
 		attempt.OutputSnapshot = nil
 	}
@@ -209,11 +211,11 @@ func (s *Store) List(ctx context.Context, limit int, before *Cursor) ([]Attempt,
 	return out, rows.Err()
 }
 
-const selectAttempt = `SELECT id,image,runtime,script,timeout_seconds,state,created_at,started_at,finished_at,COALESCE(runner_id,''),fencing_token,attempt_number,exit_code,logs,error,effective_limits FROM execution_attempts`
+const selectAttempt = `SELECT id,image,runtime,script,timeout_seconds,state,created_at,started_at,finished_at,COALESCE(runner_id,''),fencing_token,attempt_number,exit_code,logs,error,effective_limits,observed_usage FROM execution_attempts`
 
 func scanAttempt(row pgx.Row) (Attempt, error) {
 	var a Attempt
-	err := row.Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.EffectiveLimits)
+	err := row.Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.EffectiveLimits, &a.ObservedUsage)
 	return a, err
 }
 
@@ -504,8 +506,23 @@ func (s *Store) Complete(ctx context.Context, id uuid.UUID, runner string, fence
 }
 
 func (s *Store) CompleteWithOutputs(ctx context.Context, id uuid.UUID, runner string, fence int64, state string, exitCode *int, logs, msg string, outputs json.RawMessage, maxLog int) error {
+	return s.CompleteWithUsage(ctx, id, runner, fence, state, exitCode, logs, msg, outputs, nil, maxLog)
+}
+
+func (s *Store) CompleteWithUsage(ctx context.Context, id uuid.UUID, runner string, fence int64, state string, exitCode *int, logs, msg string, outputs json.RawMessage, usage *resource.ObservedUsage, maxLog int) error {
 	logs = sanitizeText(logs, maxLog)
 	msg = sanitizeText(msg, 2048)
+	if usage != nil && !usage.Validate() {
+		return ErrInvalidObservedUsage
+	}
+	var usageJSON any
+	if usage != nil {
+		usageJSON = usage
+	}
+	var expectedUsage json.RawMessage
+	if usage != nil {
+		expectedUsage, _ = json.Marshal(usage)
+	}
 	if len(outputs) == 0 {
 		outputs = json.RawMessage(`{}`)
 	}
@@ -544,6 +561,13 @@ func (s *Store) CompleteWithOutputs(ctx context.Context, id uuid.UUID, runner st
 	}
 	sameExit := a.ExitCode == nil && exitCode == nil || a.ExitCode != nil && exitCode != nil && *a.ExitCode == *exitCode
 	if a.State == state && a.RunnerID == runner && a.FencingToken == fence && sameExit && a.Logs == logs && a.Error == msg {
+		var existingUsage json.RawMessage
+		if err := tx.QueryRow(ctx, `SELECT observed_usage FROM execution_attempts WHERE id=$1`, id).Scan(&existingUsage); err != nil {
+			return err
+		}
+		if usage == nil && len(existingUsage) > 0 || usage != nil && !jsonRawEqual(existingUsage, expectedUsage) {
+			return ErrInvalidObservedUsage
+		}
 		if state == "succeeded" {
 			if err := validateTaskOutputsTx(ctx, tx, id, outputs); err != nil {
 				return err
@@ -575,8 +599,8 @@ func (s *Store) CompleteWithOutputs(ctx context.Context, id uuid.UUID, runner st
 			return err
 		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE execution_attempts SET state=$4,exit_code=$5,logs=$6,error=$7,finished_at=clock_timestamp(),lease_until=NULL,output_snapshot=$8::jsonb
-		WHERE id=$1 AND state IN ('running','cancel_requested') AND runner_id=$2 AND fencing_token=$3`, id, runner, fence, state, exitCode, logs, msg, outputs)
+	_, err = tx.Exec(ctx, `UPDATE execution_attempts SET state=$4,exit_code=$5,logs=$6,error=$7,finished_at=clock_timestamp(),lease_until=NULL,output_snapshot=$8::jsonb,observed_usage=$9::jsonb
+		WHERE id=$1 AND state IN ('running','cancel_requested') AND runner_id=$2 AND fencing_token=$3`, id, runner, fence, state, exitCode, logs, msg, outputs, usageJSON)
 	if err != nil {
 		return err
 	}

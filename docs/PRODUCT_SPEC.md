@@ -36,7 +36,7 @@ This is the target behavior. Repository initialization and early implementation 
 - Show the most recent authenticated Runner resource profile, telemetry freshness/state, effective CPU and memory capacity, and current admission waiting reason; missing and stale reports must remain visibly unavailable.
 - Instance administrators can inspect authenticated Docker data-root free-space telemetry and the deployment-configured reserve; when a positive reserve is enabled, unavailable/stale or below-reserve measurements defer work.
 - Record attempt owner, lease/heartbeat, fencing generation, exit result, start/end, effective limits, and measured resources where available.
-- Snapshot and expose the exact CPU, memory, PID, and temporary-filesystem limits enforced by the Runner for every claimed attempt; measured peak CPU/memory usage remains unavailable until Runner sampling is implemented.
+- Snapshot and expose the exact CPU, memory, PID, and temporary-filesystem limits enforced by the Runner for every claimed attempt. Record and expose best-effort sampled peak CPU/memory usage when Docker provides valid samples; label it as observed so it is not confused with a hard limit or an exact peak.
 - Represent unknown outcomes and reconciliation explicitly. Do not silently label a possibly executed task as never started.
 - Logs, structured outputs, artifacts, runner health/capacity, audit events, and retention are discoverable and access-controlled.
 - Workspace members can browse workflow runs across manual, scheduled, and backfilled executions, filter by state, search workflow names or IDs, and open the authorized run detail. Unknown outcomes remain prominent with recovery guidance.

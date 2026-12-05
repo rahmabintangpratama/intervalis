@@ -635,7 +635,8 @@ func TestWorkflowStructuredInputsAndDependencyOutputsPostgres(t *testing.T) {
 	if err := st.CompleteWithOutputs(ctx, root.ID, root.RunnerID, root.FencingToken, "succeeded", intPointer(0), "root complete", "", json.RawMessage(`{"count":"invalid"}`), 64*1024); err == nil {
 		t.Fatal("Core accepted an output that violated the pinned script schema")
 	}
-	if err := st.CompleteWithOutputs(ctx, root.ID, root.RunnerID, root.FencingToken, "succeeded", intPointer(0), "root complete", "", json.RawMessage(`{"count":7}`), 64*1024); err != nil {
+	observed := &resource.ObservedUsage{PeakCPUMillicores: 80, PeakMemoryBytes: 4 * resource.MiB, Samples: 2}
+	if err := st.CompleteWithUsage(ctx, root.ID, root.RunnerID, root.FencingToken, "succeeded", intPointer(0), "root complete", "", json.RawMessage(`{"count":7}`), observed, 64*1024); err != nil {
 		t.Fatal(err)
 	}
 	child, err := st.Claim(ctx, "io-runner", time.Minute)
@@ -648,7 +649,7 @@ func TestWorkflowStructuredInputsAndDependencyOutputsPostgres(t *testing.T) {
 	if err := st.CompleteWithOutputs(ctx, child.ID, child.RunnerID, child.FencingToken, "succeeded", intPointer(0), "child complete", "", json.RawMessage(`{}`), 64*1024); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CompleteWithOutputs(ctx, root.ID, root.RunnerID, root.FencingToken, "succeeded", intPointer(0), "root complete", "", json.RawMessage(`{"count":8}`), 64*1024); !errors.Is(err, ErrInvalidTaskOutput) {
+	if err := st.CompleteWithUsage(ctx, root.ID, root.RunnerID, root.FencingToken, "succeeded", intPointer(0), "root complete", "", json.RawMessage(`{"count":8}`), observed, 64*1024); !errors.Is(err, ErrInvalidTaskOutput) {
 		t.Fatalf("idempotent completion changed persisted outputs: %v", err)
 	}
 	finished, err := st.GetWorkflowRun(ctx, run.ID)
@@ -657,6 +658,9 @@ func TestWorkflowStructuredInputsAndDependencyOutputsPostgres(t *testing.T) {
 	}
 	if finished.State != "succeeded" || compactJSON(finished.Tasks[0].OutputSnapshot) != `{"count":7}` {
 		t.Fatalf("unexpected completed run: %#v", finished)
+	}
+	if finished.Tasks[0].ObservedUsage == nil || *finished.Tasks[0].ObservedUsage != *observed {
+		t.Fatalf("workflow task detail lost observed usage: %#v", finished.Tasks[0].ObservedUsage)
 	}
 	if _, err := st.StartWorkflow(ctx, workflowVersion.ID, json.RawMessage(`{"region":4}`)); err == nil {
 		t.Fatal("workflow accepted input with invalid mapped parameter type")

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -141,7 +142,8 @@ func TestPostgresClaimsAndFencing(t *testing.T) {
 	if unknownExpired.State != "unknown" || !strings.Contains(unknownExpired.Error, "reconciliation") {
 		t.Fatalf("expired outcome not preserved as unknown: %#v", unknownExpired)
 	}
-	if err := s.Complete(ctx, recovered.ID, recovered.RunnerID, recovered.FencingToken, "succeeded", &exit, "binary\x00log\xff", "", 1024); err != nil {
+	usage := &resource.ObservedUsage{PeakCPUMillicores: 125, PeakMemoryBytes: 8 * resource.MiB, Samples: 3}
+	if err := s.CompleteWithUsage(ctx, recovered.ID, recovered.RunnerID, recovered.FencingToken, "succeeded", &exit, "binary\x00log\xff", "", nil, usage, 1024); err != nil {
 		t.Fatal(err)
 	}
 	completed, err := s.Get(ctx, recovered.ID)
@@ -150,6 +152,17 @@ func TestPostgresClaimsAndFencing(t *testing.T) {
 	}
 	if completed.State != "succeeded" || completed.Logs != "binary�log�" {
 		t.Fatalf("completion did not persist sanitized logs: state=%s logs=%q", completed.State, completed.Logs)
+	}
+	if completed.ObservedUsage == nil || *completed.ObservedUsage != *usage {
+		t.Fatalf("completion did not persist observed usage: %#v", completed.ObservedUsage)
+	}
+	if err := s.CompleteWithUsage(ctx, recovered.ID, recovered.RunnerID, recovered.FencingToken, "succeeded", &exit, "binary\x00log\xff", "", nil, usage, 1024); err != nil {
+		t.Fatalf("identical completion was not idempotent: %v", err)
+	}
+	changedUsage := *usage
+	changedUsage.Samples++
+	if err := s.CompleteWithUsage(ctx, recovered.ID, recovered.RunnerID, recovered.FencingToken, "succeeded", &exit, "binary\x00log\xff", "", nil, &changedUsage, 1024); !errors.Is(err, ErrInvalidObservedUsage) {
+		t.Fatalf("idempotent completion changed observed usage: %v", err)
 	}
 
 	uncertain, err := s.Create(ctx, "test.invalid/task@sha256:"+fmt.Sprintf("%064x", count+1), "uncertain", 10)
