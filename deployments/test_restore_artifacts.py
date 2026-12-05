@@ -1,4 +1,5 @@
 import importlib.util
+import gzip
 import io
 import tarfile
 import tempfile
@@ -100,6 +101,20 @@ class RestoreArtifactsTests(unittest.TestCase):
         for value in ("", "0", "-1", "1.5", str(restore_artifacts.HARD_MAX_FILES + 1)):
             with self.subTest(value=value), self.assertRaises(restore_artifacts.ArchiveError):
                 restore_artifacts.positive_limit(value, "file limit", restore_artifacts.HARD_MAX_FILES)
+
+    def test_rejects_large_pax_header_before_reading_its_declared_payload(self):
+        extension = tarfile.TarInfo("PaxHeader")
+        extension.type = tarfile.XHDTYPE
+        extension.size = 512 * 1024 * 1024
+        self.archive_path.write_bytes(gzip.compress(extension.tobuf() + bytes(1024)))
+        output = self.root / "staged"
+        with self.assertRaisesRegex(restore_artifacts.ArchiveError, "extension headers"):
+            restore_artifacts.process_archive(self.archive_path, output, 10, 1024)
+        self.assertFalse(output.exists())
+
+    def test_missing_archive_returns_controlled_error(self):
+        with self.assertRaisesRegex(restore_artifacts.ArchiveError, "could not be read"):
+            restore_artifacts.process_archive(self.root / "missing.tar.gz", None, 10, 1024)
 
 
 if __name__ == "__main__":

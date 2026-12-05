@@ -10,7 +10,6 @@ import shutil
 import stat
 import sys
 import tarfile
-import zlib
 from pathlib import Path
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
@@ -25,6 +24,22 @@ ARTIFACT_NAME = re.compile(
 
 class ArchiveError(ValueError):
     pass
+
+
+class BoundedTarInfo(tarfile.TarInfo):
+    """Reject extension headers before tarfile buffers their declared payload."""
+
+    def _proc_member(self, archive: tarfile.TarFile) -> tarfile.TarInfo:
+        if self.type in {
+            tarfile.GNUTYPE_LONGNAME,
+            tarfile.GNUTYPE_LONGLINK,
+            tarfile.GNUTYPE_SPARSE,
+            tarfile.XHDTYPE,
+            tarfile.XGLTYPE,
+            tarfile.SOLARIS_XHDTYPE,
+        }:
+            raise ArchiveError("artifact archive extension headers are unsupported")
+        return super()._proc_member(archive)
 
 
 def positive_limit(value: str, label: str, hard_max: int) -> int:
@@ -43,14 +58,10 @@ def process_archive(
     max_bytes: int,
 ) -> tuple[int, int]:
     archive_file = Path(archive_path)
-    archive_stat = archive_file.lstat()
-    if not stat.S_ISREG(archive_stat.st_mode) or archive_stat.st_nlink != 1:
-        raise ArchiveError("artifact archive must be a singly linked regular file")
-
     output: Path | None = None
+    output_created = False
     if output_path is not None:
         output = Path(output_path)
-        output.mkdir(mode=0o700, parents=False, exist_ok=False)
 
     seen: set[str] = set()
     root_seen = False
@@ -58,7 +69,14 @@ def process_archive(
     declared_bytes = 0
     actual_bytes = 0
     try:
-        with tarfile.open(archive_file, mode="r|gz") as archive:
+        archive_stat = archive_file.lstat()
+        if not stat.S_ISREG(archive_stat.st_mode) or archive_stat.st_nlink != 1:
+            raise ArchiveError("artifact archive must be a singly linked regular file")
+        if output is not None:
+            output.mkdir(mode=0o700, parents=False, exist_ok=False)
+            output_created = True
+
+        with tarfile.open(archive_file, mode="r|gz", tarinfo=BoundedTarInfo) as archive:
             for member in archive:
                 if member.name in (".", "./") and member.isdir() and not root_seen:
                     root_seen = True
@@ -108,14 +126,12 @@ def process_archive(
                 if destination is not None:
                     os.chmod(output / member.name[2:], 0o600)
         return file_count, actual_bytes
-    except (OSError, tarfile.TarError, EOFError, UnicodeError, zlib.error) as error:
-        if output is not None:
-            shutil.rmtree(output, ignore_errors=True)
-        raise ArchiveError(f"artifact archive could not be read: {error}") from error
     except Exception as error:
-        if output is not None:
+        if output is not None and output_created:
             shutil.rmtree(output, ignore_errors=True)
-        raise ArchiveError(f"artifact archive could not be processed: {error}") from error
+        if isinstance(error, ArchiveError):
+            raise
+        raise ArchiveError(f"artifact archive could not be read: {error}") from error
 
 
 def main(argv: list[str] | None = None) -> int:
