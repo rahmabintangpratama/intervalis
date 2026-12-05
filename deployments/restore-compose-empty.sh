@@ -62,7 +62,7 @@ target_key_id=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end
 
 # Refuse a non-empty database. This path only populates a fresh target; it does
 # not drop or clean any database objects.
-table_count=$(docker compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d intervalis -Atc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname !~ '\''^pg_'\'' AND n.nspname <> '\''information_schema'\'' AND c.relkind IN ('\''r'\'', '\''p'\'', '\''v'\'', '\''m'\'', '\''S'\'', '\''f'\'')"')
+table_count=$(docker compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d intervalis -At' < "$(dirname "$0")/restore-empty-target.sql")
 case "$table_count" in ''|*[!0-9]*) fail "could not verify target database emptiness" ;; esac
 [ "$table_count" -eq 0 ] || fail "target database is not empty; restore into a newly initialized Compose project"
 

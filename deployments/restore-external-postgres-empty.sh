@@ -210,7 +210,7 @@ with tarfile.open(archive_path, "r:gz") as archive:
         os.chmod(target, 0o600)
 PY
 
-table_count=$(psql -X -At -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND c.relkind IN ('r','p','v','m','S','f')") || fail "could not verify target database emptiness"
+table_count=$(psql -X -v ON_ERROR_STOP=1 -At < "$(dirname "$0")/restore-empty-target.sql") || fail "could not verify target database emptiness"
 case "$table_count" in ''|*[!0-9]*) fail "could not verify target database emptiness" ;; esac
 [ "$table_count" -eq 0 ] || fail "target PostgreSQL database is not empty; restore only into a newly initialized database"
 target_server_version=$(psql -X -At -c 'SHOW server_version_num' 2>/dev/null) || fail "could not determine target PostgreSQL server version"
