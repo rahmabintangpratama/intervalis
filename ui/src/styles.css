@@ -236,9 +236,11 @@ button { color: inherit; }
 @media (max-width: 820px) {
   .sidebar { display: none; }
   .main-column { width: 100%; min-height: 100dvh; margin-left: 0; padding-bottom: calc(62px + env(safe-area-inset-bottom)); }
-  .topbar { height: 54px; flex-basis: 54px; padding: 0 16px; }
+  .topbar { height: 54px; flex-basis: 54px; gap: 12px; padding: 0 16px; }
   .breadcrumbs > span:first-child, .breadcrumbs > span:nth-child(2), .system-health, .theme-toggle { display: none; }
-  .top-actions { margin-left: auto; }
+  .breadcrumbs { min-width: 0; flex: 1; }
+  .breadcrumbs strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .top-actions { display: none; }
   .session-email { display: none; }
   .menu-toggle { display: inline-flex; min-height: 44px; align-items: center; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 0 12px; }
   .mobile-menu { position: fixed; top: 54px; right: 12px; z-index: 20; display: grid; min-width: 190px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 6px; box-shadow: 0 8px 22px rgb(10 20 24 / 12%); }

@@ -42,6 +42,12 @@
         <div class="audit-main"><strong>{event.action.replaceAll('.', ' ')}</strong><span>{event.actor_email || 'System'}</span></div>
         <div class="audit-target"><span>{event.target_type}</span><IdentifierValue value={event.target_id || '—'} label="Audit target ID" /></div>
         <time datetime={event.created_at}>{timeLabel(event.created_at)}</time>
+        {#if Object.keys(event.details ?? {}).length}
+          <details class="audit-details">
+            <summary>Event details</summary>
+            <pre>{JSON.stringify(event.details, null, 2)}</pre>
+          </details>
+        {/if}
       </article>
     {/each}
   </section>
@@ -55,6 +61,10 @@
   .audit-main span, .audit-target > span, .audit-row time { color: var(--muted); font-size: 11px; }
   .audit-target :global(.identifier-value) { min-width: 0; }
   .audit-row time { text-align: right; white-space: nowrap; }
+  .audit-details { grid-column: 1 / -1; min-width: 0; color: var(--muted); font-size: 11px; }
+  .audit-details summary { width: fit-content; cursor: pointer; }
+  .audit-details summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .audit-details pre { max-width: 100%; max-height: 240px; overflow: auto; margin: 8px 0 0; border-left: 2px solid var(--line); padding: 7px 10px; color: var(--ink); font: 11px/1.5 var(--code); white-space: pre-wrap; overflow-wrap: anywhere; }
   .audit-feedback { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 14px; color: var(--danger); font-size: 12px; }
   .audit-empty { border-top: 1px solid var(--line); padding: 18px 2px; }
   .audit-empty h2 { margin: 0 0 5px; font-size: 13px; font-weight: 550; }
