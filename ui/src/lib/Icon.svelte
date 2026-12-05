@@ -4,6 +4,8 @@
     | 'calendar'
     | 'chevron-down'
     | 'copy'
+    | 'eye'
+    | 'eye-off'
     | 'file-code'
     | 'info'
     | 'moon'
@@ -44,6 +46,12 @@
   {:else if name === 'copy'}
     <rect x="8" y="8" width="13" height="13" rx="2" />
     <path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />
+  {:else if name === 'eye'}
+    <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" />
+    <circle cx="12" cy="12" r="3" />
+  {:else if name === 'eye-off'}
+    <path d="m3 3 18 18M10.6 10.6a2 2 0 0 0 2.8 2.8" />
+    <path d="M9.9 5.2A10.8 10.8 0 0 1 12 5c6.4 0 10 7 10 7a17.7 17.7 0 0 1-3 4.1M6.2 6.2C3.5 8 2 12 2 12s3.6 7 10 7c1.4 0 2.7-.4 3.8-1" />
   {:else if name === 'file-code'}
     <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
     <path d="M14 2v6h6M10 13l-2 2 2 2m4-4 2 2-2 2" />

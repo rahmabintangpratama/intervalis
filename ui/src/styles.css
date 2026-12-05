@@ -218,6 +218,11 @@ button { color: inherit; }
 .auth-form { display: grid; gap: 16px; }
 .auth-form .field { gap: 7px; }
 .auth-form .text-input { height: 42px; }
+.auth-input-with-action { position: relative; display: flex; min-width: 0; align-items: center; }
+.auth-input-with-action .text-input { min-width: 0; padding-right: 84px; }
+.auth-visibility-toggle { position: absolute; right: 5px; display: inline-flex; min-width: 70px; min-height: 34px; align-items: center; justify-content: center; gap: 5px; border: 0; border-radius: var(--control-radius); background: transparent; color: var(--muted); font: 11px/1 var(--ui); cursor: pointer; }
+.auth-visibility-toggle:hover { background: var(--surface-raised); color: var(--ink); }
+.auth-visibility-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .auth-form small { color: var(--muted); font-size: 11px; line-height: 1.4; }
 .auth-submit { width: 100%; min-height: 42px; margin-top: 3px; }
 .auth-error { border-left: 2px solid var(--danger); padding: 8px 10px; color: var(--danger); font-size: 12px; line-height: 1.45; }

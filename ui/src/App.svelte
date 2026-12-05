@@ -18,6 +18,7 @@
   let authRevision = 0;
   let authEmail = '';
   let setupToken = '';
+  let setupTokenVisible = false;
   let authPassword = '';
   let authPasswordConfirm = '';
   let authError = '';
@@ -412,7 +413,7 @@
         <form class="auth-form" onsubmit={submitAuth}>
           <div class="field"><label for="auth-email">Email</label><input id="auth-email" class="text-input" type="email" bind:value={authEmail} autocomplete="username" maxlength="320" required /></div>
           {#if authState === 'setup'}
-            <div class="field"><label for="setup-token">Setup token</label><input id="setup-token" class="text-input" type="password" bind:value={setupToken} autocomplete="off" required /><small>Enter the one-time token provided in this deployment's environment.</small></div>
+            <div class="field"><label for="setup-token">Setup token</label><div class="auth-input-with-action"><input id="setup-token" class="text-input" type={setupTokenVisible ? 'text' : 'password'} bind:value={setupToken} autocomplete="off" required /><button class="auth-visibility-toggle" type="button" aria-label={setupTokenVisible ? 'Hide setup token' : 'Show setup token'} aria-pressed={setupTokenVisible} onclick={() => setupTokenVisible = !setupTokenVisible}><Icon name={setupTokenVisible ? 'eye-off' : 'eye'} size="sm" /><span>{setupTokenVisible ? 'Hide' : 'Show'}</span></button></div><small>Enter the one-time token provided in this deployment's environment.</small></div>
           {/if}
           <div class="field"><label for="auth-password">Password</label><input id="auth-password" class="text-input" type="password" bind:value={authPassword} autocomplete={authState === 'setup' ? 'new-password' : 'current-password'} minlength={authState === 'setup' ? 12 : undefined} required /></div>
           {#if authState === 'setup'}
