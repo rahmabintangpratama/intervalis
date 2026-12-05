@@ -139,6 +139,8 @@ To restore an external-PostgreSQL bundle into a new Compose project, install `py
 
 Run `deployments/test-restore-empty-guard.sh` to verify the restore database guard against fresh disposable PostgreSQL 10 and 17 containers plus synthetic schema, function, type, and extension objects. It applies 0.5 CPU/256 MiB limits and removes only containers it creates. Run `python3 deployments/test_restore_artifacts.py` to exercise archive path and type rejection, staging cleanup, and aggregate byte/file limits with synthetic tar members.
 
+Run `deployments/test-restore-volume-state.sh` to exercise bundle-marker creation, matching pre-commit cleanup, wrong-bundle and unexpected-file rejection, and post-commit marker finalization in a uniquely labeled disposable volume. It uses a locally available image (default `alpine:3.21`) and removes only the volume carrying its unique test label; pass another local image as the first argument if needed.
+
 `INTERVALIS_ALLOWED_IMAGES` must use verified digest-pinned references by default. Mutable tags are rejected. Set `DEV_ALLOW_MUTABLE_IMAGES=true` only in disposable development; never carry that flag into an operational installation. The Runner uses the configured allowlist and does not accept image pull credentials from the browser.
 
 Instance administrators can open **Administration → Usage** for 24-hour, 7-day, or 30-day attempt counts by state and known-terminal execution duration. The same report shows the count and metadata bytes of artifacts still retained across the instance; it does not measure host disk occupancy. Unknown outcomes are excluded from measured runtime. Usage is available at `GET /api/v1/system/usage` and requires an administrator session.

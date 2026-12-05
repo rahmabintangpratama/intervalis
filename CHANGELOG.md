@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added a repeatable disposable-volume regression test for restore-marker matching, data preservation on rejection, finalization, and per-volume host lock serialization.
 - Added durable bundle fingerprints and host/volume restore serialization. `--recover-interrupted` cleans only matching staged files before database commit or finalizes a committed restore after exact artifact metadata verification.
 - Verified standalone Compose and external-PostgreSQL empty-target backup/restore in disposable stacks, including pre-commit recovery and post-commit finalization; unexpected artifact files were rejected and preserved.
 - Verified both native systemd unit files with `systemd-analyze verify` in a disposable Ubuntu 24.04 container; native host service startup remains unverified.
