@@ -94,18 +94,26 @@ chmod 600 "$stage/artifacts.tar.gz"
 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$core_id" \
   | sed -n 's/^INTERVALIS_SECRET_KEY=//p' > "$stage/core-secret-key"
 chmod 600 "$stage/core-secret-key"
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$core_id" \
+  | sed -n 's/^INTERVALIS_SECRET_KEY_ID=//p' > "$stage/core-secret-key-id"
+if [ ! -s "$stage/core-secret-key-id" ]; then printf 'v1\n' > "$stage/core-secret-key-id"; fi
+chmod 600 "$stage/core-secret-key-id"
+core_secret_key_id=$(cat "$stage/core-secret-key-id")
+case "$core_secret_key_id" in ''|*[!A-Za-z0-9_-]*) fail "Core secret key ID is malformed" ;; esac
+[ "${#core_secret_key_id}" -le 32 ] || fail "Core secret key ID is too long"
 
 database_version=$(compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d intervalis -Atc "SELECT coalesce(max(version), '\''none'\'') FROM intervalis_schema_migrations"')
 cat > "$stage/manifest.txt" <<EOF
-format=intervalis-compose-backup-v1
+format=intervalis-compose-backup-v2
 created_at_utc=$stamp
 database=intervalis
 schema_migration=$database_version
 artifact_volume=$artifact_volume
 contains_core_secret_key=$(if [ -s "$stage/core-secret-key" ]; then echo yes; else echo no; fi)
+core_secret_key_id=$core_secret_key_id
 EOF
 chmod 600 "$stage/manifest.txt"
-(cd "$stage" && sha256sum database.dump artifacts.tar.gz core-secret-key manifest.txt > SHA256SUMS)
+(cd "$stage" && sha256sum database.dump artifacts.tar.gz core-secret-key core-secret-key-id manifest.txt > SHA256SUMS)
 chmod 600 "$stage/SHA256SUMS"
 mv "$stage" "$bundle"
 echo "Created private backup bundle: $bundle"

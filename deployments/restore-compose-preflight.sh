@@ -12,7 +12,17 @@ case "$bundle" in *,*) fail "backup path must not contain commas (Docker mount s
 for file in database.dump artifacts.tar.gz core-secret-key manifest.txt SHA256SUMS; do
   [ -f "$bundle/$file" ] || fail "backup is missing $file"
 done
-grep -qx 'format=intervalis-compose-backup-v1' "$bundle/manifest.txt" || fail "unsupported backup format"
+format=$(sed -n 's/^format=//p' "$bundle/manifest.txt")
+case "$format" in
+  intervalis-compose-backup-v1) ;;
+  intervalis-compose-backup-v2)
+    [ -f "$bundle/core-secret-key-id" ] || fail "backup is missing core-secret-key-id"
+    key_id=$(cat "$bundle/core-secret-key-id")
+    case "$key_id" in ''|*[!A-Za-z0-9_-]*) fail "backup contains an invalid Core secret key ID" ;; esac
+    [ "${#key_id}" -le 32 ] || fail "backup Core secret key ID is too long"
+    ;;
+  *) fail "unsupported backup format" ;;
+esac
 (cd "$bundle" && sha256sum --status -c SHA256SUMS) || fail "backup checksum verification failed"
 
 postgres_id=$(docker compose ps -q postgres 2>/dev/null || true)

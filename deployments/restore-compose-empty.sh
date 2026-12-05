@@ -38,10 +38,11 @@ case "$core_uid:$core_gid" in *[!0-9:]*) fail "target Core identity is not numer
 
 expected_key=$(mktemp "${TMPDIR:-/tmp}/intervalis-key-expected.XXXXXX")
 target_key=$(mktemp "${TMPDIR:-/tmp}/intervalis-key-target.XXXXXX")
+expected_key_id=$(mktemp "${TMPDIR:-/tmp}/intervalis-key-id-expected.XXXXXX")
 expected_artifacts=$(mktemp "${TMPDIR:-/tmp}/intervalis-artifacts-expected.XXXXXX")
 actual_artifacts=$(mktemp "${TMPDIR:-/tmp}/intervalis-artifacts-actual.XXXXXX")
 umask 077
-cleanup() { rm -f "$expected_key" "$target_key" "$expected_artifacts" "$actual_artifacts"; }
+cleanup() { rm -f "$expected_key" "$target_key" "$expected_key_id" "$expected_artifacts" "$actual_artifacts"; }
 trap cleanup EXIT HUP INT TERM
 
 # The key is intentionally never displayed. Restore only proceeds when the
@@ -50,6 +51,14 @@ docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$core_id" \
   | sed -n 's/^INTERVALIS_SECRET_KEY=//p' > "$target_key"
 cp "$bundle/core-secret-key" "$expected_key"
 cmp -s "$expected_key" "$target_key" || fail "configure the backed-up INTERVALIS_SECRET_KEY in the target Core environment before creating its container"
+if [ -f "$bundle/core-secret-key-id" ]; then
+  cp "$bundle/core-secret-key-id" "$expected_key_id"
+else
+  printf 'v1\n' > "$expected_key_id"
+fi
+target_key_id=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$core_id" | sed -n 's/^INTERVALIS_SECRET_KEY_ID=//p')
+[ -n "$target_key_id" ] || target_key_id=v1
+[ "$(cat "$expected_key_id")" = "$target_key_id" ] || fail "configure the backed-up INTERVALIS_SECRET_KEY_ID in the target Core environment before creating its container"
 
 # Refuse a non-empty database. This path only populates a fresh target; it does
 # not drop or clean any database objects.

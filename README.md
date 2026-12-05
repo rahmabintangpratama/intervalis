@@ -84,9 +84,9 @@ mkdir -m 700 -p /var/backups/intervalis
 deployments/backup-compose.sh /var/backups/intervalis
 ```
 
-The helper stops Runner and Core while it copies the `intervalis` database and artifact volume, then restarts only services that were running before the backup. It also saves the Core secret-encryption key in the bundle when configured. The bundle is plaintext and contains sensitive workflow data and credentials; protect the destination with encrypted storage and restricted access. Keep TLS private keys and other environment configuration backed up separately. The helper supports only the bundled PostgreSQL service; external PostgreSQL deployments need a separately coordinated database dump.
+The helper stops Runner and Core while it copies the `intervalis` database and artifact volume, then restarts only services that were running before the backup. It saves the Core secret-encryption key and key ID in the bundle. The bundle is plaintext and contains sensitive workflow data and credentials; protect the destination with encrypted storage and restricted access. Keep TLS private keys and other environment configuration backed up separately. The helper supports only the bundled PostgreSQL service; external PostgreSQL deployments need a separately coordinated database dump.
 
-To restore into a new empty standalone Compose project, first configure its `.env` with the same Core secret key from the bundle (when present), set `INTERVALIS_EXECUTION_ENABLED=false`, and prepare only the database plus stopped application containers:
+To restore into a new empty standalone Compose project, first configure its `.env` with the same Core secret key and key ID from the bundle (when present), set `INTERVALIS_EXECUTION_ENABLED=false`, and prepare only the database plus stopped application containers:
 
 ```sh
 export COMPOSE_PROJECT_NAME=intervalis-restore
