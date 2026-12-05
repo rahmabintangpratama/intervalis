@@ -3,6 +3,7 @@
   import ConfirmDialog from './ConfirmDialog.svelte';
   import IdentifierValue from './IdentifierValue.svelte';
   import Icon from './lib/Icon.svelte';
+  import VisibilityInput from './VisibilityInput.svelte';
   import { ApiError, type AuditEvent, type IntervalisApi, type ManagedUser, type SessionUser } from './lib/api';
   import { timeLabel } from './lib/format';
 
@@ -120,7 +121,7 @@
   <p class="user-note">Instance roles control account administration. Workspace membership separately controls access to scripts, workflows, schedules, and runs.</p>
   <form class="user-create-form" onsubmit={create}>
     <div class="field"><label for="new-user-email">Email</label><input class="text-input" id="new-user-email" type="email" bind:value={email} autocomplete="off" maxlength="320" required /></div>
-    <div class="field"><label for="new-user-password">Initial password</label><input class="text-input" id="new-user-password" type="password" bind:value={password} autocomplete="new-password" minlength="12" required /><small>At least 12 characters. Share it with the user through a separate secure channel.</small></div>
+    <div class="field"><label for="new-user-password">Initial password</label><VisibilityInput id="new-user-password" ariaLabel="initial password" bind:value={password} autocomplete="new-password" minlength={12} required /><small>At least 12 characters. Share it with the user through a separate secure channel.</small></div>
     <div class="field"><label for="new-user-role">Role</label><select class="text-input" id="new-user-role" bind:value={role}><option value="operator">Operator</option><option value="viewer">Viewer</option><option value="admin">Administrator</option></select></div>
     <button class="button primary" type="submit" disabled={saving}>{saving ? 'Creating…' : 'Create account'}</button>
   </form>
@@ -136,7 +137,7 @@
         <article class="user-row">
           <div class="user-identity"><strong>{user.email}</strong><span>{user.is_active ? 'Active' : 'Inactive'} · Added {timeLabel(user.created_at)}</span></div>
           <label class="user-role"><span>Role</span><select class="text-input" aria-label={'Role for ' + user.email} bind:value={roleEdits[user.id]} disabled={!user.is_active}><option value="viewer">Viewer</option><option value="operator">Operator</option><option value="admin">Administrator</option></select></label>
-          <label class="user-reset"><span>Reset password</span><input class="text-input" aria-label={'New password for ' + user.email} type="password" autocomplete="new-password" minlength="12" placeholder="Leave blank to keep" bind:value={passwordEdits[user.id]} disabled={user.id === identity.id || !user.is_active} /></label>
+          <label class="user-reset"><span>Reset password</span><VisibilityInput ariaLabel={'new password for ' + user.email} autocomplete="new-password" minlength={12} placeholder="Leave blank to keep" bind:value={passwordEdits[user.id]} disabled={user.id === identity.id || !user.is_active} /></label>
           <div class="user-actions">
             <button class="button compact" onclick={() => save(user)} disabled={savingUser === user.id || !user.is_active || ((roleEdits[user.id] ?? user.role) === user.role && !(passwordEdits[user.id] ?? ''))}>{savingUser === user.id ? 'Saving…' : 'Save'}</button>
             {#if user.id !== identity.id}<button class="button quiet compact" onclick={() => { confirmation = user; confirmationError = ''; }}>{user.is_active ? 'Deactivate' : 'Reactivate'}</button>{/if}

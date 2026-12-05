@@ -4,7 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
-- Added an accessible show/hide control for the one-time administrator setup token field.
+- Added an accessible shared show/hide control for setup tokens, sign-in and account passwords, password confirmation, and administrator password resets.
 - Added a workspace audit-history view backed by the existing membership-scoped audit API and corrected the instance user-management guidance to distinguish global roles from workspace access. Added regression coverage for cross-workspace audit denial and member audit visibility.
 
 - Added workspace creation and selection, owner/editor/viewer membership APIs, workspace-scoped resource access and audit history, default-workspace migration for existing resources, and database constraints against cross-workspace execution relationships. Integration verification remains pending.
