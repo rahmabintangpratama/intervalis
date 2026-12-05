@@ -162,7 +162,7 @@ The current Core retries transient PostgreSQL startup connection failures with i
 
 ## Native systemd deployment
 
-The repository includes starter units for Linux hosts with systemd and Docker Engine. These units have not yet been validated on Ubuntu 24.04. On a build machine:
+The repository includes starter units for Linux hosts with systemd and Docker Engine. Both unit files pass `systemd-analyze verify` in a disposable Ubuntu 24.04 container with the compiled binaries present. This checks unit parsing and directive support; starting the services under a native systemd host remains unverified. On a build machine:
 
 ```sh
 go build -trimpath -o /tmp/intervalis-core ./cmd/core

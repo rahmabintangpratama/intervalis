@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Verified both native systemd unit files with `systemd-analyze verify` in a disposable Ubuntu 24.04 container; native host service startup remains unverified.
 - Added best-effort per-attempt sampled CPU and memory peaks from Docker stats, persisted with fenced completion and exposed in authorized run/task details alongside enforced limits.
 - Made empty-target restores copy validated artifacts before the transactional database import and remove hash-matching copied files on handled pre-commit failures; forced interruption and post-commit recovery remain documented limitations.
 - Added a guarded Compose upgrade helper that builds before maintenance, takes a matching consistent bundled or external PostgreSQL backup, applies Core migrations, waits for Core health, and only then recreates Runner; failures leave application services stopped with the backup preserved.
