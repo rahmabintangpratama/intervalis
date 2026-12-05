@@ -1,0 +1,350 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/workflow"
+	"github.com/jackc/pgx/v5"
+)
+
+const workflowTaskTimeoutSeconds = 300
+
+type WorkflowRunInputError struct{ Message string }
+
+func (e *WorkflowRunInputError) Error() string { return e.Message }
+
+type WorkflowRun struct {
+	ID                uuid.UUID         `json:"id"`
+	WorkflowVersionID uuid.UUID         `json:"workflow_version_id"`
+	State             string            `json:"state"`
+	InputSnapshot     json.RawMessage   `json:"input_snapshot"`
+	CreatedAt         time.Time         `json:"created_at"`
+	StartedAt         *time.Time        `json:"started_at,omitempty"`
+	FinishedAt        *time.Time        `json:"finished_at,omitempty"`
+	Error             string            `json:"error,omitempty"`
+	Tasks             []WorkflowTaskRun `json:"tasks,omitempty"`
+}
+
+type WorkflowTaskRun struct {
+	ID              uuid.UUID       `json:"id"`
+	WorkflowRunID   uuid.UUID       `json:"workflow_run_id"`
+	TaskKey         string          `json:"task_key"`
+	ScriptVersionID uuid.UUID       `json:"script_version_id"`
+	DependsOn       []string        `json:"depends_on"`
+	InputSnapshot   json.RawMessage `json:"input_snapshot"`
+	TimeoutSeconds  int             `json:"timeout_seconds"`
+	State           string          `json:"state"`
+	CreatedAt       time.Time       `json:"created_at"`
+	StartedAt       *time.Time      `json:"started_at,omitempty"`
+	FinishedAt      *time.Time      `json:"finished_at,omitempty"`
+	ExitCode        *int            `json:"exit_code,omitempty"`
+	Logs            string          `json:"logs"`
+	Error           string          `json:"error,omitempty"`
+}
+
+// StartWorkflow creates a run pinned to one published version and queues its root tasks.
+// Input delivery is not implemented yet, so this slice accepts only an empty object and
+// workflow definitions without task input mappings.
+func (s *Store) StartWorkflow(ctx context.Context, workflowVersionID uuid.UUID, inputSnapshot json.RawMessage) (WorkflowRun, error) {
+	if len(inputSnapshot) == 0 {
+		inputSnapshot = json.RawMessage(`{}`)
+	}
+	var runInputs map[string]json.RawMessage
+	if err := json.Unmarshal(inputSnapshot, &runInputs); err != nil || runInputs == nil {
+		return WorkflowRun{}, &WorkflowRunInputError{Message: "workflow input snapshot must be a JSON object"}
+	}
+	if len(runInputs) != 0 {
+		return WorkflowRun{}, &WorkflowRunInputError{Message: "workflow input delivery is not available yet; use an empty input object"}
+	}
+	if len(inputSnapshot) > 32*1024 {
+		return WorkflowRun{}, &WorkflowRunInputError{Message: "workflow input snapshot exceeds 32 KiB"}
+	}
+
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return WorkflowRun{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var workflowID uuid.UUID
+	var definitionJSON []byte
+	err = tx.QueryRow(ctx, `SELECT workflow_id,definition FROM workflow_versions WHERE id=$1 AND published_at IS NOT NULL FOR SHARE`, workflowVersionID).Scan(&workflowID, &definitionJSON)
+	if err != nil {
+		return WorkflowRun{}, err
+	}
+	var definition workflow.Definition
+	if err := json.Unmarshal(definitionJSON, &definition); err != nil {
+		return WorkflowRun{}, err
+	}
+	if issues := workflow.Validate(definition); len(issues) > 0 {
+		return WorkflowRun{}, &WorkflowValidationError{Issues: issues}
+	}
+	for _, task := range definition.Tasks {
+		if len(task.Inputs) != 0 {
+			return WorkflowRun{}, &WorkflowRunInputError{Message: fmt.Sprintf("task %q has input mappings, but input delivery is not available yet", task.ID)}
+		}
+	}
+
+	versionIDs := make([]uuid.UUID, 0, len(definition.Tasks))
+	seenVersions := make(map[uuid.UUID]struct{}, len(definition.Tasks))
+	for _, task := range definition.Tasks {
+		versionID, err := uuid.Parse(task.ScriptVersionID)
+		if err != nil {
+			return WorkflowRun{}, &WorkflowValidationError{Issues: []workflow.Issue{{TaskID: task.ID, Field: "script_version_id", Message: "must be a valid UUID"}}}
+		}
+		if _, seen := seenVersions[versionID]; !seen {
+			seenVersions[versionID] = struct{}{}
+			versionIDs = append(versionIDs, versionID)
+		}
+	}
+	var publishedVersions int
+	err = tx.QueryRow(ctx, `SELECT count(*) FROM script_versions WHERE id=ANY($1::uuid[]) AND published_at IS NOT NULL`, versionIDs).Scan(&publishedVersions)
+	if err != nil {
+		return WorkflowRun{}, err
+	}
+	if publishedVersions != len(versionIDs) {
+		return WorkflowRun{}, &WorkflowValidationError{Issues: []workflow.Issue{{Field: "tasks", Message: "every task must reference an existing published script version"}}}
+	}
+
+	var result WorkflowRun
+	result.WorkflowVersionID = workflowVersionID
+	result.State = "queued"
+	result.InputSnapshot = json.RawMessage(`{}`)
+	err = tx.QueryRow(ctx, `INSERT INTO workflow_runs(workflow_version_id,state,input_snapshot) VALUES($1,'queued','{}'::jsonb)
+		RETURNING id,state,input_snapshot,created_at,started_at,finished_at,error`, workflowVersionID).Scan(&result.ID, &result.State, &result.InputSnapshot, &result.CreatedAt, &result.StartedAt, &result.FinishedAt, &result.Error)
+	if err != nil {
+		return WorkflowRun{}, err
+	}
+
+	order, err := workflow.TopologicalOrder(definition)
+	if err != nil {
+		return WorkflowRun{}, err
+	}
+	taskByKey := make(map[string]workflow.Task, len(definition.Tasks))
+	for _, task := range definition.Tasks {
+		taskByKey[task.ID] = task
+	}
+	result.Tasks = make([]WorkflowTaskRun, 0, len(definition.Tasks))
+	for _, taskKey := range order {
+		task := taskByKey[taskKey]
+		dependencies := task.DependsOn
+		if dependencies == nil {
+			dependencies = []string{}
+		}
+		versionID, _ := uuid.Parse(task.ScriptVersionID)
+		state := "waiting"
+		if len(task.DependsOn) == 0 {
+			state = "queued"
+		}
+		var taskRun WorkflowTaskRun
+		err = tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workflow_run_id,task_key,script_version_id,depends_on,input_snapshot,timeout_seconds,state)
+			VALUES($1,$2,$3,$4,'{}'::jsonb,$5,$6)
+			RETURNING id,workflow_run_id,task_key,script_version_id,depends_on,input_snapshot,timeout_seconds,state,created_at,started_at,finished_at,exit_code,logs,error`,
+			result.ID, task.ID, versionID, dependencies, workflowTaskTimeoutSeconds, state).
+			Scan(&taskRun.ID, &taskRun.WorkflowRunID, &taskRun.TaskKey, &taskRun.ScriptVersionID, &taskRun.DependsOn, &taskRun.InputSnapshot, &taskRun.TimeoutSeconds, &taskRun.State, &taskRun.CreatedAt, &taskRun.StartedAt, &taskRun.FinishedAt, &taskRun.ExitCode, &taskRun.Logs, &taskRun.Error)
+		if err != nil {
+			return WorkflowRun{}, err
+		}
+		result.Tasks = append(result.Tasks, taskRun)
+		if state == "queued" {
+			if _, err := tx.Exec(ctx, `INSERT INTO execution_attempts(image,script,timeout_seconds,state,workflow_task_run_id)
+				VALUES('', '', $2, 'queued', $1)`, taskRun.ID, workflowTaskTimeoutSeconds); err != nil {
+				return WorkflowRun{}, err
+			}
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return WorkflowRun{}, err
+	}
+	return result, nil
+}
+
+func (s *Store) GetWorkflowRun(ctx context.Context, id uuid.UUID) (WorkflowRun, error) {
+	var result WorkflowRun
+	err := s.Pool.QueryRow(ctx, `SELECT id,workflow_version_id,state,input_snapshot,created_at,started_at,finished_at,error FROM workflow_runs WHERE id=$1`, id).
+		Scan(&result.ID, &result.WorkflowVersionID, &result.State, &result.InputSnapshot, &result.CreatedAt, &result.StartedAt, &result.FinishedAt, &result.Error)
+	if err != nil {
+		return WorkflowRun{}, err
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id,workflow_run_id,task_key,script_version_id,depends_on,input_snapshot,timeout_seconds,state,created_at,started_at,finished_at,exit_code,logs,error
+		FROM workflow_task_runs WHERE workflow_run_id=$1 ORDER BY created_at,task_key`, id)
+	if err != nil {
+		return WorkflowRun{}, err
+	}
+	defer rows.Close()
+	result.Tasks = make([]WorkflowTaskRun, 0)
+	for rows.Next() {
+		var task WorkflowTaskRun
+		if err := rows.Scan(&task.ID, &task.WorkflowRunID, &task.TaskKey, &task.ScriptVersionID, &task.DependsOn, &task.InputSnapshot, &task.TimeoutSeconds, &task.State, &task.CreatedAt, &task.StartedAt, &task.FinishedAt, &task.ExitCode, &task.Logs, &task.Error); err != nil {
+			return WorkflowRun{}, err
+		}
+		result.Tasks = append(result.Tasks, task)
+	}
+	return result, rows.Err()
+}
+
+func completeWorkflowTaskTx(ctx context.Context, tx pgx.Tx, taskRunID uuid.UUID, state string, exitCode *int, logs, message string) error {
+	var runID uuid.UUID
+	var taskKey string
+	err := tx.QueryRow(ctx, `SELECT workflow_run_id,task_key FROM workflow_task_runs WHERE id=$1 FOR UPDATE`, taskRunID).Scan(&runID, &taskKey)
+	if err != nil {
+		return err
+	}
+	// Serialize completion decisions for sibling tasks. Without this parent lock,
+	// two prerequisites can each observe the other as still running and leave a
+	// dependent task waiting forever.
+	if err := tx.QueryRow(ctx, `SELECT id FROM workflow_runs WHERE id=$1 FOR UPDATE`, runID).Scan(&runID); err != nil {
+		return err
+	}
+	if state != "succeeded" && state != "failed" && state != "timed_out" && state != "unknown" {
+		return fmt.Errorf("invalid workflow task terminal state %q", state)
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_task_runs SET state=$2,exit_code=$3,logs=$4,error=$5,finished_at=clock_timestamp() WHERE id=$1`, taskRunID, state, exitCode, logs, message)
+	if err != nil {
+		return err
+	}
+
+	if state == "succeeded" {
+		if err := queueReadyDependentsTx(ctx, tx, runID); err != nil {
+			return err
+		}
+	} else {
+		if err := skipBlockedDependentsTx(ctx, tx, runID, taskKey, message); err != nil {
+			return err
+		}
+	}
+	return closeWorkflowRunIfTerminalTx(ctx, tx, runID)
+}
+
+func queueReadyDependentsTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) error {
+	rows, err := tx.Query(ctx, `SELECT t.id,t.timeout_seconds FROM workflow_task_runs t
+		WHERE t.workflow_run_id=$1 AND t.state='waiting'
+		AND cardinality(t.depends_on)>0
+		AND NOT EXISTS (
+			SELECT 1 FROM unnest(t.depends_on) AS dependency(task_key)
+			LEFT JOIN workflow_task_runs d ON d.workflow_run_id=t.workflow_run_id AND d.task_key=dependency.task_key
+			WHERE d.id IS NULL OR d.state <> 'succeeded'
+		) FOR UPDATE`, runID)
+	if err != nil {
+		return err
+	}
+	type readyTask struct {
+		id      uuid.UUID
+		timeout int
+	}
+	ready := make([]readyTask, 0)
+	for rows.Next() {
+		var item readyTask
+		if err := rows.Scan(&item.id, &item.timeout); err != nil {
+			rows.Close()
+			return err
+		}
+		ready = append(ready, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, task := range ready {
+		result, err := tx.Exec(ctx, `UPDATE workflow_task_runs SET state='queued' WHERE id=$1 AND state='waiting'`, task.id)
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected() == 0 {
+			continue
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO execution_attempts(image,script,timeout_seconds,state,workflow_task_run_id)
+			VALUES('', '', $2, 'queued', $1)`, task.id, task.timeout); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func skipBlockedDependentsTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID, failedTaskKey, cause string) error {
+	frontier := []string{failedTaskKey}
+	visited := make(map[string]struct{})
+	for len(frontier) > 0 {
+		dependencyKey := frontier[0]
+		frontier = frontier[1:]
+		if _, ok := visited[dependencyKey]; ok {
+			continue
+		}
+		visited[dependencyKey] = struct{}{}
+		rows, err := tx.Query(ctx, `SELECT t.id,t.task_key,t.depends_on FROM workflow_task_runs t
+			WHERE t.workflow_run_id=$1 AND t.state='waiting' AND $2=ANY(t.depends_on) FOR UPDATE`, runID, dependencyKey)
+		if err != nil {
+			return err
+		}
+		type blockedTask struct {
+			id        uuid.UUID
+			key       string
+			dependsOn []string
+		}
+		blocked := make([]blockedTask, 0)
+		for rows.Next() {
+			var item blockedTask
+			if err := rows.Scan(&item.id, &item.key, &item.dependsOn); err != nil {
+				rows.Close()
+				return err
+			}
+			blocked = append(blocked, item)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, item := range blocked {
+			var hasFailedDependency bool
+			err := tx.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM unnest($2::text[]) AS dependency(task_key)
+				JOIN workflow_task_runs d ON d.workflow_run_id=$1 AND d.task_key=dependency.task_key
+				WHERE d.state IN ('failed','timed_out','unknown','skipped')
+			)`, runID, item.dependsOn).Scan(&hasFailedDependency)
+			if err != nil {
+				return err
+			}
+			if !hasFailedDependency {
+				continue
+			}
+			reason := cause
+			if reason == "" {
+				reason = "a prerequisite did not succeed"
+			}
+			if _, err := tx.Exec(ctx, `UPDATE workflow_task_runs SET state='skipped',error=$2,finished_at=clock_timestamp() WHERE id=$1 AND state='waiting'`, item.id, reason); err != nil {
+				return err
+			}
+			frontier = append(frontier, item.key)
+		}
+	}
+	return nil
+}
+
+func closeWorkflowRunIfTerminalTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) error {
+	var pending, failures, unknown int
+	err := tx.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE state IN ('waiting','queued','running')),
+		count(*) FILTER (WHERE state IN ('failed','timed_out','skipped')),
+		count(*) FILTER (WHERE state='unknown')
+		FROM workflow_task_runs WHERE workflow_run_id=$1`, runID).Scan(&pending, &failures, &unknown)
+	if err != nil {
+		return err
+	}
+	if pending != 0 {
+		return nil
+	}
+	state := "succeeded"
+	if unknown > 0 {
+		state = "unknown"
+	} else if failures > 0 {
+		state = "failed"
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET state=$2,finished_at=COALESCE(finished_at,clock_timestamp()),error=CASE WHEN $2='failed' THEN 'one or more tasks failed or were skipped' WHEN $2='unknown' THEN 'one or more task outcomes are unknown' ELSE error END WHERE id=$1 AND state IN ('queued','running')`, runID, state)
+	return err
+}

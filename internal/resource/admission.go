@@ -1,0 +1,255 @@
+package resource
+
+import (
+	"math"
+)
+
+const MiB int64 = 1024 * 1024
+
+type WaitReason string
+
+const (
+	Admitted                   WaitReason = ""
+	WaitMetricsUnavailable     WaitReason = "resource_metrics_unavailable"
+	WaitPressureMetricsMissing WaitReason = "pressure_metrics_unavailable"
+	WaitPolicyInvalid          WaitReason = "resource_policy_invalid"
+	WaitRequestInvalid         WaitReason = "resource_request_invalid"
+	WaitRequestOverLimit       WaitReason = "per_attempt_limit_exceeded"
+	WaitConcurrency            WaitReason = "aggregate_concurrency_limit"
+	WaitAggregateMemory        WaitReason = "aggregate_memory_limit"
+	WaitAggregateCPU           WaitReason = "aggregate_cpu_limit"
+	WaitMemoryHeadroom         WaitReason = "host_memory_headroom"
+	WaitCPUHeadroom            WaitReason = "host_cpu_headroom"
+	WaitMemoryPressure         WaitReason = "host_memory_pressure"
+	WaitCPUPressure            WaitReason = "host_cpu_pressure"
+	WaitIOPressure             WaitReason = "host_io_pressure"
+)
+
+// Policy separates capacity guards from per-attempt limits and aggregate
+// reservations. PSI and load thresholds are deterministic guard rails, not a
+// predictive model. All PSI values use Linux's percentage scale (0..100).
+type Policy struct {
+	MemoryHeadroomBytes    int64
+	MemoryHeadroomFraction float64
+	CPUHeadroomCores       float64
+
+	DefaultAttemptMemoryBytes int64
+	DefaultAttemptCPUCores    float64
+	MaxAttemptMemoryBytes     int64
+	MaxAttemptCPUCores        float64
+
+	MaxAggregateMemoryBytes int64
+	MaxAggregateCPUCores    float64
+	MaxConcurrentTasks      int
+
+	MaxHostLoadPerCPU         float64
+	MaxMemoryPSISomeAvg10     float64
+	MaxMemoryPSIFullAvg10     float64
+	MaxCPUPSISomeAvg10        float64
+	MaxIOPSISomeAvg10         float64
+	RequireHostMemoryPressure bool
+	RequireHostCPUPressure    bool
+	RequireHostIOPressure     bool
+}
+
+// DefaultPolicy is a conservative starting point for one low-impact task on a
+// small Linux host. It is an implementation default, not a validated shared-host-safe
+// allocation. Operators must measure and configure host headroom per machine.
+func DefaultPolicy() Policy {
+	return Policy{
+		MemoryHeadroomBytes:       512 * MiB,
+		MemoryHeadroomFraction:    0.25,
+		CPUHeadroomCores:          0.5,
+		DefaultAttemptMemoryBytes: 128 * MiB,
+		DefaultAttemptCPUCores:    0.10,
+		MaxAttemptMemoryBytes:     256 * MiB,
+		MaxAttemptCPUCores:        0.25,
+		MaxAggregateMemoryBytes:   256 * MiB,
+		MaxAggregateCPUCores:      0.25,
+		MaxConcurrentTasks:        1,
+		MaxHostLoadPerCPU:         0.70,
+		MaxMemoryPSISomeAvg10:     2.0,
+		MaxMemoryPSIFullAvg10:     0.5,
+		MaxCPUPSISomeAvg10:        10.0,
+		MaxIOPSISomeAvg10:         2.0,
+		RequireHostMemoryPressure: true,
+		RequireHostCPUPressure:    true,
+		RequireHostIOPressure:     true,
+	}
+}
+
+type Request struct {
+	MemoryLimitBytes int64
+	CPUQuotaCores    float64
+}
+
+// Reservations are existing aggregate task limits and measurements. Memory
+// used by active tasks is already reflected in host MemAvailable; only the
+// unconsumed portion of their reservations is subtracted again to protect
+// their expected growth. CPU quota remains reserved in full for predictable
+// aggregate enforcement.
+type Reservations struct {
+	ActiveTasks      int
+	MemoryLimitBytes int64
+	MemoryUsageBytes int64
+	CPUQuotaCores    float64
+}
+
+type Decision struct {
+	Admitted                         bool
+	Reason                           WaitReason
+	EffectiveMemoryFreeBytes         int64
+	MemoryAfterReservationsBytes     int64
+	RequiredMemoryHeadroomBytes      int64
+	EffectiveCPUCores                float64
+	CPUAvailableAfterReservations    float64
+	RequiredCPUHeadroomCores         float64
+	AggregateMemoryAfterRequestBytes int64
+	AggregateCPUAfterRequestCores    float64
+}
+
+func (p Policy) DefaultRequest() Request {
+	return Request{MemoryLimitBytes: p.DefaultAttemptMemoryBytes, CPUQuotaCores: p.DefaultAttemptCPUCores}
+}
+
+// Decide fails closed: missing capacity or required pressure metrics always
+// return a wait reason. It never counts swap as memory capacity.
+func Decide(s Snapshot, request Request, reservations Reservations, policy Policy) Decision {
+	d := Decision{EffectiveMemoryFreeBytes: s.EffectiveMemoryFreeBytes, EffectiveCPUCores: s.EffectiveCPUCores}
+	if !validPolicy(policy) {
+		d.Reason = WaitPolicyInvalid
+		return d
+	}
+	if request.MemoryLimitBytes <= 0 || !finitePositive(request.CPUQuotaCores) || reservations.ActiveTasks < 0 || reservations.MemoryLimitBytes < 0 || reservations.MemoryUsageBytes < 0 || !finiteNonnegative(reservations.CPUQuotaCores) {
+		d.Reason = WaitRequestInvalid
+		return d
+	}
+	if request.MemoryLimitBytes > policy.MaxAttemptMemoryBytes || request.CPUQuotaCores > policy.MaxAttemptCPUCores {
+		d.Reason = WaitRequestOverLimit
+		return d
+	}
+	if s.HostMemoryTotalBytes <= 0 || s.HostMemoryAvailableBytes < 0 || s.EffectiveMemoryFreeBytes < 0 || !finitePositive(s.HostCPUCores) || !finitePositive(s.EffectiveCPUCores) || !finiteNonnegative(s.HostLoadAverage1) || !finiteNonnegative(s.HostLoadPerCPU) {
+		d.Reason = WaitMetricsUnavailable
+		return d
+	}
+	if policy.RequireHostMemoryPressure && !s.HostPressure.Memory.Available || policy.RequireHostCPUPressure && !s.HostPressure.CPU.Available || policy.RequireHostIOPressure && !s.HostPressure.IO.Available {
+		d.Reason = WaitPressureMetricsMissing
+		return d
+	}
+	if !validPressure(s.HostPressure) {
+		d.Reason = WaitMetricsUnavailable
+		return d
+	}
+	if reservations.ActiveTasks+1 > policy.MaxConcurrentTasks {
+		d.Reason = WaitConcurrency
+		return d
+	}
+
+	d.AggregateMemoryAfterRequestBytes = reservations.MemoryLimitBytes + request.MemoryLimitBytes
+	if d.AggregateMemoryAfterRequestBytes > policy.MaxAggregateMemoryBytes {
+		d.Reason = WaitAggregateMemory
+		return d
+	}
+	d.AggregateCPUAfterRequestCores = reservations.CPUQuotaCores + request.CPUQuotaCores
+	if d.AggregateCPUAfterRequestCores > policy.MaxAggregateCPUCores {
+		d.Reason = WaitAggregateCPU
+		return d
+	}
+
+	d.RequiredMemoryHeadroomBytes = max64(policy.MemoryHeadroomBytes, int64(float64(s.HostMemoryTotalBytes)*policy.MemoryHeadroomFraction))
+	unconsumedReservation := max64(0, reservations.MemoryLimitBytes-reservations.MemoryUsageBytes)
+	d.MemoryAfterReservationsBytes = max64(0, s.EffectiveMemoryFreeBytes-unconsumedReservation)
+	if d.MemoryAfterReservationsBytes < d.RequiredMemoryHeadroomBytes+request.MemoryLimitBytes {
+		d.Reason = WaitMemoryHeadroom
+		return d
+	}
+
+	d.RequiredCPUHeadroomCores = policy.CPUHeadroomCores
+	// Keep host headroom for external applications, then apply the selected
+	// execution cgroup's own quota/cpuset capacity. A small task slice can still
+	// run on a large host without reserving host CPUs inside that slice twice.
+	hostCPUBudget := maxFloat(0, s.HostCPUCores-policy.CPUHeadroomCores)
+	taskCPUBudget := math.Min(s.EffectiveCPUCores, hostCPUBudget)
+	d.CPUAvailableAfterReservations = taskCPUBudget - reservations.CPUQuotaCores
+	if d.CPUAvailableAfterReservations < request.CPUQuotaCores || s.HostLoadPerCPU > policy.MaxHostLoadPerCPU {
+		d.Reason = WaitCPUHeadroom
+		return d
+	}
+	if policy.RequireHostMemoryPressure || s.HostPressure.Memory.Available {
+		if s.HostPressure.Memory.Available && (over(s.HostPressure.Memory.Some.Avg10, policy.MaxMemoryPSISomeAvg10) || over(s.HostPressure.Memory.Full.Avg10, policy.MaxMemoryPSIFullAvg10)) {
+			d.Reason = WaitMemoryPressure
+			return d
+		}
+	}
+	if policy.RequireHostCPUPressure || s.HostPressure.CPU.Available {
+		if s.HostPressure.CPU.Available && over(s.HostPressure.CPU.Some.Avg10, policy.MaxCPUPSISomeAvg10) {
+			d.Reason = WaitCPUPressure
+			return d
+		}
+	}
+	if policy.RequireHostIOPressure || s.HostPressure.IO.Available {
+		if s.HostPressure.IO.Available && over(s.HostPressure.IO.Some.Avg10, policy.MaxIOPSISomeAvg10) {
+			d.Reason = WaitIOPressure
+			return d
+		}
+	}
+	d.Admitted = true
+	d.Reason = Admitted
+	return d
+}
+
+func validPolicy(p Policy) bool {
+	if p.MemoryHeadroomBytes < 0 || !finiteNonnegative(p.MemoryHeadroomFraction) || p.MemoryHeadroomFraction > 1 || !finiteNonnegative(p.CPUHeadroomCores) {
+		return false
+	}
+	if p.DefaultAttemptMemoryBytes <= 0 || !finitePositive(p.DefaultAttemptCPUCores) || p.MaxAttemptMemoryBytes < p.DefaultAttemptMemoryBytes || !finitePositive(p.MaxAttemptCPUCores) || p.MaxAttemptCPUCores < p.DefaultAttemptCPUCores {
+		return false
+	}
+	if p.MaxAggregateMemoryBytes < p.DefaultAttemptMemoryBytes || !finitePositive(p.MaxAggregateCPUCores) || p.MaxAggregateCPUCores < p.DefaultAttemptCPUCores || p.MaxConcurrentTasks < 1 || !finiteNonnegative(p.MaxHostLoadPerCPU) {
+		return false
+	}
+	for _, threshold := range []float64{p.MaxMemoryPSISomeAvg10, p.MaxMemoryPSIFullAvg10, p.MaxCPUPSISomeAvg10, p.MaxIOPSISomeAvg10} {
+		if threshold < 0 || threshold > 100 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func over(value, maximum float64) bool { return value > maximum }
+
+func finiteNonnegative(value float64) bool {
+	return value >= 0 && !math.IsNaN(value) && !math.IsInf(value, 0)
+}
+
+func finitePositive(value float64) bool { return value > 0 && finiteNonnegative(value) }
+
+func validPressure(set PressureSet) bool {
+	for _, pressure := range []Pressure{set.Memory, set.CPU, set.IO} {
+		if !pressure.Available {
+			continue
+		}
+		for _, avg := range []PressureAverage{pressure.Some, pressure.Full} {
+			for _, value := range []float64{avg.Avg10, avg.Avg60, avg.Avg300} {
+				if !finiteNonnegative(value) || value > 100 {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func maxFloat(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}

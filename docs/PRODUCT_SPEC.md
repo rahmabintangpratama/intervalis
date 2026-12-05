@@ -1,0 +1,60 @@
+# Product Specification
+
+This is the target behavior. Repository initialization and early implementation do not mean these requirements are already delivered; implementation status belongs in code, tests, changelog, and release notes.
+
+## Core user journeys
+
+1. An authorized user creates a script, chooses a supported runtime, defines inputs/outputs, tests it, and publishes an immutable version.
+2. A user creates a workflow from published script versions, orders tasks as a DAG, maps inputs/outputs, validates it, and publishes an immutable workflow version.
+3. A user submits a manual run or configures a schedule. The UI shows the selected immutable definitions and effective resource policy.
+4. Operators inspect run/task/attempt state, logs, outputs, artifacts, runner capacity, and reasons work is waiting; they can cancel, retry, rerun, or backfill with explicit consequences.
+5. Administrators manage workspaces, users/roles, runners, runtime profiles, scoped connections/secrets, resource limits, retention, and audit history.
+
+## Functional requirements
+
+### Scripts and workflows
+
+- Draft edits never mutate published versions. Publication validates source, runtime, declared inputs/outputs, and resource policy.
+- Version history is inspectable. Rollback means creating a new draft from an earlier version, never rewriting history.
+- Workflows are acyclic; each task references an immutable script version or an explicitly versioned task definition. Support sequential/parallel dependencies, conditions, and input/output mapping.
+- A workflow run pins a workflow version and the referenced script/runtime/image digests and non-secret configuration used by each task.
+- Provide visual DAG editing and a structured accessible alternative. Validation errors identify the affected task/field.
+
+### Schedules and runs
+
+- Support cron, fixed interval, one-time, and manual triggers; timezone and scheduled occurrence identity are explicit.
+- Separate scheduled time/data interval from actual start time. DST and timezone behavior must be tested.
+- Catchup, misfire, overlap/concurrency, retry delay, and backfill bounds are explicit policies. Preview backfill as half-open intervals before submission.
+- Schedule generation is independent of prior run success. Unique schedule occurrence identity prevents duplicate enqueue from repeated scheduler passes.
+- Cancellation has requested and confirmed states. Rerun creates a new run/attempt lineage with an explicit pinned version choice. Retry preserves the original pinned definitions and inputs unless policy explicitly requires operator confirmation.
+
+### Operations and administration
+
+- Surface waiting reasons: dependency, not-yet-eligible, retry delay, concurrency, resource capacity/pressure, and runner unavailable.
+- Record attempt owner, lease/heartbeat, fencing generation, exit result, start/end, effective limits, and measured resources where available.
+- Represent unknown outcomes and reconciliation explicitly. Do not silently label a possibly executed task as never started.
+- Logs, structured outputs, artifacts, runner health/capacity, audit events, and retention are discoverable and access-controlled.
+- Authentication, workspace isolation, server-side role checks, secrets/connections, administrator resource policies, and audit trails are required before multi-user use.
+
+## Release gates
+
+- Integrated path: publish script → publish workflow → manual run → durable claim → isolated OCI execution → logs/results persisted → cleanup → inspect in UI.
+- Failure paths: Core/Runner/container/DB interruption, stale lease, cancellation, retry, unknown external outcome, resource rejection, and orphan cleanup.
+- No ordinary user must guess CPU/memory for each task; administrators define system policy and authorized overrides.
+- Responsive interactions must remain functional on desktop/tablet/mobile. Mobile is not monitor-only.
+- No dead controls, mock-only screens represented as real operations, or claims of exactly-once effects.
+
+## Initial versus deferred
+
+Initial: one control plane, PostgreSQL, one or more authenticated runners, Docker Engine on Linux, core runtime profiles, versioned scripts/workflows, DAG execution, cron/interval/manual scheduling, basic retry/cancel/reconcile, host-aware resource admission, scoped secrets/connections, operational UI, user/workspace authorization, and Compose/systemd deployment paths.
+
+Deferred until justified: Kubernetes backend, additional broker, adaptive/ML allocation, hostile multi-tenant execution, arbitrary custom executor plugins, complex event-trigger ecosystem, advanced notification integrations, and cross-region orchestration. Defer only with explicit product decision if a requirement is confirmed.
+
+## Product acceptance criteria
+
+- A failed or delayed action has a durable explanation and recovery path.
+- Published history is immutable and a run can be traced to its exact definitions/configuration.
+- Admin policies bound per-attempt and aggregate resource use; insufficient/unknown capacity defers work safely.
+- No secret value is returned in ordinary UI/API responses or written to logs/audit payloads.
+- Desktop, tablet, and mobile support authoring, configuration, execution actions, and operations appropriate to permissions.
+- Visual acceptance follows `DESIGN.md`; test the rendered application in both themes and at stated viewports.

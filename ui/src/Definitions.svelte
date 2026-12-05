@@ -1,0 +1,741 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import {
+    ApiError, type IntervalisApi, type ScriptInput, type ScriptRecord, type ScriptVersion,
+    type WorkflowDefinition, type WorkflowRecord, type WorkflowTask, type WorkflowVersion,
+    type ValidationIssue, type WorkflowRunRecord
+  } from './lib/api';
+  import { timeLabel } from './lib/format';
+
+  export let api: IntervalisApi;
+  export let path = '/scripts';
+  export let navigate: (destination: string) => void;
+  export let onConnect: () => void;
+  export let authRevision = 0;
+
+  type VersionOption = { id: string; label: string; runtime: string; image: string };
+  let routeKey = '';
+  let initialized = false;
+  let loading = false;
+  let saving = false;
+  let error = '';
+  let success = '';
+  let issues: ValidationIssue[] = [];
+  let scripts: ScriptRecord[] = [];
+  let workflows: WorkflowRecord[] = [];
+  let scriptDetail: ScriptRecord | null = null;
+  let workflowDetail: WorkflowRecord | null = null;
+  let workflowRun: WorkflowRunRecord | null = null;
+  let workflowRunTimer: ReturnType<typeof setTimeout> | undefined;
+  let selectedScriptVersionId = '';
+  let selectedWorkflowVersionId = '';
+  let scriptVersions: VersionOption[] = [];
+  let allowedImages: string[] = [];
+  let form: ScriptInput = emptyScript();
+  let paramsText = '{}';
+  let outputsText = '{}';
+  let workflowName = '';
+  let workflowDescription = '';
+  let tasks: WorkflowTask[] = [];
+  let taskInputsText: Record<string, string> = {};
+  let savedScriptSnapshot = '';
+  let savedWorkflowSnapshot = '';
+  let validationIssues: ValidationIssue[] = [];
+
+  $: segments = path.split('/').filter(Boolean);
+  $: resource = segments[0] === 'workflows' ? 'workflows' : segments[0] === 'workflow-runs' ? 'workflow-runs' : 'scripts';
+  $: resourceId = segments[1] && segments[1] !== 'new' ? segments[1] : '';
+  $: isNew = segments[1] === 'new';
+  $: mode = isNew ? 'new' : resourceId ? 'detail' : 'list';
+  $: activeScriptVersion = scriptDetail?.versions?.find((version) => version.id === selectedScriptVersionId) ?? scriptDetail?.versions?.[0] ?? null;
+  $: activeWorkflowVersion = workflowDetail?.versions?.find((version) => version.id === selectedWorkflowVersionId) ?? workflowDetail?.versions?.[0] ?? null;
+  $: scriptDraft = scriptDetail?.versions?.find((version) => !version.published_at) ?? null;
+  $: workflowDraft = workflowDetail?.versions?.find((version) => !version.published_at) ?? null;
+  $: scriptReadOnly = !!activeScriptVersion?.published_at;
+  $: workflowReadOnly = !!activeWorkflowVersion?.published_at;
+  $: scriptDirty = mode === 'detail' && !scriptReadOnly && JSON.stringify({ form, paramsText, outputsText }) !== savedScriptSnapshot;
+  $: workflowDirty = mode === 'detail' && !workflowReadOnly && JSON.stringify({ tasks, taskInputsText }) !== savedWorkflowSnapshot;
+  $: if (scriptDirty) success = '';
+  $: if (workflowDirty) { success = ''; validationIssues = []; issues = []; }
+  $: workflowHasMappedInputs = !!activeWorkflowVersion?.definition.tasks.some((task) => Object.keys(task.inputs ?? {}).length > 0);
+  $: title = resource === 'scripts' ? (mode === 'list' ? 'Scripts' : mode === 'new' ? 'New script' : scriptDetail?.name ?? 'Script') : resource === 'workflow-runs' ? 'Workflow run' : (mode === 'list' ? 'Workflows' : mode === 'new' ? 'New workflow' : workflowDetail?.name ?? 'Workflow');
+
+  onMount(() => {
+    initialized = true;
+    routeKey = path + '|' + authRevision;
+    void loadRoute();
+    return () => { if (workflowRunTimer) clearTimeout(workflowRunTimer); };
+  });
+
+  $: if (initialized && routeKey !== path + '|' + authRevision) {
+    routeKey = path + '|' + authRevision;
+    void loadRoute();
+  }
+
+  function emptyScript(): ScriptInput {
+    return { name: '', description: '', runtime: 'python', image: '', source: '', parameters: {}, outputs: {} };
+  }
+
+  function errorText(value: unknown): string {
+    return value instanceof Error ? value.message : 'An unexpected error occurred.';
+  }
+
+  async function loadRoute() {
+    if (workflowRunTimer) { clearTimeout(workflowRunTimer); workflowRunTimer = undefined; }
+    loading = true;
+    error = '';
+    success = '';
+    issues = [];
+    validationIssues = [];
+    const parts = path.split('/').filter(Boolean);
+    const kind = parts[0] === 'workflows' ? 'workflows' : parts[0] === 'workflow-runs' ? 'workflow-runs' : 'scripts';
+    const id = parts[1] && parts[1] !== 'new' ? parts[1] : '';
+    const newPage = parts[1] === 'new';
+    try {
+      if (kind === 'workflow-runs') {
+        workflowRun = await api.getWorkflowRun(id);
+        scheduleWorkflowRunPoll(id);
+      } else if (kind === 'scripts') {
+        if (!id && !newPage) scripts = await api.listScripts();
+        else if (newPage) {
+          form = emptyScript();
+          paramsText = '{}';
+          outputsText = '{}';
+          const result = await api.listRuntimeImages();
+          allowedImages = result.items;
+          form.image = allowedImages[0] ?? '';
+        } else {
+          scriptDetail = await api.getScript(id);
+          const current = scriptDetail.versions?.find((version) => !version.published_at) ?? scriptDetail.versions?.[0];
+          if (current) {
+            selectedScriptVersionId = current.id;
+            setScriptForm(scriptDetail, current);
+          }
+        }
+      } else {
+        if (!id && !newPage) workflows = await api.listWorkflows();
+        else if (newPage) {
+          workflowName = '';
+          workflowDescription = '';
+        } else {
+          const result = await Promise.all([api.getWorkflow(id), api.listScripts()]);
+          workflowDetail = result[0];
+          await loadPublishedScriptVersions(result[1]);
+          const current = workflowDetail.versions?.find((version) => !version.published_at) ?? workflowDetail.versions?.[0];
+          if (current) {
+            selectedWorkflowVersionId = current.id;
+            setWorkflowDefinition(current.definition);
+          }
+        }
+      }
+    } catch (value) {
+      error = errorText(value);
+      if (value instanceof ApiError && value.status === 401) onConnect();
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function loadPublishedScriptVersions(records: ScriptRecord[]) {
+    const details = await Promise.all(records.map((record) => api.getScript(record.id)));
+    scriptVersions = details.flatMap((record) => (record.versions ?? [])
+      .filter((version) => !!version.published_at)
+      .map((version) => ({
+        id: version.id,
+        label: record.name + ' v' + version.version,
+        runtime: version.runtime,
+        image: version.image
+      })));
+  }
+
+  function scriptFormSnapshot() {
+    return JSON.stringify({ form, paramsText, outputsText });
+  }
+
+  function setScriptForm(record: ScriptRecord, version: ScriptVersion) {
+    form = {
+      name: record.name,
+      description: record.description,
+      runtime: version.runtime,
+      image: version.image,
+      source: version.source,
+      parameters: version.parameters ?? {},
+      outputs: version.outputs ?? {}
+    };
+    paramsText = JSON.stringify(version.parameters ?? {}, null, 2);
+    outputsText = JSON.stringify(version.outputs ?? {}, null, 2);
+    savedScriptSnapshot = scriptFormSnapshot();
+  }
+
+  function setWorkflowDefinition(definition: WorkflowDefinition) {
+    tasks = (definition.tasks ?? []).map((task) => ({
+      id: task.id,
+      name: task.name,
+      script_version_id: task.script_version_id,
+      depends_on: [...(task.depends_on ?? [])],
+      inputs: task.inputs ?? {}
+    }));
+    taskInputsText = Object.fromEntries(tasks.map((task) => [task.id, JSON.stringify(task.inputs ?? {}, null, 2)]));
+    savedWorkflowSnapshot = JSON.stringify({ tasks, taskInputsText });
+  }
+
+  function parseJSONField(value: string, label: string): unknown {
+    try { return JSON.parse(value); }
+    catch { throw new Error(label + ' must contain valid JSON.'); }
+  }
+
+  function parseJSONObject(value: string, label: string): Record<string, unknown> {
+    const parsed = parseJSONField(value, label);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(label + ' must be a JSON object.');
+    }
+    return parsed as Record<string, unknown>;
+  }
+
+  function scriptPayload(): ScriptInput {
+    return {
+      ...form,
+      parameters: parseJSONObject(paramsText, 'Parameters'),
+      outputs: parseJSONObject(outputsText, 'Outputs')
+    };
+  }
+
+  async function createScript(event: SubmitEvent) {
+    event.preventDefault();
+    error = '';
+    success = '';
+    saving = true;
+    try {
+      const record = await api.createScript(scriptPayload());
+      navigate('/scripts/' + encodeURIComponent(record.id));
+    } catch (value) {
+      error = errorText(value);
+      if (value instanceof ApiError && value.status === 401) onConnect();
+    } finally { saving = false; }
+  }
+
+  async function saveScript() {
+    if (!scriptDetail || scriptReadOnly) return;
+    error = '';
+    success = '';
+    saving = true;
+    try {
+      await api.updateScriptDraft(scriptDetail.id, scriptPayload());
+      await loadRoute();
+      success = 'Draft saved.';
+    } catch (value) {
+      error = errorText(value);
+      if (value instanceof ApiError && value.status === 401) onConnect();
+    } finally { saving = false; }
+  }
+
+  async function createScriptDraft() {
+    if (!scriptDetail) return;
+    saving = true;
+    error = '';
+    try {
+      await api.createScriptDraft(scriptDetail.id);
+      await loadRoute();
+      success = 'Draft created from the latest version.';
+    } catch (value) { error = errorText(value); }
+    finally { saving = false; }
+  }
+
+  async function publishScript() {
+    if (!scriptDetail) return;
+    if (!window.confirm('Publish this script draft as an immutable version?')) return;
+    saving = true;
+    error = '';
+    try {
+      if (scriptDirty) await api.updateScriptDraft(scriptDetail.id, scriptPayload());
+      await api.publishScript(scriptDetail.id);
+      await loadRoute();
+      success = 'Script version published.';
+    } catch (value) { error = errorText(value); }
+    finally { saving = false; }
+  }
+
+  async function createWorkflow(event: SubmitEvent) {
+    event.preventDefault();
+    error = '';
+    success = '';
+    saving = true;
+    try {
+      const record = await api.createWorkflow(workflowName, workflowDescription);
+      navigate('/workflows/' + encodeURIComponent(record.id));
+    } catch (value) {
+      error = errorText(value);
+      if (value instanceof ApiError && value.status === 401) onConnect();
+    } finally { saving = false; }
+  }
+
+  async function createWorkflowDraft() {
+    if (!workflowDetail) return;
+    saving = true;
+    error = '';
+    try {
+      await api.createWorkflowDraft(workflowDetail.id);
+      await loadRoute();
+      success = 'Draft created from the latest version.';
+    } catch (value) { error = errorText(value); }
+    finally { saving = false; }
+  }
+
+  function addTask() {
+    error = '';
+    success = '';
+    validationIssues = [];
+    issues = [];
+    let suffix = tasks.length + 1;
+    while (tasks.some((task) => task.id === 'task_' + suffix)) suffix++;
+    const task: WorkflowTask = { id: 'task_' + suffix, name: 'Task ' + suffix, script_version_id: '', depends_on: [], inputs: {} };
+    tasks = [...tasks, task];
+    taskInputsText = { ...taskInputsText, [task.id]: '{}' };
+  }
+
+  function updateTask(index: number, changes: Partial<WorkflowTask>) {
+    error = '';
+    success = '';
+    validationIssues = [];
+    issues = [];
+    const previousId = tasks[index].id;
+    const nextId = changes.id ?? previousId;
+    tasks = tasks.map((task, taskIndex) => {
+      if (taskIndex === index) return { ...task, ...changes };
+      if (nextId !== previousId && task.depends_on?.includes(previousId)) {
+        return { ...task, depends_on: task.depends_on.map((id) => id === previousId ? nextId : id) };
+      }
+      return task;
+    });
+    if (nextId !== previousId && taskInputsText[previousId] !== undefined) {
+      const inputs = { ...taskInputsText, [nextId]: taskInputsText[previousId] };
+      delete inputs[previousId];
+      taskInputsText = inputs;
+    }
+  }
+
+  function removeTask(index: number) {
+    error = '';
+    success = '';
+    validationIssues = [];
+    issues = [];
+    const removedId = tasks[index].id;
+    tasks = tasks.filter((_, taskIndex) => taskIndex !== index)
+      .map((task) => ({ ...task, depends_on: (task.depends_on ?? []).filter((id) => id !== removedId) }));
+    const inputs = { ...taskInputsText };
+    delete inputs[removedId];
+    taskInputsText = inputs;
+  }
+
+  function toggleDependency(taskIndex: number, dependencyId: string, checked: boolean) {
+    const current = tasks[taskIndex].depends_on ?? [];
+    const dependencies = checked ? [...new Set([...current, dependencyId])] : current.filter((id) => id !== dependencyId);
+    updateTask(taskIndex, { depends_on: dependencies });
+  }
+
+  function workflowDefinition(): WorkflowDefinition {
+    return {
+      tasks: tasks.map((task) => ({
+        ...task,
+        depends_on: task.depends_on?.length ? task.depends_on : undefined,
+        inputs: parseJSONObject(taskInputsText[task.id] ?? '{}', 'Inputs for ' + task.id)
+      }))
+    };
+  }
+
+  function validateDefinition(): ValidationIssue[] {
+    const found: ValidationIssue[] = [];
+    if (!tasks.length) found.push({ field: 'tasks', message: 'Add at least one task.' });
+    if (tasks.length > 100) found.push({ field: 'tasks', message: 'A workflow can contain at most 100 tasks.' });
+    const ids = new Set<string>();
+    for (const task of tasks) {
+      if (!task.id.trim()) found.push({ task_id: task.id, field: 'id', message: 'Task ID is required.' });
+      if (ids.has(task.id)) found.push({ task_id: task.id, field: 'id', message: 'Task IDs must be unique.' });
+      ids.add(task.id);
+      if (!task.name.trim()) found.push({ task_id: task.id, field: 'name', message: 'Task name is required.' });
+      if (!task.script_version_id) found.push({ task_id: task.id, field: 'script_version_id', message: 'Choose a published script version.' });
+      else if (!scriptVersions.some((version) => version.id === task.script_version_id)) found.push({ task_id: task.id, field: 'script_version_id', message: 'The script version is not in the published version list.' });
+      for (const dependency of task.depends_on ?? []) {
+        if (dependency === task.id) found.push({ task_id: task.id, field: 'depends_on', message: 'A task cannot depend on itself.' });
+      }
+      try { parseJSONObject(taskInputsText[task.id] ?? '{}', 'Inputs for ' + task.id); }
+      catch (value) { found.push({ task_id: task.id, field: 'inputs', message: errorText(value) }); }
+    }
+    for (const task of tasks) {
+      for (const dependency of task.depends_on ?? []) {
+        if (!ids.has(dependency)) found.push({ task_id: task.id, field: 'depends_on', message: 'Unknown dependency: ' + dependency });
+      }
+    }
+    if (!found.length) {
+      const byId = new Map(tasks.map((task) => [task.id, task]));
+      const visiting = new Set<string>();
+      const visited = new Set<string>();
+      const visit = (id: string): boolean => {
+        if (visiting.has(id)) return false;
+        if (visited.has(id)) return true;
+        visiting.add(id);
+        for (const dependency of byId.get(id)?.depends_on ?? []) if (!visit(dependency)) return false;
+        visiting.delete(id);
+        visited.add(id);
+        return true;
+      };
+      if (tasks.some((task) => !visit(task.id))) found.push({ field: 'tasks', message: 'Dependency edges contain a cycle.' });
+    }
+    return found;
+  }
+
+  function checkWorkflow() {
+    issues = [];
+    error = '';
+    validationIssues = validateDefinition();
+    if (!validationIssues.length) success = 'Structure is valid. Publish will also verify published script references on Core.';
+    else success = '';
+  }
+
+  async function saveWorkflow() {
+    if (!workflowDetail || workflowReadOnly) return;
+    error = '';
+    success = '';
+    issues = [];
+    validationIssues = validateDefinition();
+    if (validationIssues.length) return;
+    saving = true;
+    try {
+      await api.updateWorkflowDraft(workflowDetail.id, workflowDefinition());
+      await loadRoute();
+      success = 'Draft saved.';
+    } catch (value) {
+      error = errorText(value);
+      if (value instanceof ApiError && value.status === 401) onConnect();
+    } finally { saving = false; }
+  }
+
+  async function publishWorkflow() {
+    if (!workflowDetail) return;
+    issues = [];
+    error = '';
+    validationIssues = validateDefinition();
+    if (validationIssues.length) return;
+    if (!window.confirm('Publish this workflow draft as an immutable version? Published script versions will be pinned.')) return;
+    saving = true;
+    try {
+      if (workflowDirty) await api.updateWorkflowDraft(workflowDetail.id, workflowDefinition());
+      await api.publishWorkflow(workflowDetail.id);
+      await loadRoute();
+      success = 'Workflow version published.';
+    } catch (value) {
+      error = errorText(value);
+      if (value instanceof ApiError && value.status === 422 && value instanceof ApiError) issues = value.issues;
+      if (value instanceof ApiError && value.status === 401) onConnect();
+    } finally { saving = false; }
+  }
+
+  async function triggerWorkflowRun() {
+    if (!activeWorkflowVersion?.published_at || workflowHasMappedInputs) return;
+    if (!window.confirm('Start this published workflow version with empty workflow input?')) return;
+    saving = true;
+    error = '';
+    success = '';
+    try {
+      const run = await api.startWorkflowRun(activeWorkflowVersion.id);
+      navigate('/workflow-runs/' + encodeURIComponent(run.id));
+    } catch (value) {
+      error = errorText(value);
+      if (value instanceof ApiError && value.status === 401) onConnect();
+    } finally { saving = false; }
+  }
+
+  function scheduleWorkflowRunPoll(id: string) {
+    if (workflowRunTimer) clearTimeout(workflowRunTimer);
+    if (path !== '/workflow-runs/' + id) return;
+    if (!workflowRun || ['succeeded', 'failed', 'cancelled', 'unknown'].includes(workflowRun.state)) return;
+    workflowRunTimer = setTimeout(async () => {
+      workflowRunTimer = undefined;
+      if (path !== '/workflow-runs/' + id) return;
+      try {
+        const updated = await api.getWorkflowRun(id);
+        if (path !== '/workflow-runs/' + id) return;
+        workflowRun = updated;
+        scheduleWorkflowRunPoll(id);
+      } catch (value) {
+        error = errorText(value);
+      }
+    }, 2000);
+  }
+
+  function refreshWorkflowRun() {
+    if (!resourceId) return;
+    error = '';
+    void api.getWorkflowRun(resourceId).then((run) => {
+      workflowRun = run;
+      scheduleWorkflowRunPoll(resourceId);
+    }).catch((value) => { error = errorText(value); });
+  }
+
+  function chooseScriptVersion(versionId: string) {
+    selectedScriptVersionId = versionId;
+    if (scriptDetail) {
+      const version = scriptDetail.versions?.find((item) => item.id === versionId);
+      if (version) setScriptForm(scriptDetail, version);
+    }
+    error = '';
+    success = '';
+  }
+
+  function chooseWorkflowVersion(versionId: string) {
+    selectedWorkflowVersionId = versionId;
+    const version = workflowDetail?.versions?.find((item) => item.id === versionId);
+    if (version) setWorkflowDefinition(version.definition);
+    error = '';
+    success = '';
+    issues = [];
+    validationIssues = [];
+  }
+</script>
+
+<section class="definition-center">
+  <div class="page-heading">
+    <div><p class="eyebrow">{resource === 'scripts' ? 'Versioned source' : 'Declarative orchestration'}</p><h1>{title}</h1><p class="page-description">{resource === 'scripts' ? 'Manage source definitions and immutable published versions.' : 'Build a directed task graph from published script versions.'}</p></div>
+    {#if mode === 'list'}
+      <button class="button primary" onclick={() => navigate('/' + resource + '/new')}>Create {resource === 'scripts' ? 'script' : 'workflow'}</button>
+    {/if}
+  </div>
+
+  {#if error}<div class="definition-alert error" role="alert"><div><strong>{mode === 'detail' ? 'Request was not completed' : 'Could not load this view'}</strong><p>{error}</p></div>{#if mode !== 'new'}<button class="button quiet compact" onclick={loadRoute}>Try again</button>{/if}{#if error.toLowerCase().includes('unauthorized') || error.toLowerCase().includes('token')}<button class="button quiet compact" onclick={onConnect}>Connect</button>{/if}</div>{/if}
+  {#if success}<div class="definition-alert success" role="status">{success}</div>{/if}
+
+  {#if loading}<div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading {resource}</span></div>
+  {:else if resource === 'workflow-runs' && workflowRun}
+    <div class="definition-detail-heading run-detail-heading"><div><p class="record-id mono">{workflowRun.id}</p><p class="detail-subtitle">Created {timeLabel(workflowRun.created_at)} · Version <span class="mono">{workflowRun.workflow_version_id}</span></p></div><div class="definition-actions"><button class="button quiet" onclick={refreshWorkflowRun}>Refresh</button><button class="button quiet" onclick={() => navigate('/workflows')}>All workflows</button></div></div>
+    <section class="run-summary">
+      <div><span class="eyebrow">Workflow run state</span><span class="state-text large" class:success={workflowRun.state === 'succeeded'} class:danger={workflowRun.state === 'failed'} class:running={['queued','running'].includes(workflowRun.state)}><span class="state-dot"></span>{workflowRun.state.replaceAll('_', ' ')}</span></div>
+      <div><span class="eyebrow">Started</span><span>{timeLabel(workflowRun.started_at)}</span></div>
+      <div><span class="eyebrow">Finished</span><span>{timeLabel(workflowRun.finished_at)}</span></div>
+    </section>
+    {#if workflowRun.error}<section class="run-error"><h2>Workflow error</h2><pre>{workflowRun.error}</pre></section>{/if}
+    <section class="definition-panel run-task-panel"><div class="definition-panel-heading"><div><h2>Task runs</h2><p>Tasks are pinned to the published script versions in this workflow run.</p></div><span class="eyebrow">{workflowRun.tasks?.length ?? 0} tasks</span></div>
+      {#if !workflowRun.tasks?.length}<div class="graph-empty">No task runs were returned.</div>
+      {:else}<ol class="task-list run-task-list">{#each workflowRun.tasks as taskRun (taskRun.id)}
+        <li class="task-card"><div class="task-card-head"><span class="task-index">{taskRun.task_key}</span><div class="task-identity"><strong>{taskRun.task_key}</strong><code>{taskRun.script_version_id}</code></div><span class="state-text" class:success={taskRun.state === 'succeeded'} class:danger={taskRun.state === 'failed'} class:running={['queued','starting','running'].includes(taskRun.state)}><span class="state-dot"></span>{taskRun.state.replaceAll('_', ' ')}</span></div>
+          <div class="task-run-meta"><span>Depends on: {(taskRun.depends_on ?? []).join(', ') || 'None'}</span><span>Timeout: {taskRun.timeout_seconds}s</span><span>Started: {timeLabel(taskRun.started_at)}</span><span>Finished: {timeLabel(taskRun.finished_at)}</span>{#if taskRun.exit_code !== undefined && taskRun.exit_code !== null}<span>Exit code: {taskRun.exit_code}</span>{/if}</div>
+          {#if taskRun.error}<div class="run-error compact-error"><h3>Task error</h3><pre>{taskRun.error}</pre></div>{/if}
+          {#if taskRun.logs}<details class="task-logs"><summary>Task output</summary><pre>{taskRun.logs}</pre></details>{/if}
+        </li>
+      {/each}</ol>{/if}
+    </section>
+  {:else if resource === 'scripts' && mode === 'list'}
+    {#if error}
+      <div class="definition-empty"><h2>Scripts unavailable</h2><p>Use Try again after resolving the API error above.</p></div>
+    {:else if scripts.length === 0}
+      <div class="definition-empty"><h2>No scripts</h2><p>Create a draft with its runtime and source. A published version can then be selected by a workflow.</p><button class="button primary" onclick={() => navigate('/scripts/new')}>Create script</button></div>
+    {:else}
+      <div class="definition-table-wrap"><table class="definition-table"><thead><tr><th>Name</th><th>Description</th><th>Updated</th><th></th></tr></thead><tbody>{#each scripts as record (record.id)}<tr><td><a href={'/scripts/' + record.id} onclick={(event) => { event.preventDefault(); navigate('/scripts/' + record.id); }}>{record.name}</a><span class="record-id mono">{record.id}</span></td><td>{record.description || 'No description'}</td><td>{timeLabel(record.updated_at)}</td><td><button class="button quiet compact" onclick={() => navigate('/scripts/' + record.id)}>Open</button></td></tr>{/each}</tbody></table></div>
+    {/if}
+  {:else if resource === 'scripts' && mode === 'new'}
+    <form class="definition-form" onsubmit={createScript}>
+      <section class="definition-panel"><div class="definition-panel-heading"><div><h2>Script definition</h2><p>Source and runtime settings are saved together as a draft.</p></div></div>
+        <div class="form-grid"><div class="field full"><label for="script-name">Name</label><input id="script-name" class="text-input" bind:value={form.name} maxlength="120" required /></div>
+        <div class="field full"><label for="script-description">Description</label><textarea id="script-description" class="text-input text-area" bind:value={form.description} rows="2"></textarea></div>
+        <div class="field"><label for="script-runtime">Runtime</label><input id="script-runtime" class="text-input" bind:value={form.runtime} placeholder="python" required /></div>
+        <div class="field"><label for="script-image">Approved image</label><select id="script-image" class="text-input select-control" bind:value={form.image} required disabled={!allowedImages.length}>{#each allowedImages as allowed}<option value={allowed}>{allowed}</option>{/each}</select>{#if !allowedImages.length}<small>Connect and configure an approved runtime image before creating a script.</small>{/if}</div>
+        <div class="field full"><label for="script-source-new">Source</label><textarea id="script-source-new" class="code-editor definition-code" bind:value={form.source} spellcheck="false" required></textarea></div>
+        <div class="field"><label for="script-parameters-new">Parameters schema (JSON)</label><textarea id="script-parameters-new" class="code-editor json-editor" bind:value={paramsText} spellcheck="false"></textarea></div>
+        <div class="field"><label for="script-outputs-new">Outputs schema (JSON)</label><textarea id="script-outputs-new" class="code-editor json-editor" bind:value={outputsText} spellcheck="false"></textarea></div></div>
+      </section>
+      <div class="definition-actions"><button type="button" class="button quiet" onclick={() => navigate('/scripts')}>Cancel</button><button type="submit" class="button primary" disabled={saving || !allowedImages.length}>{saving ? 'Creating…' : 'Create draft'}</button></div>
+    </form>
+  {:else if resource === 'scripts' && mode === 'detail' && scriptDetail}
+    <div class="definition-detail-heading"><div><p class="record-id mono">{scriptDetail.id}</p><p class="detail-subtitle">{scriptDetail.description || 'No description'}</p></div><div class="definition-actions">
+      {#if !scriptDraft && scriptDetail.versions?.length}<button class="button quiet" onclick={createScriptDraft} disabled={saving}>Create draft from latest</button>{/if}
+      {#if scriptDraft && !scriptReadOnly}<button class="button quiet" onclick={saveScript} disabled={saving || !scriptDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishScript} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
+    </div></div>
+    <div class="version-bar"><label for="script-version">Version history</label><select id="script-version" class="text-input select-control version-select" bind:value={selectedScriptVersionId} onchange={(event) => chooseScriptVersion(event.currentTarget.value)}>{#each scriptDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select>{#if scriptReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
+    {#if activeScriptVersion}<div class="definition-form">
+      <section class="definition-panel"><div class="definition-panel-heading"><div><h2>{scriptReadOnly ? 'Published source' : 'Draft source'}</h2><p>Published versions are immutable. Create a new draft to make changes.</p></div></div>
+        <div class="form-grid"><div class="field full"><label for="script-name-detail">Name</label><input id="script-name-detail" class="text-input" bind:value={form.name} readonly={scriptReadOnly} /></div>
+        <div class="field full"><label for="script-description-detail">Description</label><textarea id="script-description-detail" class="text-input text-area" bind:value={form.description} rows="2" readonly={scriptReadOnly}></textarea></div>
+        <div class="field"><label for="script-runtime-detail">Runtime</label><input id="script-runtime-detail" class="text-input" bind:value={form.runtime} readonly={scriptReadOnly} /></div>
+        <div class="field"><label for="script-image-detail">OCI image</label><input id="script-image-detail" class="text-input mono" bind:value={form.image} readonly={scriptReadOnly} /></div>
+        <div class="field full"><label for="script-source-detail">Source</label><textarea id="script-source-detail" class="code-editor definition-code" bind:value={form.source} spellcheck="false" readonly={scriptReadOnly}></textarea></div>
+        <div class="field"><label for="script-parameters-detail">Parameters schema (JSON)</label><textarea id="script-parameters-detail" class="code-editor json-editor" bind:value={paramsText} spellcheck="false" readonly={scriptReadOnly}></textarea></div>
+        <div class="field"><label for="script-outputs-detail">Outputs schema (JSON)</label><textarea id="script-outputs-detail" class="code-editor json-editor" bind:value={outputsText} spellcheck="false" readonly={scriptReadOnly}></textarea></div>
+        <div class="field full"><label for="script-hash">Source SHA-256</label><code id="script-hash" class="hash-value">{activeScriptVersion.source_sha256}</code></div></div>
+      </section>
+    </div>{/if}
+  {:else if resource === 'workflows' && mode === 'list'}
+    {#if error}
+      <div class="definition-empty"><h2>Workflows unavailable</h2><p>Use Try again after resolving the API error above.</p></div>
+    {:else if workflows.length === 0}
+      <div class="definition-empty"><h2>No workflows</h2><p>Create a workflow, add tasks that use published script versions, then check and publish its graph.</p><button class="button primary" onclick={() => navigate('/workflows/new')}>Create workflow</button></div>
+    {:else}
+      <div class="definition-table-wrap"><table class="definition-table"><thead><tr><th>Name</th><th>Description</th><th>Updated</th><th></th></tr></thead><tbody>{#each workflows as record (record.id)}<tr><td><a href={'/workflows/' + record.id} onclick={(event) => { event.preventDefault(); navigate('/workflows/' + record.id); }}>{record.name}</a><span class="record-id mono">{record.id}</span></td><td>{record.description || 'No description'}</td><td>{timeLabel(record.updated_at)}</td><td><button class="button quiet compact" onclick={() => navigate('/workflows/' + record.id)}>Open</button></td></tr>{/each}</tbody></table></div>
+    {/if}
+  {:else if resource === 'workflows' && mode === 'new'}
+    <form class="definition-form narrow-form" onsubmit={createWorkflow}>
+      <section class="definition-panel"><div class="definition-panel-heading"><div><h2>Workflow definition</h2><p>First create the definition, then add tasks and dependency edges in its draft.</p></div></div>
+        <div class="form-grid"><div class="field full"><label for="workflow-name">Name</label><input id="workflow-name" class="text-input" bind:value={workflowName} maxlength="120" required /></div>
+        <div class="field full"><label for="workflow-description">Description</label><textarea id="workflow-description" class="text-input text-area" bind:value={workflowDescription} rows="3"></textarea></div></div>
+      </section>
+      <div class="definition-actions"><button type="button" class="button quiet" onclick={() => navigate('/workflows')}>Cancel</button><button type="submit" class="button primary" disabled={saving}>{saving ? 'Creating…' : 'Create workflow draft'}</button></div>
+    </form>
+  {:else if resource === 'workflows' && mode === 'detail' && workflowDetail}
+    <div class="definition-detail-heading"><div><p class="record-id mono">{workflowDetail.id}</p><p class="detail-subtitle">{workflowDetail.description || 'No description'}</p></div><div class="definition-actions">
+      {#if !workflowDraft && workflowDetail.versions?.length}<button class="button quiet" onclick={createWorkflowDraft} disabled={saving}>Create draft from latest</button>{/if}
+      {#if workflowReadOnly && activeWorkflowVersion?.published_at}
+        {#if workflowHasMappedInputs}<span class="run-unavailable">Run unavailable while task input mappings are present.</span>
+        {:else}<button class="button primary" onclick={triggerWorkflowRun} disabled={saving}>{saving ? 'Starting…' : 'Start run'}</button>{/if}
+      {/if}
+      {#if workflowDraft && !workflowReadOnly}<button class="button quiet" onclick={checkWorkflow} disabled={saving}>Check structure</button><button class="button quiet" onclick={saveWorkflow} disabled={saving || !workflowDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishWorkflow} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
+    </div></div>
+    <div class="version-bar"><label for="workflow-version">Version history</label><select id="workflow-version" class="text-input select-control version-select" bind:value={selectedWorkflowVersionId} onchange={(event) => chooseWorkflowVersion(event.currentTarget.value)}>{#each workflowDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select>{#if workflowReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
+    {#if activeWorkflowVersion}
+      <section class="definition-panel graph-panel"><div class="definition-panel-heading"><div><h2>{workflowReadOnly ? 'Published graph' : 'Workflow graph'}</h2><p>Each dependency connects a prerequisite task to the task that waits for it.</p></div>{#if !workflowReadOnly}<button class="button quiet compact" onclick={addTask} disabled={tasks.length >= 100}>Add task</button>{/if}</div>
+        {#if tasks.length === 0}<div class="graph-empty">No tasks in this version.{#if !workflowReadOnly}<span> Add a task to begin.</span>{/if}</div>{:else}
+          <ol class="task-list">{#each tasks as task, index (task.id)}
+              <li class="task-card"><div class="task-card-head"><span class="task-index">{String(index + 1).padStart(2, '0')}</span><div class="task-identity"><strong>{task.name || 'Unnamed task'}</strong><code>{task.id}</code></div>{#if !workflowReadOnly}<button class="button quiet compact remove-task" aria-label={'Remove task ' + task.id} onclick={() => removeTask(index)}>Remove</button>{/if}</div>
+              <div class="task-fields"><div class="field"><label for={'task-name-' + index}>Task name</label><input id={'task-name-' + index} class="text-input" value={task.name} readonly={workflowReadOnly} oninput={(event) => updateTask(index, { name: event.currentTarget.value })} /></div>
+                <div class="field"><label for={'task-id-' + index}>Task ID</label><input id={'task-id-' + index} class="text-input mono" value={task.id} readonly={workflowReadOnly} oninput={(event) => updateTask(index, { id: event.currentTarget.value })} /></div>
+                <div class="field full"><label for={'task-script-' + index}>Published script version</label><select id={'task-script-' + index} class="text-input select-control" value={task.script_version_id} disabled={workflowReadOnly || scriptVersions.length === 0} onchange={(event) => updateTask(index, { script_version_id: event.currentTarget.value })}><option value="">Choose a published version</option>{#each scriptVersions as option (option.id)}<option value={option.id}>{option.label} · {option.runtime} · {option.image}</option>{/each}</select>{#if !scriptVersions.length}<small>No published script versions found. <a href="/scripts" onclick={(event) => { event.preventDefault(); navigate('/scripts'); }}>Open scripts</a> to publish one.</small>{/if}</div>
+                <fieldset class="field full dependency-field" disabled={workflowReadOnly}><legend>Depends on</legend>{#if tasks.length < 2}<small>Add another task to connect dependencies.</small>{:else}<div class="dependency-options">{#each tasks as option (option.id)}{#if option.id !== task.id}<label class="check-option"><input type="checkbox" checked={(task.depends_on ?? []).includes(option.id)} onchange={(event) => toggleDependency(index, option.id, event.currentTarget.checked)} /><span>{option.name || option.id}</span></label>{/if}{/each}</div>{/if}</fieldset>
+                <div class="field full"><label for={'task-inputs-' + index}>Input mapping (JSON object)</label><textarea id={'task-inputs-' + index} class="code-editor json-editor" value={taskInputsText[task.id] ?? '{}'} readonly={workflowReadOnly} spellcheck="false" oninput={(event) => { taskInputsText = { ...taskInputsText, [task.id]: event.currentTarget.value }; error = ''; success = ''; validationIssues = []; issues = []; }}></textarea><small>Use JSON values supported by the script contract. Secret references are not exposed by this editor.</small></div>
+                <div class="task-edge-summary"><span class="eyebrow">Incoming edges</span><span>{(task.depends_on ?? []).length ? (task.depends_on ?? []).join(', ') : 'None, task is eligible at workflow start'}</span></div>
+              </div>
+            </li>
+          {/each}</ol>
+        {/if}
+      </section>
+      {#if validationIssues.length}<section class="validation-panel" role="alert"><h2>Structure needs changes</h2><ul>{#each validationIssues as issue}<li><strong>{issue.task_id ? issue.task_id + ' · ' : ''}{issue.field}:</strong> {issue.message}</li>{/each}</ul></section>{/if}
+      {#if issues.length}<section class="validation-panel server-issues" role="alert"><h2>Core rejected publication</h2><ul>{#each issues as issue}<li><strong>{issue.task_id ? issue.task_id + ' · ' : ''}{issue.field}:</strong> {issue.message}</li>{/each}</ul></section>{/if}
+      {#if !workflowReadOnly}<div class="workflow-footnote">Save the draft before leaving. Publish revalidates every referenced version on Core.</div>{/if}
+    {/if}
+  {:else}
+    <div class="definition-empty"><h2>{error ? 'Definition could not be loaded' : resource === 'workflow-runs' ? 'Workflow run was not found' : 'Definition was not found'}</h2><p>{error ? 'Retry the request or return to the resource list.' : 'It may have been removed or the API returned an incomplete response.'}</p><div class="definition-actions"><button class="button quiet" onclick={() => navigate(resource === 'scripts' ? '/scripts' : '/workflows')}>Return to {resource === 'scripts' ? 'scripts' : 'workflows'}</button>{#if error}<button class="button primary" onclick={loadRoute}>Try again</button>{/if}</div></div>
+  {/if}
+</section>
+
+<style>
+  .definition-center { width: 100%; }
+  .definition-center .page-heading { margin-bottom: 24px; }
+  .definition-empty { display: grid; justify-items: start; gap: 10px; max-width: 600px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 22px; }
+  .definition-empty h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .definition-empty p { margin: 0 0 4px; color: var(--muted); line-height: 1.5; }
+  .definition-alert { display: flex; align-items: center; justify-content: space-between; gap: 15px; margin: 0 0 14px; border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: var(--control-radius); background: var(--surface); padding: 12px 14px; }
+  .definition-alert p { margin: 5px 0 0; color: var(--muted); line-height: 1.45; }
+  .definition-alert.error { border-left-color: var(--danger); }
+  .definition-alert.success { border-left-color: var(--success); color: var(--success); }
+  .definition-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); }
+  .definition-table { width: 100%; border-collapse: collapse; text-align: left; }
+  .definition-table th { height: 38px; color: var(--muted); background: color-mix(in srgb, var(--ink) 3%, var(--surface)); font-size: 11px; font-weight: 500; }
+  .definition-table td { height: 54px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+  .definition-table th, .definition-table td { padding: 6px 14px; }
+  .definition-table td:first-child { min-width: 220px; color: var(--ink); }
+  .definition-table td:first-child a { display: block; width: fit-content; color: var(--accent); font-weight: 600; text-decoration: none; }
+  .definition-table td:first-child a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .record-id { display: block; margin-top: 4px; overflow-wrap: anywhere; color: var(--muted); font-size: 10px; }
+  .definition-table td:last-child, .definition-table th:last-child { text-align: right; }
+  .definition-form { display: grid; gap: 14px; max-width: 1200px; }
+  .definition-form.narrow-form { max-width: 700px; }
+  .definition-panel { min-width: 0; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 17px; }
+  .definition-panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 17px; }
+  .definition-panel-heading h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  .definition-panel-heading p { margin: 4px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+  .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px 17px; }
+  .field { display: grid; min-width: 0; align-content: start; gap: 7px; }
+  .field.full { grid-column: 1 / -1; }
+  .field > label, .version-bar > label { color: var(--ink); font-size: 12px; font-weight: 500; }
+  .field small { color: var(--muted); font-size: 11px; line-height: 1.45; }
+  .field small a { color: var(--accent); }
+  .text-area { height: auto; min-height: 64px; resize: vertical; padding-top: 9px; padding-bottom: 9px; }
+  .text-input[readonly], .code-editor[readonly] { opacity: .84; }
+  .select-control { appearance: none; padding-right: 36px; background-image: linear-gradient(45deg, transparent 45%, var(--muted) 46%, var(--muted) 57%, transparent 58%), linear-gradient(135deg, transparent 43%, var(--muted) 44%, var(--muted) 56%, transparent 57%); background-position: calc(100% - 13px) 15px, calc(100% - 9px) 15px; background-size: 5px 5px; background-repeat: no-repeat; }
+  .definition-code { min-height: 250px; }
+  .json-editor { min-height: 116px; resize: vertical; font-size: 11px; }
+  .definition-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+  .definition-detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 16px; }
+  .definition-detail-heading .record-id { margin: 0; }
+  .detail-subtitle { margin: 5px 0 0; color: var(--muted); line-height: 1.45; }
+  .version-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .version-select { width: min(100%, 390px); }
+  .read-only-tag, .draft-tag { color: var(--muted); font-size: 11px; }
+  .draft-tag { color: var(--warning); }
+  .hash-value { overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
+  .graph-panel { padding-bottom: 20px; }
+  .task-list { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+  .task-card { position: relative; min-width: 0; border: 1px solid var(--line); border-radius: var(--control-radius); background: color-mix(in srgb, var(--ink) 1.5%, var(--surface)); padding: 13px; }
+  .task-card::before { position: absolute; top: -13px; left: 21px; width: 1px; height: 12px; background: var(--line-strong); content: ''; }
+  .task-card:first-child::before { display: none; }
+  .task-card-head { display: flex; min-height: 30px; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .task-index { display: grid; width: 25px; height: 25px; flex: 0 0 25px; place-items: center; border: 1px solid var(--line-strong); border-radius: 3px; color: var(--accent); font-family: var(--code); font-size: 10px; }
+  .task-identity { display: grid; min-width: 0; gap: 3px; flex: 1; }
+  .task-identity strong { overflow: hidden; color: var(--ink); font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+  .task-identity code { color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+  .task-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 15px; padding-left: 35px; }
+  .dependency-field { min-width: 0; margin: 0; border: 0; padding: 0; }
+  .dependency-field legend { margin-bottom: 7px; color: var(--ink); font-size: 12px; font-weight: 500; }
+  .dependency-options { display: flex; flex-wrap: wrap; gap: 6px; }
+  .check-option { display: inline-flex; min-height: 32px; align-items: center; gap: 7px; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); padding: 0 9px; color: var(--muted); font-size: 11px; cursor: pointer; }
+  .check-option:has(input:checked) { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .check-option input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
+  .task-edge-summary { display: grid; grid-column: 1 / -1; gap: 4px; border-top: 1px solid var(--line); padding-top: 9px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+  .graph-empty { border: 1px dashed var(--line-strong); padding: 20px; color: var(--muted); text-align: center; }
+  .validation-panel { margin-top: 14px; border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--line)); border-left: 3px solid var(--warning); border-radius: var(--control-radius); background: var(--surface); padding: 14px 16px; }
+  .validation-panel h2 { margin: 0; color: var(--warning); font-size: 13px; }
+  .validation-panel ul { display: grid; gap: 6px; margin: 10px 0 0; padding-left: 18px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+  .validation-panel strong { color: var(--ink); }
+  .server-issues { border-left-color: var(--danger); }
+  .server-issues h2 { color: var(--danger); }
+  .workflow-footnote { margin-top: 12px; color: var(--muted); font-size: 11px; }
+  .run-unavailable { max-width: 245px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+  .run-summary { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 14px; margin-bottom: 14px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 15px; }
+  .run-summary > div { display: grid; align-content: start; gap: 8px; }
+  .run-error { margin: 0 0 14px; border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line)); border-left: 3px solid var(--danger); border-radius: var(--control-radius); background: var(--surface); padding: 12px 14px; }
+  .run-error h2, .run-error h3 { margin: 0; color: var(--danger); font-size: 12px; }
+  .run-error pre, .task-logs pre { overflow: auto; max-height: 220px; margin: 8px 0 0; color: var(--ink); font: 11px/1.6 var(--code); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .run-task-panel { margin-top: 12px; }
+  .run-task-list .task-card-head { align-items: center; }
+  .task-run-meta { display: flex; flex-wrap: wrap; gap: 8px 17px; padding-left: 35px; color: var(--muted); font-size: 10px; }
+  .compact-error { margin: 10px 0 0 35px; padding: 10px; }
+  .task-logs { margin: 10px 0 0 35px; border-top: 1px solid var(--line); padding-top: 9px; }
+  .task-logs summary { color: var(--accent); font-size: 11px; }
+  @media (max-width: 760px) {
+    .definition-detail-heading { align-items: flex-start; flex-direction: column; }
+    .definition-detail-heading .definition-actions { width: 100%; justify-content: flex-start; }
+    .version-bar { align-items: flex-start; flex-direction: column; }
+    .version-select { width: 100%; }
+    .run-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 560px) {
+    .definition-center .page-heading { gap: 12px; }
+    .definition-center .page-heading > .button { width: 100%; }
+    .definition-table-wrap { overflow: visible; border: 0; background: transparent; }
+    .definition-table, .definition-table tbody, .definition-table tr, .definition-table td { display: block; width: 100%; }
+    .definition-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); clip-path: inset(50%); white-space: nowrap; }
+    .definition-table tbody { display: grid; gap: 8px; }
+    .definition-table tr { border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 8px 11px; }
+    .definition-table td { display: flex; min-height: 34px; align-items: center; justify-content: space-between; gap: 12px; border: 0; padding: 5px 0; text-align: right; overflow-wrap: anywhere; }
+    .definition-table td:first-child { display: block; border-bottom: 1px solid var(--line); text-align: left; }
+    .definition-table td:first-child a { width: auto; }
+    .definition-table td::before { color: var(--muted); font-size: 10px; content: attr(data-label); }
+    .definition-table td:nth-child(2)::before { content: 'Description'; }
+    .definition-table td:nth-child(3)::before { content: 'Updated'; }
+    .definition-table td:first-child::before { content: none; }
+    .definition-table td:last-child { justify-content: flex-end; }
+    .definition-table td:last-child::before { content: none; }
+    .definition-panel { padding: 13px; }
+    .form-grid { grid-template-columns: minmax(0, 1fr); gap: 13px; }
+    .field.full { grid-column: 1; }
+    .definition-code { min-height: 230px; }
+    .json-editor { min-height: 100px; }
+    .definition-actions { width: 100%; }
+    .definition-actions .button { min-height: 40px; flex: 1; }
+    .task-card { padding: 11px; }
+    .task-fields { grid-template-columns: minmax(0, 1fr); gap: 12px; padding-left: 0; }
+    .task-edge-summary { grid-column: 1; }
+    .task-card-head { align-items: flex-start; }
+    .remove-task { min-height: 34px; }
+    .check-option { min-height: 40px; }
+    .run-summary { grid-template-columns: minmax(0, 1fr); }
+    .run-task-list .task-card-head { align-items: flex-start; flex-wrap: wrap; }
+    .task-run-meta, .compact-error, .task-logs { margin-left: 0; padding-left: 0; }
+  }
+</style>

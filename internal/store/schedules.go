@@ -1,0 +1,473 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/scheduler"
+	"github.com/intervalis/intervalis/internal/workflow"
+	"github.com/jackc/pgx/v5"
+)
+
+var ErrInvalidSchedule = errors.New("invalid schedule")
+var ErrScheduleExhausted = errors.New("schedule has no future occurrence")
+
+type Schedule struct {
+	ID                  uuid.UUID  `json:"id"`
+	Name                string     `json:"name"`
+	WorkflowVersionID   uuid.UUID  `json:"workflow_version_id"`
+	Kind                string     `json:"kind"`
+	CronExpression      string     `json:"cron_expression,omitempty"`
+	IntervalSeconds     *int       `json:"interval_seconds,omitempty"`
+	Timezone            string     `json:"timezone"`
+	StartsAt            time.Time  `json:"starts_at"`
+	OnceAt              *time.Time `json:"once_at,omitempty"`
+	MisfirePolicy       string     `json:"misfire_policy"`
+	MisfireGraceSeconds int        `json:"misfire_grace_seconds"`
+	CatchupLimit        int        `json:"catchup_limit"`
+	OverlapPolicy       string     `json:"overlap_policy"`
+	MaxConcurrent       int        `json:"max_concurrent"`
+	CatchupProgress     int        `json:"-"`
+	NextRunAt           *time.Time `json:"next_run_at,omitempty"`
+	Enabled             bool       `json:"enabled"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+}
+
+type ScheduleInput struct {
+	Name                string     `json:"name"`
+	WorkflowVersionID   uuid.UUID  `json:"workflow_version_id"`
+	Kind                string     `json:"kind"`
+	CronExpression      string     `json:"cron_expression,omitempty"`
+	IntervalSeconds     int        `json:"interval_seconds,omitempty"`
+	Timezone            string     `json:"timezone"`
+	StartsAt            time.Time  `json:"starts_at"`
+	OnceAt              *time.Time `json:"once_at,omitempty"`
+	MisfirePolicy       string     `json:"misfire_policy,omitempty"`
+	MisfireGraceSeconds int        `json:"misfire_grace_seconds,omitempty"`
+	CatchupLimit        int        `json:"catchup_limit,omitempty"`
+	OverlapPolicy       string     `json:"overlap_policy,omitempty"`
+	MaxConcurrent       int        `json:"max_concurrent,omitempty"`
+}
+
+type ScheduledOccurrence struct {
+	ID                         uuid.UUID  `json:"id"`
+	ScheduleID                 uuid.UUID  `json:"schedule_id"`
+	OccurrenceAt               time.Time  `json:"occurrence_at"`
+	State                      string     `json:"state"`
+	WorkflowRunID              *uuid.UUID `json:"workflow_run_id,omitempty"`
+	Reason                     string     `json:"reason,omitempty"`
+	CoalescedCount             int64      `json:"coalesced_count"`
+	CoalescedCountIsLowerBound bool       `json:"coalesced_count_is_lower_bound,omitempty"`
+	CreatedAt                  time.Time  `json:"created_at"`
+}
+
+func (s *Store) CreateSchedule(ctx context.Context, input ScheduleInput) (Schedule, error) {
+	if input.MisfirePolicy == "" {
+		input.MisfirePolicy = string(scheduler.MisfireCatchUp)
+	}
+	if input.Kind == string(scheduler.KindOnce) && input.StartsAt.IsZero() && input.OnceAt != nil {
+		input.StartsAt = *input.OnceAt
+	}
+	if input.MisfireGraceSeconds == 0 {
+		input.MisfireGraceSeconds = 60
+	}
+	if input.CatchupLimit == 0 {
+		input.CatchupLimit = 3
+	}
+	if input.OverlapPolicy == "" {
+		input.OverlapPolicy = string(scheduler.OverlapForbid)
+	}
+	if input.MaxConcurrent == 0 {
+		input.MaxConcurrent = 1
+	}
+	if input.Timezone == "" {
+		return Schedule{}, fmt.Errorf("%w: timezone is required", ErrInvalidSchedule)
+	}
+	if input.Name == "" || len(input.Name) > 120 {
+		return Schedule{}, fmt.Errorf("%w: name must be 1 to 120 characters", ErrInvalidSchedule)
+	}
+	if input.MisfireGraceSeconds < 0 || input.MisfireGraceSeconds > 86400 {
+		return Schedule{}, fmt.Errorf("%w: misfire_grace_seconds must be between 0 and 86400", ErrInvalidSchedule)
+	}
+	var interval time.Duration
+	if input.IntervalSeconds != 0 {
+		interval = time.Duration(input.IntervalSeconds) * time.Second
+	}
+	spec := scheduler.Spec{
+		Kind: scheduler.Kind(input.Kind), CronExpression: input.CronExpression, Interval: interval,
+		Timezone: input.Timezone, StartsAt: input.StartsAt, OnceAt: input.OnceAt,
+		MisfirePolicy: scheduler.MisfirePolicy(input.MisfirePolicy), MisfireGrace: time.Duration(input.MisfireGraceSeconds) * time.Second,
+		CatchupLimit: input.CatchupLimit, OverlapPolicy: scheduler.OverlapPolicy(input.OverlapPolicy), MaxConcurrent: input.MaxConcurrent,
+	}
+	if err := scheduler.Validate(spec); err != nil {
+		return Schedule{}, fmt.Errorf("%w: %v", ErrInvalidSchedule, err)
+	}
+	next, err := scheduler.FirstOccurrence(spec)
+	if err != nil {
+		return Schedule{}, fmt.Errorf("%w: %v", ErrInvalidSchedule, err)
+	}
+	if spec.Kind == scheduler.KindOnce && !next.After(input.StartsAt) {
+		// Past one-time schedules are materialized immediately and remain catchup eligible.
+	}
+	if spec.Kind == scheduler.KindInterval {
+		input.IntervalSeconds = int(interval / time.Second)
+	}
+	if spec.Kind != scheduler.KindInterval {
+		input.IntervalSeconds = 0
+	}
+	if spec.Kind != scheduler.KindCron {
+		input.CronExpression = ""
+	}
+
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Schedule{}, err
+	}
+	defer tx.Rollback(ctx)
+	var definitionJSON []byte
+	err = tx.QueryRow(ctx, `SELECT definition FROM workflow_versions WHERE id=$1 AND published_at IS NOT NULL FOR SHARE`, input.WorkflowVersionID).Scan(&definitionJSON)
+	if err != nil {
+		return Schedule{}, err
+	}
+	var definition workflow.Definition
+	if err := json.Unmarshal(definitionJSON, &definition); err != nil {
+		return Schedule{}, err
+	}
+	if issues := workflow.Validate(definition); len(issues) > 0 {
+		return Schedule{}, &WorkflowValidationError{Issues: issues}
+	}
+	for _, task := range definition.Tasks {
+		if len(task.Inputs) > 0 {
+			return Schedule{}, fmt.Errorf("%w: task %q uses unsupported input mappings", ErrInvalidSchedule, task.ID)
+		}
+	}
+	versionIDs := make([]uuid.UUID, 0, len(definition.Tasks))
+	seen := make(map[uuid.UUID]bool, len(definition.Tasks))
+	for _, task := range definition.Tasks {
+		id, err := uuid.Parse(task.ScriptVersionID)
+		if err != nil {
+			return Schedule{}, &WorkflowValidationError{Issues: []workflow.Issue{{TaskID: task.ID, Field: "script_version_id", Message: "must be a UUID"}}}
+		}
+		if !seen[id] {
+			seen[id] = true
+			versionIDs = append(versionIDs, id)
+		}
+	}
+	var validVersions int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM script_versions WHERE id=ANY($1::uuid[]) AND published_at IS NOT NULL`, versionIDs).Scan(&validVersions); err != nil {
+		return Schedule{}, err
+	}
+	if validVersions != len(versionIDs) {
+		return Schedule{}, &WorkflowValidationError{Issues: []workflow.Issue{{Field: "tasks", Message: "every task must reference an existing published script version"}}}
+	}
+	result, err := scanSchedule(tx.QueryRow(ctx, `INSERT INTO schedules(name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at)
+		VALUES($1,$2,$3,$4,NULLIF($5,0),$6,$7,$8,$9,$10,$11,$12,$13,$14)
+		RETURNING id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress`, input.Name, input.WorkflowVersionID, input.Kind, input.CronExpression, input.IntervalSeconds, input.Timezone, input.StartsAt, input.OnceAt, input.MisfirePolicy, input.MisfireGraceSeconds, input.CatchupLimit, input.OverlapPolicy, input.MaxConcurrent, next))
+	if err != nil {
+		return Schedule{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Schedule{}, err
+	}
+	return result, nil
+}
+
+func (s *Store) ListSchedules(ctx context.Context, limit int) ([]Schedule, error) {
+	if limit < 1 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress FROM schedules ORDER BY created_at DESC,id LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]Schedule, 0)
+	for rows.Next() {
+		item, err := scanSchedule(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) SetScheduleEnabled(ctx context.Context, id uuid.UUID, enabled bool) (Schedule, error) {
+	result, err := scanSchedule(s.Pool.QueryRow(ctx, `UPDATE schedules SET enabled=$2,updated_at=clock_timestamp() WHERE id=$1 AND (NOT $2 OR next_run_at IS NOT NULL) RETURNING id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress`, id, enabled))
+	if !errors.Is(err, pgx.ErrNoRows) || !enabled {
+		return result, err
+	}
+	var exists bool
+	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schedules WHERE id=$1)`, id).Scan(&exists); err != nil {
+		return Schedule{}, err
+	}
+	if !exists {
+		return Schedule{}, pgx.ErrNoRows
+	}
+	return Schedule{}, ErrScheduleExhausted
+}
+
+func (s *Store) ListScheduledOccurrences(ctx context.Context, scheduleID uuid.UUID, limit int) ([]ScheduledOccurrence, error) {
+	var scheduleExists bool
+	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schedules WHERE id=$1)`, scheduleID).Scan(&scheduleExists); err != nil {
+		return nil, err
+	}
+	if !scheduleExists {
+		return nil, pgx.ErrNoRows
+	}
+	if limit < 1 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id,schedule_id,occurrence_at,state,workflow_run_id,reason,coalesced_count,coalesced_count_is_lower_bound,created_at FROM scheduled_occurrences WHERE schedule_id=$1 ORDER BY occurrence_at DESC LIMIT $2`, scheduleID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ScheduledOccurrence, 0)
+	for rows.Next() {
+		var item ScheduledOccurrence
+		if err := rows.Scan(&item.ID, &item.ScheduleID, &item.OccurrenceAt, &item.State, &item.WorkflowRunID, &item.Reason, &item.CoalescedCount, &item.CoalescedCountIsLowerBound, &item.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+// TickSchedules processes at most one occurrence per schedule per tick and coalesces
+// excess stale catch-up intervals into one summary row, bounding backlog work.
+func (s *Store) TickSchedules(ctx context.Context, now time.Time, batchSize int) (int, error) {
+	if batchSize < 1 {
+		batchSize = 1
+	}
+	if batchSize > 500 {
+		batchSize = 500
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `SELECT id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress
+		FROM schedules WHERE enabled AND next_run_at <= $1 ORDER BY updated_at,next_run_at,id FOR UPDATE SKIP LOCKED LIMIT $2`, now, batchSize)
+	if err != nil {
+		return 0, err
+	}
+	schedules := make([]Schedule, 0)
+	for rows.Next() {
+		item, err := scanSchedule(rows)
+		if err != nil {
+			rows.Close()
+			return 0, err
+		}
+		schedules = append(schedules, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	processed := 0
+	for _, item := range schedules {
+		catchupProgress := item.CatchupProgress
+		for item.NextRunAt != nil && !item.NextRunAt.After(now) && processed < batchSize {
+			occurrenceAt := *item.NextRunAt
+			stale := now.Sub(occurrenceAt) > time.Duration(item.MisfireGraceSeconds)*time.Second
+			state, reason := "queued", ""
+			coalesce := stale && (item.MisfirePolicy == string(scheduler.MisfireSkip) || (item.MisfirePolicy == string(scheduler.MisfireCatchUp) && catchupProgress >= item.CatchupLimit))
+			if coalesce {
+				cutoff := now.Add(-time.Duration(item.MisfireGraceSeconds) * time.Second)
+				count, next, lowerBound, err := coalescedMisfires(item, occurrenceAt, cutoff)
+				if err != nil {
+					return 0, err
+				}
+				reason = "misfire policy skipped overdue occurrences; summary coalesced"
+				if item.MisfirePolicy == string(scheduler.MisfireCatchUp) {
+					reason = "catchup limit exceeded; overdue occurrences coalesced"
+				}
+				if _, err := tx.Exec(ctx, `INSERT INTO scheduled_occurrences(schedule_id,occurrence_at,state,reason,coalesced_count,coalesced_count_is_lower_bound) VALUES($1,$2,'skipped',$3,$4,$5)`, item.ID, occurrenceAt, reason, count, lowerBound); err != nil {
+					return 0, err
+				}
+				processed++
+				if item.Kind == string(scheduler.KindOnce) {
+					if _, err := tx.Exec(ctx, `UPDATE schedules SET enabled=false,next_run_at=NULL,catchup_progress=0,updated_at=clock_timestamp() WHERE id=$1`, item.ID); err != nil {
+						return 0, err
+					}
+					item.NextRunAt = nil
+				} else {
+					if _, err := tx.Exec(ctx, `UPDATE schedules SET next_run_at=$2,catchup_progress=0,updated_at=clock_timestamp() WHERE id=$1`, item.ID, next); err != nil {
+						return 0, err
+					}
+					item.NextRunAt = &next
+				}
+				item.CatchupProgress = 0
+				break
+			}
+			if stale && item.MisfirePolicy == string(scheduler.MisfireCatchUp) {
+				catchupProgress++
+			} else if !stale {
+				catchupProgress = 0
+			} else if item.MisfirePolicy == string(scheduler.MisfireSkip) {
+				catchupProgress = 0
+			}
+			if state == "queued" {
+				var active int
+				if err := tx.QueryRow(ctx, `SELECT count(*) FROM scheduled_occurrences o JOIN workflow_runs r ON r.id=o.workflow_run_id WHERE o.schedule_id=$1 AND r.state IN ('queued','running')`, item.ID).Scan(&active); err != nil {
+					return 0, err
+				}
+				maxActive := item.MaxConcurrent
+				if item.OverlapPolicy == string(scheduler.OverlapForbid) {
+					maxActive = 1
+				}
+				if active >= maxActive {
+					state, reason = "skipped", "overlap limit reached"
+				}
+			}
+			occurrence := ScheduledOccurrence{ScheduleID: item.ID, OccurrenceAt: occurrenceAt, State: state, Reason: reason}
+			if state == "queued" {
+				workflowRun, err := createScheduledWorkflowRunTx(ctx, tx, item.WorkflowVersionID, now)
+				if err != nil {
+					return 0, err
+				}
+				occurrence.WorkflowRunID = &workflowRun
+			}
+			if err := tx.QueryRow(ctx, `INSERT INTO scheduled_occurrences(schedule_id,occurrence_at,state,workflow_run_id,reason) VALUES($1,$2,$3,$4,$5) RETURNING id`, item.ID, occurrenceAt, state, occurrence.WorkflowRunID, reason).Scan(&occurrence.ID); err != nil {
+				return 0, err
+			}
+			processed++
+			spec := scheduleSpec(item)
+			next, exists, err := scheduler.NextOccurrence(spec, occurrenceAt)
+			if err != nil {
+				return 0, err
+			}
+			if !exists {
+				if _, err := tx.Exec(ctx, `UPDATE schedules SET enabled=false,next_run_at=NULL,catchup_progress=$2,updated_at=clock_timestamp() WHERE id=$1`, item.ID, catchupProgress); err != nil {
+					return 0, err
+				}
+				item.NextRunAt = nil
+			} else {
+				if _, err := tx.Exec(ctx, `UPDATE schedules SET next_run_at=$2,catchup_progress=$3,updated_at=clock_timestamp() WHERE id=$1`, item.ID, next, catchupProgress); err != nil {
+					return 0, err
+				}
+				item.NextRunAt = &next
+			}
+			item.CatchupProgress = catchupProgress
+			// Rotate due schedules on subsequent ticks so one old schedule cannot
+			// consume the complete batch every time.
+			break
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return processed, nil
+}
+
+func coalescedMisfires(item Schedule, first, now time.Time) (int64, time.Time, bool, error) {
+	if item.Kind == string(scheduler.KindInterval) && item.IntervalSeconds != nil {
+		step := time.Duration(*item.IntervalSeconds) * time.Second
+		count := int64(now.Sub(first)/step) + 1
+		return count, first.Add(time.Duration(count) * step), false, nil
+	}
+	// Cron has minute-level granularity. Bound the walk for very long outages;
+	// in that case retain a lower-bound count and fast-forward to the next future slot.
+	spec := scheduleSpec(item)
+	count := int64(1)
+	next, exists, err := scheduler.NextOccurrence(spec, first)
+	if err != nil {
+		return 0, time.Time{}, false, err
+	}
+	for exists && !next.After(now) && count < 100000 {
+		count++
+		next, exists, err = scheduler.NextOccurrence(spec, next)
+		if err != nil {
+			return 0, time.Time{}, false, err
+		}
+	}
+	if exists && !next.After(now) {
+		next, exists, err = scheduler.NextOccurrence(spec, now)
+		if err != nil {
+			return 0, time.Time{}, false, err
+		}
+		return count, next, true, nil
+	}
+	if !exists {
+		return count, now, false, nil
+	}
+	return count, next, false, nil
+}
+
+func createScheduledWorkflowRunTx(ctx context.Context, tx pgx.Tx, workflowVersionID uuid.UUID, now time.Time) (uuid.UUID, error) {
+	var definitionJSON []byte
+	if err := tx.QueryRow(ctx, `SELECT definition FROM workflow_versions WHERE id=$1 AND published_at IS NOT NULL`, workflowVersionID).Scan(&definitionJSON); err != nil {
+		return uuid.Nil, err
+	}
+	var definition workflow.Definition
+	if err := json.Unmarshal(definitionJSON, &definition); err != nil {
+		return uuid.Nil, err
+	}
+	if issues := workflow.Validate(definition); len(issues) > 0 {
+		return uuid.Nil, &WorkflowValidationError{Issues: issues}
+	}
+	var runID uuid.UUID
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs(workflow_version_id,state,input_snapshot,created_at) VALUES($1,'queued','{}'::jsonb,$2) RETURNING id`, workflowVersionID, now).Scan(&runID); err != nil {
+		return uuid.Nil, err
+	}
+	order, err := workflow.TopologicalOrder(definition)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	byID := make(map[string]workflow.Task, len(definition.Tasks))
+	for _, task := range definition.Tasks {
+		byID[task.ID] = task
+	}
+	for _, key := range order {
+		task := byID[key]
+		if len(task.Inputs) > 0 {
+			return uuid.Nil, fmt.Errorf("scheduled task %q has unsupported inputs", task.ID)
+		}
+		versionID, err := uuid.Parse(task.ScriptVersionID)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		dependencies := task.DependsOn
+		if dependencies == nil {
+			dependencies = []string{}
+		}
+		state := "waiting"
+		if len(dependencies) == 0 {
+			state = "queued"
+		}
+		var taskRunID uuid.UUID
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workflow_run_id,task_key,script_version_id,depends_on,input_snapshot,timeout_seconds,state) VALUES($1,$2,$3,$4,'{}'::jsonb,$5,$6) RETURNING id`, runID, task.ID, versionID, dependencies, workflowTaskTimeoutSeconds, state).Scan(&taskRunID); err != nil {
+			return uuid.Nil, err
+		}
+		if state == "queued" {
+			if _, err := tx.Exec(ctx, `INSERT INTO execution_attempts(image,script,timeout_seconds,state,workflow_task_run_id) VALUES('','',$2,'queued',$1)`, taskRunID, workflowTaskTimeoutSeconds); err != nil {
+				return uuid.Nil, err
+			}
+		}
+	}
+	return runID, nil
+}
+
+func scheduleSpec(s Schedule) scheduler.Spec {
+	spec := scheduler.Spec{Kind: scheduler.Kind(s.Kind), CronExpression: s.CronExpression, Timezone: s.Timezone, StartsAt: s.StartsAt, MisfirePolicy: scheduler.MisfirePolicy(s.MisfirePolicy), MisfireGrace: time.Duration(s.MisfireGraceSeconds) * time.Second, CatchupLimit: s.CatchupLimit, OverlapPolicy: scheduler.OverlapPolicy(s.OverlapPolicy), MaxConcurrent: s.MaxConcurrent, OnceAt: s.OnceAt}
+	if s.IntervalSeconds != nil {
+		spec.Interval = time.Duration(*s.IntervalSeconds) * time.Second
+	}
+	return spec
+}
+
+type rowScanner interface{ Scan(...any) error }
+
+func scanSchedule(row rowScanner) (Schedule, error) {
+	var s Schedule
+	err := row.Scan(&s.ID, &s.Name, &s.WorkflowVersionID, &s.Kind, &s.CronExpression, &s.IntervalSeconds, &s.Timezone, &s.StartsAt, &s.OnceAt, &s.MisfirePolicy, &s.MisfireGraceSeconds, &s.CatchupLimit, &s.OverlapPolicy, &s.MaxConcurrent, &s.NextRunAt, &s.Enabled, &s.CreatedAt, &s.UpdatedAt, &s.CatchupProgress)
+	return s, err
+}

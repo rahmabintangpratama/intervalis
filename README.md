@@ -1,0 +1,108 @@
+# Intervalis
+
+Intervalis is a self-hosted workflow and data-pipeline orchestrator. This repository contains an early integrated slice: Go Core API, PostgreSQL-backed queue and scheduler, one authenticated Runner, constrained Python OCI execution, immutable script/workflow versions, declarative DAG runs, cron/interval/one-time schedules, and a responsive Svelte UI. It is not the complete product described in `docs/PRODUCT_SPEC.md` and is not production-ready.
+
+## Current capabilities
+
+- Submit a Python script for manual execution through the UI or `POST /api/v1/runs`.
+- Persist and inspect runs in PostgreSQL.
+- Create, edit, publish, and inspect immutable script and workflow definition versions through the authenticated API.
+- Validate workflow DAG structure and published script-version references.
+- Start manual workflow runs; independent tasks and dependencies are queued durably and workflow state advances transactionally.
+- Create cron, fixed interval, and one-time schedules pinned to published workflow versions; configure timezone, catch-up/skip, overlap policy, and concurrency; inspect occurrence history and pause/resume schedules.
+- Recover schedule cursors after downtime and coalesce excess stale occurrences into bounded summary rows.
+- Atomically claim queued work with a lease and fencing token.
+- Execute Python in an isolated Docker container with no network, read-only root filesystem, non-root UID, PID/memory/CPU limits, timeout, no persistent Docker log driver, and bounded captured output.
+- Inspect run status and output, including timeout outcomes.
+- Serve the compiled frontend from Core with no persistent Node.js process.
+
+Execution is Python-only, uses one aggregate execution slot by default, and represents uncertain outcomes as `unknown` instead of automatically replaying them. Per-user authentication/RBAC, cancellation/retry actions, backfill, task input/output mappings, connections/secrets, artifacts, structured outputs, retention administration, and multi-runner registration remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
+
+## Requirements
+
+- Docker Engine and Docker Compose v2 on Linux for task execution.
+- A Docker-compatible runtime during local development; the Runner requires access to its daemon socket.
+- Node.js and npm only for frontend development/builds. The runtime Core image serves static assets and does not run Node.js.
+- Go 1.25+ for native development/builds, or Docker for the Go build stage.
+
+## Local Compose deployment
+
+Copy `.env.example` to `.env`, replace all example values with unique random secrets, and keep the file private. The example enables the standalone PostgreSQL profile. The initialization script creates a separate `intervalis` database and non-superuser login; only Core receives the application database URL.
+
+```sh
+cp .env.example .env
+# Edit .env and replace every placeholder with a unique random value.
+docker compose up --build -d
+docker compose ps
+docker compose logs -f core runner
+```
+
+Open `http://127.0.0.1:8080`. Choose **Connect** and enter `INTERVALIS_API_TOKEN` from `.env`; the UI retains the token in memory only. Submit a Python script using an image that exactly matches `INTERVALIS_ALLOWED_IMAGES`.
+
+Execution is disabled by default. For disposable standalone development only, set `INTERVALIS_EXECUTION_ENABLED=true` in `.env` and recreate Core (`docker compose up --build -d core runner`). Runner applies host/cgroup and pressure-based admission checks; Core serializes claims and enforces one active task in this V1 build. Keep execution disabled on a shared production host until representative host tests and the workload-specific acceptance gate pass.
+
+`INTERVALIS_ALLOWED_IMAGES` must use verified digest-pinned references by default. Mutable tags are rejected. Set `DEV_ALLOW_MUTABLE_IMAGES=true` only in disposable development; never carry that flag into an operational installation. The Runner uses the configured allowlist and does not accept image pull credentials from the browser.
+
+The Runner needs `/var/run/docker.sock` to create task containers. Access to a rootful Docker socket is effectively host-administrative. Task containers do not receive the socket or control-plane database credentials. Use this configuration only for trusted operator workloads; use a dedicated runner host for higher-risk code. Lease expiry does not trigger automatic replay: Runner reconciles labeled containers against Core ownership and preserves uncertain execution as `unknown`.
+
+## Existing PostgreSQL
+
+To use an existing PostgreSQL instance, set `COMPOSE_PROFILES=` to disable the bundled database, set `DATABASE_URL` to the dedicated Intervalis database and restricted application role, then start Core and Runner as usual. The host must be reachable from the Core process/container, and PostgreSQL TLS should be enabled when the connection crosses a trust boundary.
+
+Create the database and role out of band with an administrator, for example:
+
+```sql
+CREATE ROLE intervalis LOGIN PASSWORD 'use-a-unique-random-secret';
+CREATE DATABASE intervalis OWNER intervalis;
+REVOKE ALL ON DATABASE intervalis FROM PUBLIC;
+GRANT CONNECT ON DATABASE intervalis TO intervalis;
+```
+
+The current Core performs its initial schema migration as this database owner. It does not require a superuser role. Use a dedicated Intervalis database and role; do not reuse another application's database credentials.
+
+## Native systemd deployment
+
+The repository includes starter units for Linux hosts with systemd and Docker Engine. These units have not yet been validated on Ubuntu 24.04. On a build machine:
+
+```sh
+go build -trimpath -o /tmp/intervalis-core ./cmd/core
+go build -trimpath -o /tmp/intervalis-runner ./cmd/runner
+cd ui && npm ci && npm run build
+```
+
+Install the binaries under `/usr/local/bin`, copy `ui/dist` to `/opt/intervalis/ui`, install the two units from `deployments/`, and create a dedicated `intervalis` user/group. Configure two root-owned environment files with mode `0640`: `/etc/intervalis/core.env` contains `DATABASE_URL`, `INTERVALIS_API_TOKEN`, `INTERVALIS_RUNNER_TOKEN`, `INTERVALIS_ALLOWED_IMAGES`, and `INTERVALIS_EXECUTION_ENABLED`; `/etc/intervalis/runner.env` contains only `CORE_URL`, `INTERVALIS_RUNNER_TOKEN`, and `RUNNER_ID`. Do not pass the database URL or public API token to Runner. Set `INTERVALIS_EXECUTION_ENABLED=false` until host admission is configured and validated.
+
+The Runner unit joins the host `docker` group to access the Docker socket. That permission is effectively root, even though the process itself runs as `intervalis`; task containers do not receive that socket. Review unit hardening and local network addresses for the installation before enabling services. Admission uses Linux host/cgroup observations, PSI where available, one default aggregate slot, and OCI task limits. These controls and units have not been validated under representative co-located application load and do not establish that a shared host is safe for executions.
+
+## Development and verification
+
+```sh
+cd ui && npm ci && npm run check && npm run build
+cd ..
+go test ./...
+go vet ./...
+go build ./cmd/core ./cmd/runner
+```
+
+When Go is unavailable locally, the Go checks can run with a disposable Go toolchain container:
+
+```sh
+docker run --rm -v "$PWD:/src" -w /src golang:1.25 go test ./...
+```
+
+Run the frontend dev server with `cd ui && npm run dev`. It proxies API paths to Core at `127.0.0.1:8080`; configure the local Core against disposable PostgreSQL and use disposable tokens.
+
+## Operational limitations
+
+- This is an early single-runner, Python-only execution slice. Core's fixed V1 aggregate cap is one active task.
+- Compose limits on Core and Runner do not constrain task containers created by the Docker daemon; Runner applies separate OCI limits and host admission checks.
+- Do not enable task execution on a constrained shared production host until native Ubuntu measurements, host pressure admission, aggregate cgroup limits, and the co-located application latency acceptance gate have passed. No representative shared-host performance measurement has been performed in this implementation workspace.
+- PostgreSQL claim/lease/fencing and manual end-to-end execution have been exercised in disposable tests, but recovery, retention, backup/restore, full security, and performance requirements remain incomplete.
+
+## Documentation
+
+- `docs/PRODUCT_BRIEF.md`: product intent and scope.
+- `docs/PRODUCT_SPEC.md`: target behavior and release gates.
+- `docs/TECHNICAL_SPEC.md`: architecture and execution contracts.
+- `docs/DESIGN.md`: Doop-derived visual and responsive criteria.
+- `docs/adr/`: consequential architecture decisions.

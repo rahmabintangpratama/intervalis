@@ -1,0 +1,72 @@
+# Technical Specification
+
+Status: target architecture and contracts for implementation. A contract described here is not evidence that corresponding code exists; verify implementation and tests before marking it delivered.
+
+## Topology and boundaries
+
+- One Go module; independently runnable Core and Runner commands. Core hosts public API and embedded compiled Svelte assets where practical.
+- Core owns control-plane PostgreSQL access, authentication/authorization, definitions, scheduling, durable state, and the private Runner API.
+- Runner authenticates to Core, claims work through Core, executes only pinned definitions, and reports heartbeats/results. Runner alone controls the OCI runtime. Task containers have no Core DB credentials or Docker socket.
+- Docker Engine on Linux is the V1 execution backend. Each attempt gets an ephemeral constrained container and temporary workspace; Core requires digest-pinned task image references unless the explicit development-only mutable-image flag is enabled.
+- PostgreSQL is both durable state and queue. Existing installations may use a separate Intervalis DB and least-privileged role. Standalone Compose may include PostgreSQL. UI assets are static; no persistent Node runtime.
+- Native binaries/systemd are a supported deployment profile where host resource/pressure visibility is needed. A shared 2 vCPU/2 GiB deployment is conditional; do not enable scheduled execution before workload-specific acceptance.
+
+## Domain and persistence
+
+Core entities: Workspace, User/Role, Script, ScriptVersion, RuntimeProfile, Workflow, WorkflowVersion, TaskDefinition, Schedule, WorkflowRun, TaskRun, ExecutionAttempt, QueueItem (or equivalent integrated attempt state), Connection, SecretVersion, Runner, ResourcePolicy, LogChunk, Artifact, AuditEvent.
+
+Published versions are immutable. Runs snapshot version IDs, digests, non-secret parameters, resolved runtime/image digests, schedule occurrence/data interval, and policy inputs. Secret values stay encrypted and are resolved only for authorized execution; snapshots store references/version identifiers, never plaintext.
+
+Use foreign keys, unique occurrence identity, state constraints where feasible, bounded transactions, and indexes matching claim/reconcile/retention queries. Keep app DB pool/concurrency bounded. Migrations use a controlled DDL identity; runtime role should not be superuser and should receive only necessary privileges.
+
+## State and queue semantics
+
+Conceptual run/task states: pending/queued, waiting, running, succeeded, failed, cancelled, skipped, and unknown. Attempts add claiming/starting, cancellation-requested, terminal and reconciliation evidence. Exact enum may evolve with migration and state-transition tests.
+
+1. Scheduler transactionally creates a unique occurrence and run/queue state; schedule cursor advances independently of prior execution result.
+2. Claim is an atomic short transaction (`FOR UPDATE SKIP LOCKED` or equivalent) that sets owner, lease expiry, heartbeat, and increments a fencing generation.
+3. Runner renews lease and reports state through authenticated Core API. Core validates runner, owner, state and fencing token on every mutation.
+4. Expired lease is not automatically replayed because external side effects may already have occurred. A later Core claim changes the attempt to `unknown`; Runner also checks managed container labels against Core's live lease endpoint, stops and verifies stale containers, and only then removes them. A stale owner cannot commit a result after fencing changes.
+5. Persist final result/log/artifact metadata before successful cleanup. If evidence is incomplete, mark unknown and require safe policy/operator reconciliation.
+
+Delivery is at-least-once across relevant failure windows. Fencing protects Intervalis state, not external side effects. Never promise exactly-once or universal rollback. External writes require idempotency/deduplication in the target system or an explicit operator policy.
+
+`NOTIFY` may wake workers but is not durable; bounded polling and reconciliation remain authoritative. Fairness, priority, backpressure, catchup and backfill require bounded batches so an outage cannot flood the queue. Retention and vacuum are operational requirements.
+
+## API contracts
+
+Public UI API and private Runner API are separate trust boundaries. Use versioned JSON contracts, request/response validation, size limits, deadlines, explicit errors, request IDs, and authorization on every operation. Private endpoints require per-runner authentication and bind every heartbeat, log, result, cancellation acknowledgement and capacity report to a valid runner/lease/fencing generation. Task outputs are size/type validated.
+
+The current public API includes ad-hoc runs, script/workflow definition CRUD and publication, manual workflow runs, schedule create/list/enable/disable, and scheduled-occurrence history. Schedule occurrences pin an immutable workflow version. Private Runner routes cover status, claim, ownership validation, heartbeat, and completion and validate the configured bearer token, runner identity, lease, and fencing generation. Core serializes claims and enforces one fixed aggregate running task in this V1 build. This is an early single-runner contract; per-runner credential-to-identity registration and a deployment-configured aggregate reservation policy are required before operating multiple independently trusted runners. Workspace authorization/RBAC, cancellation, retry, backfill, schedule editing/history, inputs/outputs, secrets, artifacts and administration routes remain incomplete. Never expose secret plaintext or privileged runner credentials to browser clients.
+
+## Scheduler and calendar
+
+Persist cron expression, IANA timezone, pinned workflow version, policy and cursor. Occurrences have a unique `(schedule_id, occurrence_at)` identity. Current schedules support five-field cron, fixed intervals, and one-time execution; timezone data is embedded in Core. Misfire skip and catch-up overflow are summarized into bounded rows with a coalesced count (very large cron summaries may expose a lower bound). Scheduler transactions process one occurrence per selected schedule, rotate by update time, and move cursors with occurrence/run writes. DST and outage behavior have unit/PG tests; backfill, calendar exceptions, schedule editing/version history, and richer data intervals are deferred.
+
+## Execution contract and OCI lifecycle
+
+Runner currently supports Python source from an immutable script version and starts a digest-pinned image with non-root UID, read-only root FS, no network, no added capabilities, bounded PID/CPU/memory/tmpfs/deadline, and capped attached stdout/stderr. Docker's persistent log driver is disabled for task containers. Runtime profiles, multi-language runtimes, JSON input/output mapping, usage reporting, and artifact manifests are not implemented.
+
+Cancellation request is not completion: send termination, wait bounded grace, then force-kill the attempt container and verify it stopped. Persist result before removal; cleanup is idempotent and reconciliation detects orphan containers by labels tied to attempt ID. Startup/pull cost and dependency preparation are observable. Warm caches must remain bounded. No custom executor framework until a second backend is an actual requirement.
+
+## Resource policy
+
+Host/runner capacity, reservations, allocation, per-container limits, observed usage, configured headroom and pressure are distinct signals. Admission considers host and runner cgroup capacity/current usage, active reservations, administrative aggregate/per-attempt caps, and pressure (PSI when available, memory availability, throttling and I/O). Swap is not normal task capacity. If essential metrics or runtime enforcement are unavailable, defer work conservatively.
+
+V1 uses deterministic defaults, system headroom, one Core-enforced aggregate slot, host/cgroup/PSI admission, and hard per-attempt CPU/memory/PID/tmpfs/time limits. The database claim lock serializes capacity reservations across Runner processes; the aggregate cap is fixed at one in this build. CPU weight is relative priority; quota is the hard ceiling. No ML/adaptive allocator or manual per-task controls are shipped. The shared-host target is <=5% p95 latency regression for the co-located application with no new application errors/OOM/material stability regression; this is an acceptance target, not a measurement. Until a representative isolated Ubuntu test passes, shared-host execution remains disabled by default.
+
+## Security
+
+Initial users are trusted internal users, but scripts/dependencies may be faulty or malicious. Control plane and execution plane are separated. Never mount Docker socket into task containers or expose it through Core. Rootful Docker control by Runner is host-administrative; use a dedicated runner host for higher-risk workloads. Validate rootless mode and cgroup delegation before relying on it.
+
+Enforce workspace authorization server-side, runner enrollment/authentication and rotation, scoped secret access, redaction, audit, image digest pinning, network egress restrictions, non-privileged containers, read-only/ephemeral filesystem, resource/process/deadline limits, artifact authorization, and backup/restore. OCI containers alone are insufficient for hostile multi-tenant isolation.
+
+## Deployment and operations
+
+Compose supports standalone Core/Runner/PostgreSQL and external PG configuration. Native Core/Runner binaries under systemd have starter units but are not validated on Ubuntu 24.04. Static frontend is embedded/served by Core. Health checks and scheduler polling are bounded. Backup/restore, retention, audit, notifications, and operational upgrade/downgrade procedures are incomplete.
+
+## Verification strategy
+
+Unit/domain state-machine, PostgreSQL integration and concurrent claim tests; cron/timezone/DST and duplicate occurrence tests; authenticated API contract tests; real OCI lifecycle/cancel/cleanup/recovery tests; resource enforcement/admission/host-pressure tests; authorization/secret-redaction tests; browser end-to-end and responsive/accessibility tests; backup/restore; and bounded-load/performance profiling. Destructive tests use synthetic/disposable environments. Record environment and distinguish measurements, targets, estimates and unverified assumptions.
+
+Early local snapshot (2026-12-05): the disposable Compose stack ran in a local ARM64 development environment with a 10-vCPU, 8-GiB Docker VM, not Ubuntu. One `docker stats --no-stream` sample after a workflow/schedule smoke test reported Core 3.953 MiB, Runner 3.215 MiB, PostgreSQL 41.85 MiB; aggregate 49.018 MiB and sampled CPU Core 0.14%, Runner 0%, PostgreSQL 2.25%. This is a point-in-time development observation only; it includes synthetic schedule data, excludes the Docker VM/daemon, is not a controlled benchmark, and does not validate a 2 GiB shared host or co-located application impact.

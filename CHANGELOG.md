@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes are recorded here. The project has not made a release.
+
+## Unreleased
+
+- Initialized the Intervalis monorepo with product, technical, and design specifications.
+- Added an initial Go Core/Runner execution slice with PostgreSQL persistence, claim leases, fencing, and constrained Python OCI execution.
+- Added a Svelte/TypeScript operations UI for manual runs and run inspection.
+- Added Compose deployment profiles for standalone or external PostgreSQL configurations.
+- Added immutable workflow execution, transactional DAG progression, and a schedule API/UI for cron, interval, and one-time runs.
+- Added catch-up summary coalescing, schedule fairness, and timezone database embedding in Core.
+- Added conservative host/cgroup/PSI admission, a Core-serialized aggregate execution cap, Docker log persistence suppression, and orphan-container ownership reconciliation.
+- Changed expired execution leases to `unknown` instead of automatic replay; explicit retry and operator reconciliation UI remain future work.
+- Added PostgreSQL race, lease, schedule recovery, and large-backlog integration coverage; constrained shared-host validation remains outstanding.

@@ -1,0 +1,238 @@
+package resource
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestObserveReadsHostAndCgroupV2Capacity(t *testing.T) {
+	paths := fixtureTree(t)
+	snapshot, err := Observe(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.HostMemoryTotalBytes != 8*1024*MiB || snapshot.HostMemoryAvailableBytes != 6*1024*MiB {
+		t.Fatalf("unexpected host memory metrics: %+v", snapshot)
+	}
+	if snapshot.CgroupMemoryCurrentBytes != 256*MiB || snapshot.CgroupMemoryMaxBytes != 1024*MiB || snapshot.CgroupMemoryHighBytes != 800*MiB {
+		t.Fatalf("unexpected cgroup memory metrics: %+v", snapshot)
+	}
+	// memory.high - current is lower than both host MemAvailable and memory.max.
+	if snapshot.EffectiveMemoryFreeBytes != 544*MiB {
+		t.Fatalf("effective memory free = %d, want %d", snapshot.EffectiveMemoryFreeBytes, 544*MiB)
+	}
+	if snapshot.HostCPUCores != 4 || snapshot.CgroupCPUQuota != 1.5 || snapshot.CgroupCPUSetCores != 2 || snapshot.EffectiveCPUCores != 1.5 {
+		t.Fatalf("unexpected CPU metrics: %+v", snapshot)
+	}
+	if snapshot.HostLoadAverage1 != 0.25 || snapshot.HostLoadPerCPU != 0.0625 {
+		t.Fatalf("unexpected load metrics: %+v", snapshot)
+	}
+	if !snapshot.HostPressure.Memory.Available || snapshot.HostPressure.Memory.Some.Avg10 != 1.25 || snapshot.HostPressure.CPU.Some.Avg10 != 3.5 || snapshot.HostPressure.IO.Some.Avg10 != 0.5 {
+		t.Fatalf("unexpected host PSI metrics: %+v", snapshot.HostPressure)
+	}
+}
+
+func TestObserveHostDoesNotTreatRunnerCgroupAsTaskCapacity(t *testing.T) {
+	paths := fixtureTree(t)
+	snapshot, err := ObserveHost(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.EffectiveMemoryFreeBytes != 5*1024*MiB {
+		t.Fatalf("host admission did not apply the visible common-ancestor memory high limit: %+v", snapshot)
+	}
+	if snapshot.EffectiveCPUCores != snapshot.HostCPUCores || snapshot.EffectiveCPUCores != 4 {
+		t.Fatalf("host admission CPU was incorrectly constrained by the Runner cgroup: %+v", snapshot)
+	}
+	if snapshot.CgroupMemoryCurrentBytes != 1024*MiB || snapshot.CgroupMemoryMaxBytes != 7*1024*MiB || snapshot.CgroupMemoryHighBytes != 6*1024*MiB {
+		t.Fatalf("host admission did not use common ancestor cgroup metrics: %+v", snapshot)
+	}
+	if snapshot.CgroupCPUQuota != 0 || snapshot.CgroupCPUSetCores != 4 {
+		t.Fatalf("host admission unexpectedly used Runner leaf cgroup limits: %+v", snapshot)
+	}
+}
+
+func TestObserveHostFailsClosedForPrivateCgroupNamespace(t *testing.T) {
+	paths := fixtureTree(t)
+	writeFixture(t, filepath.Join(paths.ProcRoot, "self", "cgroup"), "0::/\n")
+	if _, err := ObserveHost(paths); err == nil {
+		t.Fatal("expected private cgroup namespace to make host admission unavailable")
+	}
+}
+
+func TestObserveIgnoresSwapAndFailsClosedWhenEssentialMetricsMissing(t *testing.T) {
+	paths := fixtureTree(t)
+	writeFixture(t, filepath.Join(paths.ProcRoot, "meminfo"), "MemTotal: 2097152 kB\nMemAvailable: 65536 kB\nSwapTotal: 8388608 kB\nSwapFree: 8388608 kB\n")
+	snapshot, err := Observe(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.HostMemoryAvailableBytes != 64*MiB {
+		t.Fatalf("swap was counted as available memory: %d", snapshot.HostMemoryAvailableBytes)
+	}
+	writeFixture(t, filepath.Join(paths.ProcRoot, "self", "cgroup"), "1:name=systemd:/\n")
+	if _, err := Observe(paths); err == nil {
+		t.Fatal("expected non-unified cgroup hierarchy to be unavailable")
+	}
+}
+
+func TestObserveRejectsCgroupPathEscape(t *testing.T) {
+	paths := fixtureTree(t)
+	writeFixture(t, filepath.Join(paths.ProcRoot, "self", "cgroup"), "0::/../../outside\n")
+	if _, err := Observe(paths); err == nil {
+		t.Fatal("expected cgroup path traversal rejection")
+	}
+}
+
+func TestDecideAdmitsOnlyWhenCapacityHeadroomAndPSIAllow(t *testing.T) {
+	policy := testPolicy()
+	snapshot := testSnapshot()
+	request := policy.DefaultRequest()
+	decision := Decide(snapshot, request, Reservations{}, policy)
+	if !decision.Admitted || decision.Reason != Admitted {
+		t.Fatalf("expected admission, got %+v", decision)
+	}
+
+	snapshot.EffectiveMemoryFreeBytes = policy.MemoryHeadroomBytes + request.MemoryLimitBytes - 1
+	decision = Decide(snapshot, request, Reservations{}, policy)
+	if decision.Admitted || decision.Reason != WaitMemoryHeadroom {
+		t.Fatalf("expected memory headroom wait, got %+v", decision)
+	}
+
+	snapshot = testSnapshot()
+	snapshot.HostPressure.CPU.Some.Avg10 = policy.MaxCPUPSISomeAvg10 + 0.1
+	decision = Decide(snapshot, request, Reservations{}, policy)
+	if decision.Admitted || decision.Reason != WaitCPUPressure {
+		t.Fatalf("expected CPU PSI wait, got %+v", decision)
+	}
+
+	snapshot = testSnapshot()
+	snapshot.HostPressure.Memory.Available = false
+	decision = Decide(snapshot, request, Reservations{}, policy)
+	if decision.Admitted || decision.Reason != WaitPressureMetricsMissing {
+		t.Fatalf("expected missing pressure metrics wait, got %+v", decision)
+	}
+}
+
+func TestDecideEnforcesPerAttemptAndAggregateLimits(t *testing.T) {
+	policy := testPolicy()
+	snapshot := testSnapshot()
+	request := policy.DefaultRequest()
+	request.MemoryLimitBytes = policy.MaxAttemptMemoryBytes + 1
+	if got := Decide(snapshot, request, Reservations{}, policy).Reason; got != WaitRequestOverLimit {
+		t.Fatalf("per-attempt limit reason = %q", got)
+	}
+
+	request = policy.DefaultRequest()
+	res := Reservations{ActiveTasks: 1, MemoryLimitBytes: 128 * MiB, MemoryUsageBytes: 64 * MiB, CPUQuotaCores: 0.1}
+	if got := Decide(snapshot, request, res, policy).Reason; got != WaitConcurrency {
+		t.Fatalf("concurrency reason = %q", got)
+	}
+
+	policy.MaxConcurrentTasks = 2
+	if got := Decide(snapshot, request, res, policy).Reason; got != WaitAggregateMemory {
+		t.Fatalf("aggregate memory reason = %q", got)
+	}
+	policy.MaxAggregateMemoryBytes = 512 * MiB
+	if got := Decide(snapshot, request, res, policy).Reason; got != WaitAggregateCPU {
+		t.Fatalf("aggregate CPU reason = %q", got)
+	}
+}
+
+func TestDecideFailsClosedOnMissingCapacity(t *testing.T) {
+	policy := testPolicy()
+	decision := Decide(Snapshot{}, policy.DefaultRequest(), Reservations{}, policy)
+	if decision.Admitted || decision.Reason != WaitMetricsUnavailable {
+		t.Fatalf("expected missing capacity wait, got %+v", decision)
+	}
+}
+
+func TestDefaultPolicyFailsClosedWhenHostIOPressureIsMissing(t *testing.T) {
+	policy := DefaultPolicy()
+	snapshot := testSnapshot()
+	snapshot.HostPressure.IO.Available = false
+	decision := Decide(snapshot, policy.DefaultRequest(), Reservations{}, policy)
+	if decision.Admitted || decision.Reason != WaitPressureMetricsMissing {
+		t.Fatalf("missing host I/O pressure should defer admission, got %+v", decision)
+	}
+}
+
+func testPolicy() Policy {
+	p := Policy{
+		MemoryHeadroomBytes:       512 * MiB,
+		DefaultAttemptMemoryBytes: 64 * MiB,
+		DefaultAttemptCPUCores:    0.1,
+		MaxAttemptMemoryBytes:     128 * MiB,
+		MaxAttemptCPUCores:        0.25,
+		MaxAggregateMemoryBytes:   128 * MiB,
+		MaxAggregateCPUCores:      0.1,
+		MaxConcurrentTasks:        1,
+		MaxHostLoadPerCPU:         0.7,
+		MaxMemoryPSISomeAvg10:     2,
+		MaxMemoryPSIFullAvg10:     0.5,
+		MaxCPUPSISomeAvg10:        10,
+		MaxIOPSISomeAvg10:         2,
+		RequireHostMemoryPressure: true,
+		RequireHostCPUPressure:    true,
+	}
+	return p
+}
+
+func testSnapshot() Snapshot {
+	s := Snapshot{
+		HostMemoryTotalBytes:     8 * 1024 * MiB,
+		HostMemoryAvailableBytes: 4 * 1024 * MiB,
+		CgroupMemoryCurrentBytes: 4 * 1024 * MiB,
+		CgroupMemoryMaxBytes:     8 * 1024 * MiB,
+		EffectiveMemoryFreeBytes: 4 * 1024 * MiB,
+		HostCPUCores:             8,
+		CgroupCPUQuota:           2,
+		CgroupCPUSetCores:        2,
+		EffectiveCPUCores:        2,
+		HostLoadAverage1:         0.2,
+		HostLoadPerCPU:           0.1,
+		HostPressure: PressureSet{
+			Memory: Pressure{Available: true, Some: PressureAverage{Avg10: 0.1}, Full: PressureAverage{Avg10: 0.1}},
+			CPU:    Pressure{Available: true, Some: PressureAverage{Avg10: 0.1}},
+			IO:     Pressure{Available: true, Some: PressureAverage{Avg10: 0.1}},
+		},
+	}
+	return s
+}
+
+func fixtureTree(t *testing.T) Paths {
+	t.Helper()
+	root := t.TempDir()
+	proc := filepath.Join(root, "proc")
+	cgroup := filepath.Join(root, "sys", "fs", "cgroup")
+	leaf := filepath.Join(cgroup, "intervalis")
+	writeFixture(t, filepath.Join(cgroup, "memory.current"), "1073741824\n")
+	writeFixture(t, filepath.Join(cgroup, "memory.max"), "7516192768\n")
+	writeFixture(t, filepath.Join(cgroup, "memory.high"), "6442450944\n")
+	writeFixture(t, filepath.Join(cgroup, "cpu.max"), "max 100000\n")
+	writeFixture(t, filepath.Join(cgroup, "cpuset.cpus.effective"), "0-3\n")
+	writeFixture(t, filepath.Join(proc, "meminfo"), "MemTotal: 8388608 kB\nMemAvailable: 6291456 kB\nSwapTotal: 8388608 kB\nSwapFree: 8388608 kB\n")
+	writeFixture(t, filepath.Join(proc, "self", "cgroup"), "0::/intervalis\n")
+	writeFixture(t, filepath.Join(proc, "stat"), "cpu 1 2 3 4 5 6 7 8 0 0\ncpu0 1 2 3 4 5 6 7 8 0 0\ncpu1 1 2 3 4 5 6 7 8 0 0\ncpu2 1 2 3 4 5 6 7 8 0 0\ncpu3 1 2 3 4 5 6 7 8 0 0\n")
+	writeFixture(t, filepath.Join(proc, "loadavg"), "0.25 0.50 0.75 1/42 123")
+	writeFixture(t, filepath.Join(leaf, "memory.current"), "268435456\n")
+	writeFixture(t, filepath.Join(leaf, "memory.max"), "1073741824\n")
+	writeFixture(t, filepath.Join(leaf, "memory.high"), "838860800\n")
+	writeFixture(t, filepath.Join(leaf, "cpu.max"), "150000 100000\n")
+	writeFixture(t, filepath.Join(leaf, "cpuset.cpus.effective"), "0-1\n")
+	writeFixture(t, filepath.Join(proc, "pressure", "memory"), "some avg10=1.25 avg60=2.00 avg300=3.00 total=100\nfull avg10=0.25 avg60=0.50 avg300=0.75 total=20\n")
+	writeFixture(t, filepath.Join(proc, "pressure", "cpu"), "some avg10=3.5 avg60=4.5 avg300=5.5 total=100\n")
+	writeFixture(t, filepath.Join(proc, "pressure", "io"), "some avg10=0.5 avg60=1.5 avg300=2.5 total=100\nfull avg10=0.1 avg60=0.2 avg300=0.3 total=10\n")
+	return Paths{ProcRoot: proc, CgroupRoot: cgroup}
+}
+
+func writeFixture(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

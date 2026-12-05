@@ -1,0 +1,431 @@
+package httpapi
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/config"
+	"github.com/intervalis/intervalis/internal/store"
+)
+
+type Server struct {
+	Store  *store.Store
+	Config config.Config
+}
+
+type createRequest struct {
+	Image          string `json:"image"`
+	Script         string `json:"script"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+}
+type completionRequest struct {
+	RunnerID     string `json:"runner_id"`
+	FencingToken int64  `json:"fencing_token"`
+	State        string `json:"state"`
+	ExitCode     *int   `json:"exit_code"`
+	Logs         string `json:"logs"`
+	Error        string `json:"error"`
+}
+type heartbeatRequest struct {
+	RunnerID     string `json:"runner_id"`
+	FencingToken int64  `json:"fencing_token"`
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.health)
+	mux.Handle("POST /api/v1/runs", s.public(http.HandlerFunc(s.createRun)))
+	mux.Handle("GET /api/v1/runtime-images", s.public(http.HandlerFunc(s.runtimeImages)))
+	mux.Handle("GET /api/v1/runs", s.public(http.HandlerFunc(s.listRuns)))
+	mux.Handle("GET /api/v1/runs/{id}", s.public(http.HandlerFunc(s.getRun)))
+	RegisterWorkflowRoutes(mux, s)
+	RegisterWorkflowRunRoutes(mux, s)
+	RegisterScheduleRoutes(mux, s)
+	mux.Handle("POST /internal/v1/claim", s.runner(http.HandlerFunc(s.claim)))
+	mux.Handle("GET /internal/v1/status", s.runner(http.HandlerFunc(s.runnerStatus)))
+	mux.Handle("POST /internal/v1/attempts/{id}/heartbeat", s.runner(http.HandlerFunc(s.heartbeat)))
+	mux.Handle("POST /internal/v1/attempts/{id}/ownership", s.runner(http.HandlerFunc(s.ownership)))
+	mux.Handle("POST /internal/v1/attempts/{id}/complete", s.runner(http.HandlerFunc(s.complete)))
+	if s.Config.UIDir != "" {
+		files := http.FileServer(http.Dir(s.Config.UIDir))
+		mux.Handle("GET /", spaFiles(s.Config.UIDir, files))
+	}
+	return requestLimits(mux)
+}
+
+func spaFiles(dir string, files http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/internal/") {
+			http.NotFound(w, r)
+			return
+		}
+		clean := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
+		if clean != "." {
+			if info, err := os.Stat(filepath.Join(dir, clean)); err == nil && !info.IsDir() {
+				files.ServeHTTP(w, r)
+				return
+			}
+		}
+		http.ServeFile(w, r, filepath.Join(dir, "index.html"))
+	})
+}
+
+func requestLimits(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > 256*1024 {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) public(next http.Handler) http.Handler { return bearer(s.Config.PublicToken, next) }
+func (s *Server) runner(next http.Handler) http.Handler { return bearer(s.Config.RunnerToken, next) }
+func bearer(token string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if len(got) != len(token) || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := httpTimeout(r, 2*time.Second)
+	defer cancel()
+	if err := s.Store.Pool.Ping(ctx); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
+	var req createRequest
+	if err := decode(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
+	if req.Image == "" || !allowedImage(s.Config.AllowedImages, req.Image) {
+		writeError(w, http.StatusBadRequest, "image is not in the administrator allowlist")
+		return
+	}
+	if len(req.Script) == 0 || len(req.Script) > 128*1024 {
+		writeError(w, http.StatusBadRequest, "script must be between 1 byte and 128 KiB")
+		return
+	}
+	if req.TimeoutSeconds == 0 {
+		req.TimeoutSeconds = 30
+	}
+	if req.TimeoutSeconds < 1 || req.TimeoutSeconds > 3600 {
+		writeError(w, http.StatusBadRequest, "timeout_seconds must be between 1 and 3600")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	a, err := s.Store.Create(ctx, req.Image, req.Script, req.TimeoutSeconds)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not queue run")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, summary(a))
+}
+
+func (s *Server) runtimeImages(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string][]string{"items": append([]string(nil), s.Config.AllowedImages...)})
+}
+
+func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
+	limit := queryInt(r, "limit", 25)
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	var before *store.Cursor
+	if raw := r.URL.Query().Get("cursor"); raw != "" {
+		var err error
+		before, err = decodeCursor(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+	}
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	items, err := s.Store.List(ctx, limit+1, before)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list runs")
+		return
+	}
+	hasMore := len(items) > limit
+	if hasMore {
+		items = items[:limit]
+	}
+	summaries := make([]runSummary, 0, len(items))
+	for _, a := range items {
+		summaries = append(summaries, summary(a))
+	}
+	var next any
+	if hasMore {
+		encoded, err := encodeCursor(items[len(items)-1])
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not encode cursor")
+			return
+		}
+		next = encoded
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": summaries, "next_cursor": next})
+}
+
+func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid run id")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	a, err := s.Store.Get(ctx, id)
+	if store.IsNoRows(err) {
+		writeError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read run")
+		return
+	}
+	writeJSON(w, http.StatusOK, summary(a))
+}
+
+func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
+	if !s.Config.ExecutionEnabled {
+		w.Header().Set("X-Intervalis-Claim-Reason", "execution_disabled")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	a, err := s.Store.Claim(ctx, s.Config.RunnerID, s.Config.LeaseDuration)
+	if store.IsNoRows(err) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not claim attempt")
+		return
+	}
+	writeJSON(w, http.StatusOK, a)
+}
+
+func (s *Server) runnerStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]bool{"execution_enabled": s.Config.ExecutionEnabled})
+}
+
+func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var req heartbeatRequest
+	if err := decode(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
+	if req.RunnerID != s.Config.RunnerID {
+		writeError(w, http.StatusForbidden, "runner identity mismatch")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	err := s.Store.Heartbeat(ctx, id, req.RunnerID, req.FencingToken, s.Config.LeaseDuration)
+	if errors.Is(err, store.ErrNotOwned) {
+		writeError(w, http.StatusConflict, "attempt ownership lost")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "heartbeat failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) ownership(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var req heartbeatRequest
+	if err := decode(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
+	if req.RunnerID != s.Config.RunnerID {
+		writeError(w, http.StatusForbidden, "runner identity mismatch")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	valid, err := s.Store.OwnsLiveLease(ctx, id, req.RunnerID, req.FencingToken)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "ownership check failed")
+		return
+	}
+	if !valid {
+		writeError(w, http.StatusConflict, "attempt lease is not live")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var req completionRequest
+	if err := decode(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
+	if req.RunnerID != s.Config.RunnerID {
+		writeError(w, http.StatusForbidden, "runner identity mismatch")
+		return
+	}
+	if !store.ValidateTerminal(req.State) {
+		writeError(w, http.StatusBadRequest, "invalid terminal state")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	err := s.Store.Complete(ctx, id, req.RunnerID, req.FencingToken, req.State, req.ExitCode, req.Logs, req.Error, s.Config.MaxLogBytes)
+	if errors.Is(err, store.ErrNotOwned) {
+		writeError(w, http.StatusConflict, "attempt ownership lost")
+		return
+	}
+	if store.IsNoRows(err) {
+		writeError(w, http.StatusNotFound, "attempt not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "completion failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func pathID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid attempt id")
+		return uuid.Nil, false
+	}
+	return id, true
+}
+func allowedImage(images []string, image string) bool {
+	for _, v := range images {
+		if image == v {
+			return true
+		}
+	}
+	return false
+}
+
+type runSummary struct {
+	ID            string     `json:"id"`
+	State         string     `json:"state"`
+	Image         string     `json:"image"`
+	CreatedAt     time.Time  `json:"created_at"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+	ExitCode      *int       `json:"exit_code,omitempty"`
+	Logs          string     `json:"logs"`
+	Error         string     `json:"error,omitempty"`
+	AttemptNumber int        `json:"attempt_number"`
+}
+
+func summary(a store.Attempt) runSummary {
+	return runSummary{a.ID.String(), a.State, a.Image, a.CreatedAt, a.StartedAt, a.FinishedAt, a.ExitCode, a.Logs, a.Error, a.AttemptNumber}
+}
+func queryInt(r *http.Request, key string, fallback int) int {
+	n, err := strconv.Atoi(r.URL.Query().Get(key))
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+type cursorPayload struct {
+	CreatedAt time.Time `json:"created_at"`
+	ID        string    `json:"id"`
+}
+
+func encodeCursor(a store.Attempt) (string, error) {
+	b, err := json.Marshal(cursorPayload{CreatedAt: a.CreatedAt, ID: a.ID.String()})
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+func decodeCursor(raw string) (*store.Cursor, error) {
+	if len(raw) > 512 {
+		return nil, errors.New("cursor too long")
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, err
+	}
+	var p cursorPayload
+	d := json.NewDecoder(strings.NewReader(string(b)))
+	d.DisallowUnknownFields()
+	if err = d.Decode(&p); err != nil {
+		return nil, err
+	}
+	if err = d.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, errors.New("invalid trailing cursor data")
+	}
+	id, err := uuid.Parse(p.ID)
+	if err != nil || p.CreatedAt.IsZero() {
+		return nil, errors.New("invalid cursor values")
+	}
+	return &store.Cursor{CreatedAt: p.CreatedAt, ID: id}, nil
+}
+func decode(r *http.Request, v any) error {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	if err := d.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("multiple JSON values")
+	}
+	return nil
+}
+func httpTimeout(r *http.Request, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(r.Context(), d)
+}
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

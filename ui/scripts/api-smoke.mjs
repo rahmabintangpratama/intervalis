@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { transform } from 'esbuild';
+
+const source = await readFile(new URL('../src/lib/api.ts', import.meta.url), 'utf8');
+const { code } = await transform(source, { loader: 'ts', format: 'esm', target: 'es2022' });
+const moduleUrl = `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`;
+const { IntervalisApi, ApiError } = await import(moduleUrl);
+
+const requests = [];
+globalThis.fetch = async (url, init = {}) => {
+  requests.push({ url: String(url), init });
+  if (String(url).endsWith('/workflow-versions/version-17/runs')) {
+    return Response.json({ id: 'run-31', workflow_version_id: 'version-17', state: 'queued', tasks: [] }, { status: 202 });
+  }
+  if (String(url).endsWith('/workflow-runs/run-31')) {
+    return Response.json({ id: 'run-31', state: 'running', tasks: [{ id: 'task-1', state: 'running' }] });
+  }
+  if (String(url).endsWith('/workflows/workflow-8/publish')) {
+    return Response.json({ error: 'workflow validation failed', issues: [{ task_id: 'task-1', field: 'script_version_id', message: 'Version is not published' }] }, { status: 422 });
+  }
+  if (String(url).endsWith('/schedules/schedule-3/occurrences')) {
+    return Response.json({ items: [{ id: 'occurrence-1', schedule_id: 'schedule-3', occurrence_at: '2026-12-05T12:00:00Z', state: 'queued', created_at: '2026-12-05T12:00:00Z' }] });
+  }
+  if (String(url).endsWith('/schedules/schedule-3/enabled')) {
+    return Response.json({ id: 'schedule-3', enabled: JSON.parse(init.body).enabled });
+  }
+  if (String(url) === '/api/v1/schedules' && init.method === 'POST') {
+    return Response.json({ id: 'schedule-3', ...JSON.parse(init.body), enabled: true }, { status: 201 });
+  }
+  if (String(url) === '/api/v1/schedules') {
+    return Response.json({ items: [{ id: 'schedule-3', name: 'Daily export', kind: 'cron', enabled: true }] });
+  }
+  throw new Error(`Unexpected request: ${url}`);
+};
+
+const api = new IntervalisApi('', '/api/v1');
+api.setToken(' operator-secret ');
+
+const created = await api.startWorkflowRun('version-17');
+assert.equal(created.id, 'run-31');
+assert.equal(requests[0].url, '/api/v1/workflow-versions/version-17/runs');
+assert.equal(requests[0].init.method, 'POST');
+assert.equal(requests[0].init.headers.get('Authorization'), 'Bearer operator-secret');
+assert.equal(requests[0].init.headers.get('Content-Type'), 'application/json');
+assert.equal(requests[0].init.credentials, 'same-origin');
+assert.equal(requests[0].init.body, JSON.stringify({ input: {} }));
+
+const detail = await api.getWorkflowRun('run-31');
+assert.equal(detail.state, 'running');
+assert.equal(requests[1].url, '/api/v1/workflow-runs/run-31');
+assert.equal(requests[1].init.method, undefined);
+
+await assert.rejects(api.publishWorkflow('workflow-8'), (error) => {
+  assert.ok(error instanceof ApiError);
+  assert.equal(error.status, 422);
+  assert.equal(error.issues[0].task_id, 'task-1');
+  return true;
+});
+
+const schedules = await api.listSchedules();
+assert.equal(schedules[0].id, 'schedule-3');
+assert.equal(requests[3].url, '/api/v1/schedules');
+
+const scheduleInput = {
+  name: 'Daily export', workflow_version_id: 'workflow-version-4', kind: 'cron',
+  cron_expression: '0 9 * * 1-5', timezone: 'Europe/Paris', starts_at: '2026-12-05T08:55:00.000Z',
+  misfire_policy: 'catch_up', misfire_grace_seconds: 60, catchup_limit: 3,
+  overlap_policy: 'forbid', max_concurrent: 1
+};
+await api.createSchedule(scheduleInput);
+assert.equal(requests[4].init.method, 'POST');
+assert.deepEqual(JSON.parse(requests[4].init.body), scheduleInput);
+
+const occurrences = await api.listScheduleOccurrences('schedule-3');
+assert.equal(occurrences[0].state, 'queued');
+assert.equal(requests[5].url, '/api/v1/schedules/schedule-3/occurrences');
+
+const updatedSchedule = await api.setScheduleEnabled('schedule-3', false);
+assert.equal(updatedSchedule.enabled, false);
+assert.equal(requests[6].init.method, 'POST');
+assert.equal(requests[6].init.body, JSON.stringify({ enabled: false }));
+
+console.log('API adapter smoke passed: workflow runs, schedule create/list/occurrences/enabled routes, auth header, and validation issue handling.');

@@ -1,0 +1,36 @@
+[Unit]
+Description=Intervalis task runner
+After=network-online.target docker.service intervalis-core.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=intervalis
+Group=intervalis
+SupplementaryGroups=docker
+EnvironmentFile=/etc/intervalis/runner.env
+ExecStart=/usr/local/bin/intervalis-runner
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+LimitNOFILE=4096
+CPUWeight=10
+MemoryMax=128M
+MemorySwapMax=0
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,84 @@
+services:
+  core:
+    build:
+      context: .
+      target: core
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgres://intervalis:${INTERVALIS_DB_PASSWORD:-change-this-password}@postgres:5432/intervalis?sslmode=disable}
+      INTERVALIS_API_TOKEN: ${INTERVALIS_API_TOKEN:?Set INTERVALIS_API_TOKEN in .env}
+      INTERVALIS_RUNNER_TOKEN: ${INTERVALIS_RUNNER_TOKEN:?Set INTERVALIS_RUNNER_TOKEN in .env}
+      INTERVALIS_ALLOWED_IMAGES: ${INTERVALIS_ALLOWED_IMAGES:?Set INTERVALIS_ALLOWED_IMAGES to digest-pinned image references}
+      DEV_ALLOW_MUTABLE_IMAGES: ${DEV_ALLOW_MUTABLE_IMAGES:-false}
+      RUNNER_ID: ${RUNNER_ID:-runner-local}
+      INTERVALIS_EXECUTION_ENABLED: ${INTERVALIS_EXECUTION_ENABLED:-false}
+      CORE_LISTEN_ADDR: :8080
+      UI_DIR: /app/ui
+    ports:
+      - "${INTERVALIS_BIND:-127.0.0.1}:8080:8080"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  runner:
+    build:
+      context: .
+      target: runner
+    restart: unless-stopped
+    environment:
+      CORE_URL: http://core:8080
+      INTERVALIS_RUNNER_TOKEN: ${INTERVALIS_RUNNER_TOKEN:?Set INTERVALIS_RUNNER_TOKEN in .env}
+      RUNNER_ID: ${RUNNER_ID:-runner-local}
+    depends_on:
+      - core
+    # Admission requires host-visible cgroup v2 ancestry to account for the
+    # shared host. This does not prove protection from unrelated host workloads.
+    cgroup: host
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  postgres:
+    image: postgres:17-alpine
+    profiles: [standalone]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      INTERVALIS_DB_PASSWORD: ${INTERVALIS_DB_PASSWORD:?Set INTERVALIS_DB_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./deployments/postgres-init.sh:/docker-entrypoint-initdb.d/001-intervalis.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U intervalis -d intervalis"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  postgres_data:

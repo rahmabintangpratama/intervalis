@@ -1,0 +1,394 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { ApiError, IntervalisApi, type RunRecord } from './lib/api';
+  import { elapsed, logText, stateLabel, timeLabel } from './lib/format';
+  import Definitions from './Definitions.svelte';
+  import Schedules from './Schedules.svelte';
+
+  const api = new IntervalisApi();
+  let path = window.location.pathname.replace(/\/$/, '') || '/runs';
+  let token = '';
+  let authRevision = 0;
+  let tokenDraft = '';
+  let isDark = false;
+  let runs: RunRecord[] = [];
+  let nextRunCursor: string | null = null;
+  let loadingMore = false;
+  let allowedImages: string[] = [];
+  let runtimeError = '';
+  let coreReachable: boolean | null = null;
+  let selectedRun: RunRecord | null = null;
+  let loading = false;
+  let listError = '';
+  let detailError = '';
+  let saving = false;
+  let createError = '';
+  let showTokenDialog = false;
+  let mobileMenuOpen = false;
+  let copied = '';
+  let tokenInput: HTMLInputElement;
+  let focusBeforeDialog: HTMLElement | null = null;
+  let script = 'print("Intervalis task started")\n';
+  let image = '';
+  let timeoutSeconds = 300;
+  let refreshTimer: ReturnType<typeof setInterval> | undefined;
+  let healthTimer: ReturnType<typeof setInterval> | undefined;
+
+  $: runId = path.startsWith('/runs/') && path !== '/runs/new' ? decodeURIComponent(path.slice(6)) : '';
+  $: activeView = path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
+  $: title = path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
+  $: if (showTokenDialog && tokenInput) {
+    const input = tokenInput;
+    requestAnimationFrame(() => input.focus());
+  }
+
+  onMount(() => {
+    isDark = localStorage.getItem('intervalis-theme') === 'dark';
+    applyTheme();
+    const onPopState = () => { path = window.location.pathname.replace(/\/$/, '') || '/runs'; void loadCurrentRoute(); };
+    window.addEventListener('popstate', onPopState);
+    void refreshHealth();
+    healthTimer = setInterval(() => void refreshHealth(), 15000);
+    void loadCurrentRoute();
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      if (refreshTimer) clearInterval(refreshTimer);
+      if (healthTimer) clearInterval(healthTimer);
+    };
+  });
+
+  async function refreshHealth() {
+    try { await api.checkHealth(); coreReachable = true; }
+    catch { coreReachable = false; }
+  }
+
+  async function loadCurrentRoute() {
+    if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = undefined; }
+    listError = '';
+    detailError = '';
+    const current = window.location.pathname.replace(/\/$/, '') || '/runs';
+    path = current;
+    if (current.startsWith('/runs/') && current !== '/runs/new') await loadRun(decodeURIComponent(current.slice(6)));
+    else if (current === '/runs') await refreshRuns();
+    else selectedRun = null;
+  }
+
+  function applyTheme() {
+    document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+    localStorage.setItem('intervalis-theme', isDark ? 'dark' : 'light');
+  }
+
+  function toggleTheme() { isDark = !isDark; applyTheme(); }
+  function openTokenDialog() {
+    focusBeforeDialog = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    tokenDraft = '';
+    showTokenDialog = true;
+  }
+  function closeTokenDialog() {
+    showTokenDialog = false;
+    requestAnimationFrame(() => focusBeforeDialog?.focus());
+  }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (!showTokenDialog) return;
+    if (event.key === 'Escape') { closeTokenDialog(); return; }
+    if (event.key !== 'Tab') return;
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const focusable = dialog ? Array.from(dialog.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), a[href]')) : [];
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  }
+
+  function navigate(next: string) {
+    if (next !== path) history.pushState({}, '', next);
+    path = next;
+    mobileMenuOpen = false;
+    listError = '';
+    detailError = '';
+    if (refreshTimer) clearInterval(refreshTimer);
+    if (next === '/runs') void refreshRuns();
+    else if (next.startsWith('/runs/') && next !== '/runs/new') void loadRun(decodeURIComponent(next.slice(6)));
+    else selectedRun = null;
+  }
+
+  function follow(event: MouseEvent, destination: string) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    navigate(destination);
+  }
+
+  async function refreshRuns() {
+    loading = true;
+    listError = '';
+    try {
+      const page = await api.listRuns();
+      runs = page.items;
+      nextRunCursor = page.nextCursor;
+    }
+    catch (error) {
+      listError = errorMessage(error);
+      if (error instanceof ApiError && error.status === 401) openTokenDialog();
+    } finally { loading = false; }
+  }
+
+  async function loadMoreRuns() {
+    if (!nextRunCursor || loadingMore) return;
+    loadingMore = true;
+    try {
+      const page = await api.listRuns(nextRunCursor);
+      const existing = new Set(runs.map((run) => run.id));
+      runs = [...runs, ...page.items.filter((run) => !existing.has(run.id))];
+      nextRunCursor = page.nextCursor;
+    } catch (error) {
+      listError = errorMessage(error);
+    } finally { loadingMore = false; }
+  }
+
+  async function refreshRuntimeImages() {
+    runtimeError = '';
+    try {
+      const result = await api.listRuntimeImages();
+      allowedImages = result.items;
+      if (!allowedImages.includes(image)) image = allowedImages[0] ?? '';
+    } catch (error) {
+      allowedImages = [];
+      runtimeError = errorMessage(error);
+    }
+  }
+
+  async function loadRun(id: string) {
+    selectedRun = null;
+    detailError = '';
+    try {
+      selectedRun = await api.getRun(id);
+      if (['queued', 'starting', 'running', 'cancel_requested'].includes(selectedRun.state)) {
+        refreshTimer = setInterval(async () => {
+          try {
+            const updated = await api.getRun(id);
+            selectedRun = updated;
+            if (!['queued', 'starting', 'running', 'cancel_requested'].includes(updated.state) && refreshTimer) {
+              clearInterval(refreshTimer);
+              refreshTimer = undefined;
+            }
+          } catch (error) { detailError = errorMessage(error); }
+        }, 2000);
+      }
+    } catch (error) {
+      detailError = errorMessage(error);
+      if (error instanceof ApiError && error.status === 401) openTokenDialog();
+    }
+  }
+
+  function errorMessage(error: unknown) { return error instanceof Error ? error.message : 'An unexpected error occurred.'; }
+  function runEnd(run: RunRecord) { return run.finished_at ?? run.completed_at; }
+
+  async function createRun(event: SubmitEvent) {
+    event.preventDefault();
+    createError = '';
+    if (!script.trim()) { createError = 'Script source is required.'; return; }
+    if (!image || !allowedImages.includes(image)) { createError = 'Choose an approved runtime image.'; return; }
+    if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 3600) {
+      createError = 'Timeout must be between 1 and 3600 seconds.';
+      return;
+    }
+    saving = true;
+    try {
+      const result = await api.createRun({ image, script, timeout_seconds: timeoutSeconds });
+      navigate('/runs/' + encodeURIComponent(result.id));
+    } catch (error) {
+      createError = errorMessage(error);
+      if (error instanceof ApiError && error.status === 401) openTokenDialog();
+    } finally { saving = false; }
+  }
+
+  async function connect(event: SubmitEvent) {
+    event.preventDefault();
+    api.setToken(tokenDraft);
+    token = tokenDraft.trim();
+    authRevision += 1;
+    tokenDraft = '';
+    closeTokenDialog();
+    await refreshRuntimeImages();
+    await loadCurrentRoute();
+  }
+
+  function disconnect() {
+    api.setToken('');
+    token = '';
+    authRevision += 1;
+    runs = [];
+    selectedRun = null;
+    navigate('/runs');
+  }
+
+  async function copyText(value: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      copied = label;
+    } catch { copied = 'Clipboard unavailable'; }
+    setTimeout(() => copied = '', 1600);
+  }
+</script>
+
+<svelte:head>
+  <title>{title} | Intervalis</title>
+  <meta name="theme-color" content={isDark ? '#141719' : '#f5f6f7'} />
+</svelte:head>
+<svelte:window onkeydown={handleKeydown} />
+
+<div class="app-shell">
+  <aside class="sidebar" aria-label="Main navigation">
+    <a class="brand" href="/runs" onclick={(event) => follow(event, '/runs')} aria-label="Intervalis runs">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Intervalis</span>
+    </a>
+    <div class="workspace-select">
+      <label for="workspace">Workspace</label>
+      <div class="workspace-value">Local instance</div>
+    </div>
+    <nav class="primary-nav">
+      <p class="nav-group-label">Execution</p>
+      <a href="/runs" class:active={activeView === 'runs' || activeView === 'detail'} aria-current={activeView === 'runs' || activeView === 'detail' ? 'page' : undefined} onclick={(event) => follow(event, '/runs')}><span class="nav-indicator" aria-hidden="true"></span>Runs</a>
+      <a href="/runs/new" class:active={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><span class="nav-indicator" aria-hidden="true"></span>New execution</a>
+      <p class="nav-group-label definition-nav-label">Definitions</p>
+      <a href="/workflows" class:active={path.startsWith('/workflows')} aria-current={path.startsWith('/workflows') ? 'page' : undefined} onclick={(event) => follow(event, '/workflows')}><span class="nav-indicator" aria-hidden="true"></span>Workflows</a>
+      <a href="/scripts" class:active={path.startsWith('/scripts')} aria-current={path.startsWith('/scripts') ? 'page' : undefined} onclick={(event) => follow(event, '/scripts')}><span class="nav-indicator" aria-hidden="true"></span>Scripts</a>
+      <a href="/schedules" class:active={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><span class="nav-indicator" aria-hidden="true"></span>Schedules</a>
+    </nav>
+    <div class="sidebar-bottom">
+      <div class="connection-state"><span class:connected={token.length > 0}></span><span>{token ? 'Operator token in memory' : 'Token required'}</span></div>
+      {#if token}<button class="text-button" onclick={disconnect}>Disconnect</button>{/if}
+      <button class="theme-button" onclick={toggleTheme}><span>{isDark ? 'Light theme' : 'Dark theme'}</span><span class="theme-symbol" aria-hidden="true"></span></button>
+    </div>
+  </aside>
+
+  <div class="main-column">
+    <header class="topbar">
+      <div class="breadcrumbs"><span>Local instance</span><span aria-hidden="true">/</span><strong>{title}</strong></div>
+      <div class="top-actions">
+        <span class="system-health"><span class:connected={coreReachable === true}></span>{coreReachable === null ? 'Core status unknown' : coreReachable ? 'Core reachable' : 'Core unavailable'}</span>
+        <button class="button quiet compact" onclick={openTokenDialog}>{token ? 'Access token' : 'Connect'}</button>
+        <button class="icon-button theme-toggle" onclick={toggleTheme} aria-label={isDark ? 'Use light theme' : 'Use dark theme'}><span class="theme-symbol" aria-hidden="true"></span></button>
+      </div>
+      <button class="menu-toggle" aria-label="Open navigation" aria-expanded={mobileMenuOpen} onclick={() => mobileMenuOpen = !mobileMenuOpen}>Menu</button>
+    </header>
+    {#if mobileMenuOpen}
+      <nav class="mobile-menu" aria-label="Mobile navigation">
+        <a href="/runs" onclick={(event) => follow(event, '/runs')}>Runs</a>
+        <a href="/runs/new" onclick={(event) => follow(event, '/runs/new')}>New execution</a>
+        <a href="/workflows" onclick={(event) => follow(event, '/workflows')}>Workflows</a>
+        <a href="/scripts" onclick={(event) => follow(event, '/scripts')}>Scripts</a>
+        <a href="/schedules" onclick={(event) => follow(event, '/schedules')}>Schedules</a>
+        <button onclick={() => { mobileMenuOpen = false; openTokenDialog(); }}>Connect to Core</button>
+        <button onclick={toggleTheme}>{isDark ? 'Use light theme' : 'Use dark theme'}</button>
+      </nav>
+    {/if}
+
+    <main id="main-content" class="page-content">
+      {#if activeView === 'definitions'}
+        <Definitions {api} {path} {navigate} onConnect={openTokenDialog} {authRevision} />
+      {:else if activeView === 'schedules'}
+        <Schedules {api} {path} {navigate} onConnect={openTokenDialog} {authRevision} />
+      {:else if activeView === 'runs'}
+        <div class="page-heading">
+          <div><p class="eyebrow">Execution control</p><h1>Runs</h1><p class="page-description">Inspect submitted task executions and their current state.</p></div>
+          <div class="heading-actions"><button class="button quiet" onclick={refreshRuns} disabled={loading}>Refresh</button><button class="button primary" onclick={() => navigate('/runs/new')}>New execution</button></div>
+        </div>
+        {#if listError}
+          <section class="feedback error-panel" role="alert"><div class="feedback-icon" aria-hidden="true">!</div><div><h2>Runs could not be loaded</h2><p>{listError}</p><p class="hint">Core API: <code>GET /api/v1/runs</code></p></div><button class="button quiet" onclick={refreshRuns}>Try again</button></section>
+        {:else if loading}
+          <div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading runs</span></div>
+        {:else if runs.length === 0}
+          <section class="empty-state"><div class="empty-glyph" aria-hidden="true"><span></span><span></span><span></span></div><div><h2>No executions yet</h2><p>Submit a script to create the first run. The runner executes it in a temporary OCI container.</p></div><button class="button primary" onclick={() => navigate('/runs/new')}>Create an execution</button></section>
+        {:else}
+          <div class="list-meta"><span>{runs.length} {runs.length === 1 ? 'run' : 'runs'}</span><span>Newest first</span></div>
+          <div class="run-table-wrap"><table class="run-table">
+            <thead><tr><th scope="col">Run ID</th><th scope="col">State</th><th scope="col">Runtime image</th><th scope="col">Created</th><th scope="col">Duration</th><th scope="col"><span class="visually-hidden">Open</span></th></tr></thead>
+            <tbody>{#each runs as run (run.id)}
+              <tr>
+                <td data-label="Run ID"><a class="mono run-link" href={'/runs/' + encodeURIComponent(run.id)} onclick={(event) => follow(event, '/runs/' + encodeURIComponent(run.id))}>{run.id}</a></td>
+                <td data-label="State"><span class="state-text" class:success={run.state === 'succeeded'} class:danger={run.state === 'failed'} class:running={['queued','starting','running'].includes(run.state)}><span class="state-dot"></span>{stateLabel(run.state)}</span></td>
+                <td data-label="Runtime image"><span class="mono muted-text">{run.image ?? 'Not recorded'}</span></td>
+                <td data-label="Created">{timeLabel(run.created_at)}</td>
+                <td data-label="Duration">{elapsed(run.started_at, runEnd(run))}</td>
+                <td class="row-action"><a href={'/runs/' + encodeURIComponent(run.id)} aria-label={'Open run ' + run.id} onclick={(event) => follow(event, '/runs/' + encodeURIComponent(run.id))}>Inspect</a></td>
+              </tr>
+            {/each}</tbody>
+          </table></div>
+          {#if nextRunCursor}<div class="load-older"><button class="button quiet" onclick={loadMoreRuns} disabled={loadingMore}>{loadingMore ? 'Loading…' : 'Load older runs'}</button></div>{/if}
+        {/if}
+      {:else if activeView === 'new'}
+        <div class="page-heading"><div><p class="eyebrow">Manual trigger</p><h1>New execution</h1><p class="page-description">Run a script in an isolated container. Resource limits are set by the runner.</p></div><a class="button quiet back-link" href="/runs" onclick={(event) => follow(event, '/runs')}>Back to runs</a></div>
+        <form class="execution-form" onsubmit={createRun}>
+          <div class="form-main">
+            <section class="form-section source-section">
+              <div class="section-title"><div><h2>Script source</h2><p>Use source supported by the selected runtime image.</p></div><span class="file-label">script</span></div>
+              <label class="visually-hidden" for="script-source">Script source code</label>
+              <textarea id="script-source" class="code-editor" bind:value={script} spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-describedby="script-help"></textarea>
+              <p class="field-hint" id="script-help">The source is submitted to Core over the authenticated API.</p>
+            </section>
+            <section class="form-section runtime-section">
+              <div class="section-title"><div><h2>Runtime</h2><p>Use a maintained OCI image. Pin a digest for reproducible execution.</p></div></div>
+              <label for="runtime-image">Approved container image</label><div class="select-wrap"><select id="runtime-image" class="text-input mono" bind:value={image} disabled={!token || allowedImages.length === 0} required>
+                {#if allowedImages.length === 0}<option value="">{token ? 'No approved images available' : 'Connect to load approved images'}</option>{/if}
+                {#each allowedImages as allowedImage}<option value={allowedImage}>{allowedImage}</option>{/each}
+              </select></div>
+              <p class="field-hint">Images are configured by the operator and pinned to verified digests.</p>
+              {#if runtimeError}<p class="form-error" role="alert">{runtimeError}</p>{/if}
+            </section>
+          </div>
+          <aside class="form-inspector">
+            <div class="inspector-heading"><h2>Execution settings</h2></div>
+            <label for="timeout">Timeout</label><div class="input-suffix"><input id="timeout" class="text-input" type="number" min="1" max="3600" step="1" bind:value={timeoutSeconds} required /><span>seconds</span></div>
+            <p class="field-hint">The runner terminates the container when this limit is reached.</p>
+            <div class="policy-note"><span class="policy-mark" aria-hidden="true">i</span><p>CPU and memory are controlled by the active runner policy.</p></div>
+            {#if createError}<p class="form-error" role="alert">{createError}</p>{/if}
+            <button class="button primary submit-button" type="submit" disabled={saving}>{saving ? 'Submitting…' : 'Submit execution'}</button>
+          </aside>
+        </form>
+      {:else}
+        {#if selectedRun}
+          <div class="page-heading detail-heading"><div><p class="eyebrow">Execution <span class="mono">{selectedRun.id}</span></p><h1>Run detail</h1><p class="page-description">Submitted {timeLabel(selectedRun.created_at)}</p></div><div class="heading-actions"><button class="button quiet" onclick={() => copyText(selectedRun!.id, 'Run ID copied')}>Copy run ID</button><button class="button quiet" onclick={() => navigate('/runs')}>All runs</button></div></div>
+          {#if detailError}<div class="inline-error" role="alert">Latest update failed: {detailError}</div>{/if}
+          <section class="detail-summary">
+            <div class="summary-state"><span class="eyebrow">Current state</span><span class="state-text large" class:success={selectedRun.state === 'succeeded'} class:danger={selectedRun.state === 'failed'} class:running={['queued','starting','running'].includes(selectedRun.state)}><span class="state-dot"></span>{stateLabel(selectedRun.state)}</span></div>
+            <div><span class="eyebrow">Runtime image</span><span class="mono value-line">{selectedRun.image ?? 'Not recorded'}</span></div>
+            <div><span class="eyebrow">Duration</span><span class="value-line">{elapsed(selectedRun.started_at, runEnd(selectedRun))}</span></div>
+            <div><span class="eyebrow">Exit code</span><span class="mono value-line">{selectedRun.exit_code == null ? 'Not recorded' : selectedRun.exit_code}</span></div>
+          </section>
+          {#if selectedRun.error}<section class="detail-error"><h2>Execution error</h2><pre>{selectedRun.error}</pre></section>{/if}
+          {#if selectedRun.output !== undefined && selectedRun.output !== null}<section class="detail-error output-panel"><h2>Structured output</h2><pre>{typeof selectedRun.output === 'string' ? selectedRun.output : JSON.stringify(selectedRun.output, null, 2)}</pre></section>{/if}
+          <section class="log-panel">
+            <div class="log-heading"><div><h2>Output</h2><span class="log-caption">Captured from the task container</span></div><button class="button quiet compact" onclick={() => copyText(logText(selectedRun?.logs), 'Output copied')} disabled={!logText(selectedRun?.logs)}>Copy output</button></div>
+            {#if logText(selectedRun.logs)}<pre class="log-content" aria-label="Execution output">{logText(selectedRun.logs)}</pre>
+            {:else if ['queued','starting','running','cancel_requested'].includes(selectedRun.state)}<div class="log-waiting" role="status"><span class="spinner" aria-hidden="true"></span><span>Waiting for task output</span></div>
+            {:else}<div class="log-empty">No output was recorded for this attempt.</div>{/if}
+          </section>
+          {#if copied}<div class="sr-status" role="status">{copied}</div>{/if}
+        {:else if detailError}
+          <section class="feedback error-panel" role="alert"><div class="feedback-icon" aria-hidden="true">!</div><div><h2>Execution could not be loaded</h2><p>{detailError}</p><p class="hint">Core API: <code>GET /api/v1/runs/&#123;id&#125;</code></p></div><button class="button quiet" onclick={() => loadRun(runId)}>Try again</button></section>
+        {:else}<div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading execution</span></div>{/if}
+      {/if}
+    </main>
+  </div>
+
+  <nav class="mobile-tabs" aria-label="Quick navigation">
+    <a href="/runs" class:current={activeView === 'runs' || activeView === 'detail'} aria-current={activeView === 'runs' || activeView === 'detail' ? 'page' : undefined} onclick={(event) => follow(event, '/runs')}><span class="tab-symbol run-symbol" aria-hidden="true"></span><span>Runs</span></a>
+    <a href="/workflows" class:current={path.startsWith('/workflows')} aria-current={path.startsWith('/workflows') ? 'page' : undefined} onclick={(event) => follow(event, '/workflows')}><span class="tab-symbol graph-symbol" aria-hidden="true"></span><span>Workflows</span></a>
+    <a href="/scripts" class:current={path.startsWith('/scripts')} aria-current={path.startsWith('/scripts') ? 'page' : undefined} onclick={(event) => follow(event, '/scripts')}><span class="tab-symbol script-symbol" aria-hidden="true"></span><span>Scripts</span></a>
+    <a href="/schedules" class:current={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><span class="tab-symbol calendar-symbol" aria-hidden="true"></span><span>Schedule</span></a>
+    <a href="/runs/new" class:current={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><span class="tab-symbol plus-symbol" aria-hidden="true"></span><span>New run</span></a>
+  </nav>
+</div>
+
+{#if showTokenDialog}
+  <div class="modal-scrim" role="presentation">
+    <div class="token-dialog" role="dialog" aria-modal="true" aria-labelledby="token-title" aria-describedby="token-description">
+      <div class="dialog-heading"><div><p class="eyebrow">Operator access</p><h2 id="token-title">Connect to Core</h2></div><button class="button quiet compact" onclick={closeTokenDialog}>Close</button></div>
+      <p id="token-description">Enter the API token configured for this instance. It stays in memory for this tab and is sent only to the same-origin Core API.</p>
+      <form onsubmit={connect}><label for="api-token">Bearer token</label><input id="api-token" class="text-input" type="password" bind:this={tokenInput} bind:value={tokenDraft} autocomplete="off" required /><div class="dialog-actions"><button type="button" class="button quiet" onclick={closeTokenDialog}>Cancel</button><button type="submit" class="button primary">Connect</button></div></form>
+    </div>
+  </div>
+{/if}

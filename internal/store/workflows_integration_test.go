@@ -1,0 +1,506 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/workflow"
+)
+
+func TestScriptAndWorkflowVersionLifecyclePostgres(t *testing.T) {
+	databaseURL := os.Getenv("INTERVALIS_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	st, err := Open(ctx, databaseURL, 4)
+	if err != nil {
+		t.Fatalf("open integration database: %v", err)
+	}
+	defer st.Pool.Close()
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("run migrations: %v", err)
+	}
+
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("a", 64)
+	allowedImages := []string{image}
+
+	script, err := st.CreateScript(ctx, ScriptInput{
+		Name:       "integration-script-" + suffix,
+		Runtime:    "python",
+		Image:      image,
+		Source:     "print('version one')",
+		Parameters: json.RawMessage(`{"region":{"type":"string"}}`),
+		Outputs:    json.RawMessage(`{"count":{"type":"integer"}}`),
+	})
+	if err != nil {
+		t.Fatalf("create script: %v", err)
+	}
+	if len(script.Versions) != 1 || script.Versions[0].Version != 1 || script.Versions[0].PublishedAt != nil {
+		t.Fatalf("new script should have one unpublished version 1, got %#v", script.Versions)
+	}
+
+	scriptV1, err := st.PublishScript(ctx, script.ID, allowedImages)
+	if err != nil {
+		t.Fatalf("publish script v1: %v", err)
+	}
+	if scriptV1.PublishedAt == nil || scriptV1.SourceSHA256 == "" {
+		t.Fatalf("published version is missing publication time or source hash: %#v", scriptV1)
+	}
+
+	if _, err := st.Pool.Exec(ctx, `UPDATE script_versions SET source='mutated' WHERE id=$1`, scriptV1.ID); err == nil {
+		t.Fatal("database accepted mutation of a published script version")
+	}
+
+	// A valid graph that points to a draft script must not publish.
+	draftScript, err := st.CreateScript(ctx, ScriptInput{
+		Name:    "integration-draft-reference-" + suffix,
+		Runtime: "python",
+		Image:   image,
+		Source:  "print('draft')",
+	})
+	if err != nil {
+		t.Fatalf("create unpublished reference script: %v", err)
+	}
+
+	workflowRecord, err := st.CreateWorkflow(ctx, WorkflowInput{
+		Name: "integration-workflow-" + suffix,
+		Definition: workflow.Definition{Tasks: []workflow.Task{
+			{ID: "extract", Name: "Extract", ScriptVersionID: draftScript.Versions[0].ID.String()},
+			{ID: "load", Name: "Load", ScriptVersionID: scriptV1.ID.String(), DependsOn: []string{"extract"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("create workflow draft: %v", err)
+	}
+	if _, err := st.PublishWorkflow(ctx, workflowRecord.ID); err == nil {
+		t.Fatal("workflow published while referencing an unpublished script version")
+	} else {
+		var validation *WorkflowValidationError
+		if !isWorkflowValidationError(err, &validation) {
+			t.Fatalf("expected workflow validation error, got %T: %v", err, err)
+		}
+	}
+
+	// Cycle validation is also enforced at publication time and leaves the draft editable.
+	cyclic := workflow.Definition{Tasks: []workflow.Task{
+		{ID: "extract", Name: "Extract", ScriptVersionID: scriptV1.ID.String(), DependsOn: []string{"load"}},
+		{ID: "load", Name: "Load", ScriptVersionID: scriptV1.ID.String(), DependsOn: []string{"extract"}},
+	}}
+	if _, err := st.UpdateWorkflowDraft(ctx, workflowRecord.ID, cyclic); err != nil {
+		t.Fatalf("update draft with cycle for validation: %v", err)
+	}
+	if _, err := st.PublishWorkflow(ctx, workflowRecord.ID); err == nil {
+		t.Fatal("workflow with a dependency cycle was published")
+	} else {
+		var validation *WorkflowValidationError
+		if !isWorkflowValidationError(err, &validation) || len(validation.Issues) == 0 {
+			t.Fatalf("expected cycle validation issue, got %T: %v", err, err)
+		}
+	}
+
+	validDefinition := workflow.Definition{Tasks: []workflow.Task{
+		{ID: "extract", Name: "Extract", ScriptVersionID: scriptV1.ID.String()},
+		{ID: "load", Name: "Load", ScriptVersionID: scriptV1.ID.String(), DependsOn: []string{"extract"}},
+	}}
+	if _, err := st.UpdateWorkflowDraft(ctx, workflowRecord.ID, validDefinition); err != nil {
+		t.Fatalf("update workflow to valid DAG: %v", err)
+	}
+	workflowV1, err := st.PublishWorkflow(ctx, workflowRecord.ID)
+	if err != nil {
+		t.Fatalf("publish valid workflow v1: %v", err)
+	}
+	if workflowV1.PublishedAt == nil || workflowV1.Version != 1 {
+		t.Fatalf("unexpected published workflow version: %#v", workflowV1)
+	}
+	if _, err := st.Pool.Exec(ctx, `UPDATE workflow_versions SET definition='{"tasks":[]}'::jsonb WHERE id=$1`, workflowV1.ID); err == nil {
+		t.Fatal("database accepted mutation of a published workflow version")
+	}
+
+	workflowDraftV2, err := st.CreateWorkflowDraft(ctx, workflowRecord.ID)
+	if err != nil {
+		t.Fatalf("create workflow draft v2: %v", err)
+	}
+	updatedDefinition := workflow.Definition{Tasks: []workflow.Task{
+		{ID: "extract", Name: "Extract source", ScriptVersionID: scriptV1.ID.String()},
+		{ID: "load", Name: "Load", ScriptVersionID: scriptV1.ID.String(), DependsOn: []string{"extract"}},
+	}}
+	if _, err := st.UpdateWorkflowDraft(ctx, workflowRecord.ID, updatedDefinition); err != nil {
+		t.Fatalf("edit workflow draft v2: %v", err)
+	}
+	workflowV2, err := st.PublishWorkflow(ctx, workflowRecord.ID)
+	if err != nil {
+		t.Fatalf("publish workflow v2: %v", err)
+	}
+	if workflowV2.Version != 2 || workflowDraftV2.Version != 2 {
+		t.Fatalf("expected workflow version 2, got draft=%d published=%d", workflowDraftV2.Version, workflowV2.Version)
+	}
+
+	scriptDraftV2, err := st.CreateScriptDraft(ctx, script.ID)
+	if err != nil {
+		t.Fatalf("create script draft v2: %v", err)
+	}
+	if scriptDraftV2.Version != 2 {
+		t.Fatalf("expected script draft version 2, got %d", scriptDraftV2.Version)
+	}
+	if _, err := st.UpdateScriptDraft(ctx, script.ID, ScriptInput{
+		Name:        script.Name,
+		Description: script.Description,
+		Runtime:     "python",
+		Image:       image,
+		Source:      "print('version two')",
+		Parameters:  json.RawMessage(`{"region":{"type":"string"}}`),
+		Outputs:     json.RawMessage(`{"count":{"type":"integer"}}`),
+	}); err != nil {
+		t.Fatalf("edit script draft v2: %v", err)
+	}
+	scriptV2, err := st.PublishScript(ctx, script.ID, allowedImages)
+	if err != nil {
+		t.Fatalf("publish script v2: %v", err)
+	}
+	if scriptV2.Version != 2 || scriptV2.Source != "print('version two')" {
+		t.Fatalf("unexpected script v2: %#v", scriptV2)
+	}
+
+	gotScript, err := st.GetScript(ctx, script.ID)
+	if err != nil {
+		t.Fatalf("get script history: %v", err)
+	}
+	if len(gotScript.Versions) != 2 || gotScript.Versions[1].Source != "print('version one')" || gotScript.Versions[0].Source != "print('version two')" {
+		t.Fatalf("script history was not preserved: %#v", gotScript.Versions)
+	}
+
+	gotWorkflow, err := st.GetWorkflow(ctx, workflowRecord.ID)
+	if err != nil {
+		t.Fatalf("get workflow history: %v", err)
+	}
+	if len(gotWorkflow.Versions) != 2 || gotWorkflow.Versions[0].Definition.Tasks[0].Name != "Extract source" || gotWorkflow.Versions[1].Definition.Tasks[0].Name != "Extract" {
+		t.Fatalf("workflow history was not preserved: %#v", gotWorkflow.Versions)
+	}
+}
+
+func TestWorkflowExecutionAdvancesAtomicallyPostgres(t *testing.T) {
+	st, ctx := openWorkflowIntegrationStore(t)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("b", 64)
+	scriptVersion := createPublishedScript(t, st, ctx, "workflow-exec-script", image)
+
+	workflowRecord, err := st.CreateWorkflow(ctx, WorkflowInput{
+		Name: "workflow-exec-success-" + integrationSuffix(),
+		Definition: workflow.Definition{Tasks: []workflow.Task{
+			{ID: "root-a", Name: "Root A", ScriptVersionID: scriptVersion.ID.String()},
+			{ID: "root-b", Name: "Root B", ScriptVersionID: scriptVersion.ID.String()},
+			{ID: "merge", Name: "Merge", ScriptVersionID: scriptVersion.ID.String(), DependsOn: []string{"root-a", "root-b"}},
+			{ID: "finish", Name: "Finish", ScriptVersionID: scriptVersion.ID.String(), DependsOn: []string{"merge"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("create success workflow: %v", err)
+	}
+	workflowVersion, err := st.PublishWorkflow(ctx, workflowRecord.ID)
+	if err != nil {
+		t.Fatalf("publish success workflow: %v", err)
+	}
+	run, err := st.StartWorkflow(ctx, workflowVersion.ID, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("start workflow: %v", err)
+	}
+	if run.State != "queued" || len(run.Tasks) != 4 || !jsonEqual(run.InputSnapshot, json.RawMessage(`{}`)) {
+		t.Fatalf("unexpected initial workflow run: %#v", run)
+	}
+	for _, task := range run.Tasks {
+		if task.TimeoutSeconds != workflowTaskTimeoutSeconds {
+			t.Fatalf("task timeout = %d, want %d", task.TimeoutSeconds, workflowTaskTimeoutSeconds)
+		}
+	}
+
+	first, err := st.Claim(ctx, "runner-workflow-test", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("claim first root task: %v", err)
+	}
+	second, err := st.Claim(ctx, "runner-workflow-test", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("claim second root task: %v", err)
+	}
+	if first.WorkflowTaskRunID == uuid.Nil || second.WorkflowTaskRunID == uuid.Nil || first.WorkflowTaskRunID == second.WorkflowTaskRunID {
+		t.Fatalf("root tasks did not get distinct task-run identities: %s %s", first.WorkflowTaskRunID, second.WorkflowTaskRunID)
+	}
+	if first.Script != "print('workflow')" || second.Script != "print('workflow')" || first.Image != image || second.Image != image {
+		t.Fatalf("claim did not resolve pinned script-version payload: first=%#v second=%#v", first, second)
+	}
+	if first.TimeoutSeconds != workflowTaskTimeoutSeconds || second.TimeoutSeconds != workflowTaskTimeoutSeconds {
+		t.Fatalf("claim did not apply workflow timeout default: %d, %d", first.TimeoutSeconds, second.TimeoutSeconds)
+	}
+	if err := st.Complete(ctx, first.ID, first.RunnerID, first.FencingToken, "succeeded", intPointer(0), "root a", "", 64*1024); err != nil {
+		t.Fatalf("complete first root task: %v", err)
+	}
+	if _, err := st.Claim(ctx, "runner-workflow-test", 5*time.Minute); !IsNoRows(err) {
+		t.Fatalf("dependent task queued before all prerequisites succeeded; claim error = %v", err)
+	}
+	if err := st.Complete(ctx, second.ID, second.RunnerID, second.FencingToken, "succeeded", intPointer(0), "root b", "", 64*1024); err != nil {
+		t.Fatalf("complete second root task: %v", err)
+	}
+	merge, err := st.Claim(ctx, "runner-workflow-test", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("claim newly-ready merge task: %v", err)
+	}
+	if merge.Script != scriptVersion.Source || merge.WorkflowTaskRunID == uuid.Nil {
+		t.Fatalf("merge task claim did not resolve pinned source: %#v", merge)
+	}
+	if err := st.Complete(ctx, merge.ID, merge.RunnerID, merge.FencingToken, "succeeded", intPointer(0), "merged", "", 64*1024); err != nil {
+		t.Fatalf("complete merge task: %v", err)
+	}
+	finish, err := st.Claim(ctx, "runner-workflow-test", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("claim final task: %v", err)
+	}
+	if err := st.Complete(ctx, finish.ID, finish.RunnerID, finish.FencingToken, "succeeded", intPointer(0), "done", "", 64*1024); err != nil {
+		t.Fatalf("complete final task: %v", err)
+	}
+	// A duplicate completion must not enqueue another dependent attempt or change run state.
+	if err := st.Complete(ctx, finish.ID, finish.RunnerID, finish.FencingToken, "succeeded", intPointer(0), "done", "", 64*1024); err != nil {
+		t.Fatalf("idempotent duplicate completion: %v", err)
+	}
+	completed, err := st.GetWorkflowRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("get completed workflow run: %v", err)
+	}
+	if completed.State != "succeeded" || len(completed.Tasks) != 4 {
+		t.Fatalf("unexpected completed workflow run: %#v", completed)
+	}
+	var attempts int
+	if err := st.Pool.QueryRow(ctx, `SELECT count(*) FROM execution_attempts e JOIN workflow_task_runs t ON t.id=e.workflow_task_run_id WHERE t.workflow_run_id=$1`, run.ID).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 4 {
+		t.Fatalf("workflow run has %d execution rows, want one distinct row per node (4)", attempts)
+	}
+}
+
+func TestWorkflowExecutionFailureSkipsDependentsAndUnknownStaysUnknownPostgres(t *testing.T) {
+	st, ctx := openWorkflowIntegrationStore(t)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("c", 64)
+	scriptVersion := createPublishedScript(t, st, ctx, "workflow-failure-script", image)
+
+	definition := workflow.Definition{Tasks: []workflow.Task{
+		{ID: "root", Name: "Root", ScriptVersionID: scriptVersion.ID.String()},
+		{ID: "child", Name: "Child", ScriptVersionID: scriptVersion.ID.String(), DependsOn: []string{"root"}},
+		{ID: "leaf", Name: "Leaf", ScriptVersionID: scriptVersion.ID.String(), DependsOn: []string{"child"}},
+	}}
+	failedWorkflow, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "workflow-failure-" + integrationSuffix(), Definition: definition})
+	if err != nil {
+		t.Fatalf("create failed workflow: %v", err)
+	}
+	failedVersion, err := st.PublishWorkflow(ctx, failedWorkflow.ID)
+	if err != nil {
+		t.Fatalf("publish failed workflow: %v", err)
+	}
+	failedRun, err := st.StartWorkflow(ctx, failedVersion.ID, nil)
+	if err != nil {
+		t.Fatalf("start failed workflow: %v", err)
+	}
+	root, err := st.Claim(ctx, "runner-workflow-test", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("claim failing root: %v", err)
+	}
+	if err := st.Complete(ctx, root.ID, root.RunnerID, root.FencingToken, "failed", intPointer(1), "failed", "synthetic failure", 64*1024); err != nil {
+		t.Fatalf("complete failing root: %v", err)
+	}
+	failedResult, err := st.GetWorkflowRun(ctx, failedRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failedResult.State != "failed" || workflowTaskState(failedResult.Tasks, "child") != "skipped" || workflowTaskState(failedResult.Tasks, "leaf") != "skipped" {
+		t.Fatalf("failure did not recursively skip downstream tasks: %#v", failedResult)
+	}
+	if _, err := st.Claim(ctx, "runner-workflow-test", 5*time.Minute); !IsNoRows(err) {
+		t.Fatalf("skipped tasks entered the queue; claim error = %v", err)
+	}
+
+	unknownWorkflow, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "workflow-unknown-" + integrationSuffix(), Definition: definition})
+	if err != nil {
+		t.Fatalf("create unknown workflow: %v", err)
+	}
+	unknownVersion, err := st.PublishWorkflow(ctx, unknownWorkflow.ID)
+	if err != nil {
+		t.Fatalf("publish unknown workflow: %v", err)
+	}
+	unknownRun, err := st.StartWorkflow(ctx, unknownVersion.ID, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("start unknown workflow: %v", err)
+	}
+	unknownRoot, err := st.Claim(ctx, "runner-workflow-test", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("claim unknown root: %v", err)
+	}
+	if err := st.Complete(ctx, unknownRoot.ID, unknownRoot.RunnerID, unknownRoot.FencingToken, "unknown", nil, "last observed output", "container termination could not be verified", 64*1024); err != nil {
+		t.Fatalf("complete unknown root: %v", err)
+	}
+	unknownResult, err := st.GetWorkflowRun(ctx, unknownRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unknownResult.State != "unknown" || workflowTaskState(unknownResult.Tasks, "child") != "skipped" || workflowTaskState(unknownResult.Tasks, "leaf") != "skipped" {
+		t.Fatalf("unknown outcome was treated as success or retried: %#v", unknownResult)
+	}
+}
+
+func TestWorkflowParallelPrerequisiteCompletionQueuesJoinPostgres(t *testing.T) {
+	st, ctx := openWorkflowIntegrationStore(t)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("e", 64)
+	scriptVersion := createPublishedScript(t, st, ctx, "workflow-race-script", image)
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "workflow-race-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{
+		{ID: "left", Name: "Left", ScriptVersionID: scriptVersion.ID.String()},
+		{ID: "right", Name: "Right", ScriptVersionID: scriptVersion.ID.String()},
+		{ID: "join", Name: "Join", ScriptVersionID: scriptVersion.ID.String(), DependsOn: []string{"left", "right"}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfv, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.StartWorkflow(ctx, wfv.ID, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	left, err := st.Claim(ctx, "race-runner", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := st.Claim(ctx, "race-runner", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	errCh := make(chan error, 2)
+	for _, attempt := range []Attempt{left, right} {
+		attempt := attempt
+		go func() {
+			<-start
+			errCh <- st.Complete(ctx, attempt.ID, attempt.RunnerID, attempt.FencingToken, "succeeded", intPointer(0), "done", "", 64*1024)
+		}()
+	}
+	close(start)
+	for range 2 {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := st.GetWorkflowRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if workflowTaskState(result.Tasks, "join") != "queued" {
+		t.Fatalf("parallel completions left join in %q", workflowTaskState(result.Tasks, "join"))
+	}
+	var queued int
+	if err := st.Pool.QueryRow(ctx, `SELECT count(*) FROM execution_attempts e JOIN workflow_task_runs t ON t.id=e.workflow_task_run_id WHERE t.workflow_run_id=$1 AND t.task_key='join' AND e.state='queued'`, run.ID).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued != 1 {
+		t.Fatalf("join has %d queued attempts, want exactly one", queued)
+	}
+}
+
+func TestStartWorkflowRejectsUnimplementedInputsPostgres(t *testing.T) {
+	st, ctx := openWorkflowIntegrationStore(t)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("d", 64)
+	scriptVersion := createPublishedScript(t, st, ctx, "workflow-input-script", image)
+	workflowRecord, err := st.CreateWorkflow(ctx, WorkflowInput{
+		Name:       "workflow-input-" + integrationSuffix(),
+		Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "task", Name: "Task", ScriptVersionID: scriptVersion.ID.String(), Inputs: map[string]json.RawMessage{"value": json.RawMessage(`"input"`)}}}},
+	})
+	if err != nil {
+		t.Fatalf("create input workflow: %v", err)
+	}
+	workflowVersion, err := st.PublishWorkflow(ctx, workflowRecord.ID)
+	if err != nil {
+		t.Fatalf("publish input workflow: %v", err)
+	}
+	if _, err := st.StartWorkflow(ctx, workflowVersion.ID, json.RawMessage(`{}`)); err == nil {
+		t.Fatal("workflow with unimplemented task input mapping started")
+	} else {
+		var inputErr *WorkflowRunInputError
+		if !errors.As(err, &inputErr) {
+			t.Fatalf("expected WorkflowRunInputError, got %T: %v", err, err)
+		}
+	}
+	if _, err := st.StartWorkflow(ctx, workflowVersion.ID, json.RawMessage(`{"value":"ignored"}`)); err == nil {
+		t.Fatal("workflow with unimplemented run input started")
+	} else {
+		var inputErr *WorkflowRunInputError
+		if !errors.As(err, &inputErr) {
+			t.Fatalf("expected WorkflowRunInputError, got %T: %v", err, err)
+		}
+	}
+}
+
+func openWorkflowIntegrationStore(t *testing.T) (*Store, context.Context) {
+	t.Helper()
+	databaseURL := os.Getenv("INTERVALIS_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	st, err := Open(ctx, databaseURL, 4)
+	if err != nil {
+		t.Fatalf("open integration database: %v", err)
+	}
+	st.MaxConcurrentTasks = 8
+	t.Cleanup(st.Pool.Close)
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("run migrations: %v", err)
+	}
+	return st, ctx
+}
+
+func createPublishedScript(t *testing.T, st *Store, ctx context.Context, namePrefix, image string) ScriptVersion {
+	t.Helper()
+	script, err := st.CreateScript(ctx, ScriptInput{Name: namePrefix + "-" + integrationSuffix(), Runtime: "python", Image: image, Source: "print('workflow')"})
+	if err != nil {
+		t.Fatalf("create script for workflow execution: %v", err)
+	}
+	version, err := st.PublishScript(ctx, script.ID, []string{image})
+	if err != nil {
+		t.Fatalf("publish script for workflow execution: %v", err)
+	}
+	return version
+}
+
+func integrationSuffix() string { return strings.ReplaceAll(uuid.NewString(), "-", "")[:12] }
+
+func intPointer(value int) *int { return &value }
+
+func jsonEqual(a, b json.RawMessage) bool {
+	var left, right any
+	if json.Unmarshal(a, &left) != nil || json.Unmarshal(b, &right) != nil {
+		return false
+	}
+	return reflect.DeepEqual(left, right)
+}
+
+func workflowTaskState(tasks []WorkflowTaskRun, key string) string {
+	for _, task := range tasks {
+		if task.TaskKey == key {
+			return task.State
+		}
+	}
+	return ""
+}
+
+func isWorkflowValidationError(err error, target **WorkflowValidationError) bool {
+	return errors.As(err, target)
+}

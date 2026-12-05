@@ -1,0 +1,529 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/workflow"
+	"github.com/jackc/pgx/v5"
+)
+
+type ScriptVersion struct {
+	ID           uuid.UUID       `json:"id"`
+	ScriptID     uuid.UUID       `json:"script_id"`
+	Version      int             `json:"version"`
+	Runtime      string          `json:"runtime"`
+	Image        string          `json:"image"`
+	Source       string          `json:"source"`
+	SourceSHA256 string          `json:"source_sha256"`
+	Parameters   json.RawMessage `json:"parameters"`
+	Outputs      json.RawMessage `json:"outputs"`
+	CreatedAt    time.Time       `json:"created_at"`
+	PublishedAt  *time.Time      `json:"published_at,omitempty"`
+}
+
+type Script struct {
+	ID          uuid.UUID       `json:"id"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
+	Versions    []ScriptVersion `json:"versions,omitempty"`
+}
+
+type ScriptInput struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Runtime     string          `json:"runtime"`
+	Image       string          `json:"image"`
+	Source      string          `json:"source"`
+	Parameters  json.RawMessage `json:"parameters"`
+	Outputs     json.RawMessage `json:"outputs"`
+}
+
+type WorkflowVersion struct {
+	ID          uuid.UUID           `json:"id"`
+	WorkflowID  uuid.UUID           `json:"workflow_id"`
+	Version     int                 `json:"version"`
+	Definition  workflow.Definition `json:"definition"`
+	CreatedAt   time.Time           `json:"created_at"`
+	PublishedAt *time.Time          `json:"published_at,omitempty"`
+}
+
+type Workflow struct {
+	ID          uuid.UUID         `json:"id"`
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	CreatedAt   time.Time         `json:"created_at"`
+	UpdatedAt   time.Time         `json:"updated_at"`
+	Versions    []WorkflowVersion `json:"versions,omitempty"`
+}
+
+type WorkflowInput struct {
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	Definition  workflow.Definition `json:"definition"`
+}
+
+type WorkflowValidationError struct{ Issues []workflow.Issue }
+
+func (e *WorkflowValidationError) Error() string { return "workflow definition is invalid" }
+
+func (s *Store) CreateScript(ctx context.Context, input ScriptInput) (Script, error) {
+	input = normalizeScriptInput(input)
+	if err := validateScriptInput(input, true); err != nil {
+		return Script{}, err
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Script{}, err
+	}
+	defer tx.Rollback(ctx)
+	var script Script
+	err = tx.QueryRow(ctx, `INSERT INTO script_definitions(name,description) VALUES($1,$2) RETURNING id,name,description,created_at,updated_at`, strings.TrimSpace(input.Name), strings.TrimSpace(input.Description)).Scan(&script.ID, &script.Name, &script.Description, &script.CreatedAt, &script.UpdatedAt)
+	if err != nil {
+		return Script{}, err
+	}
+	version, err := insertScriptVersion(ctx, tx, script.ID, 1, input)
+	if err != nil {
+		return Script{}, err
+	}
+	script.Versions = []ScriptVersion{version}
+	if err := tx.Commit(ctx); err != nil {
+		return Script{}, err
+	}
+	return script, nil
+}
+
+func (s *Store) ListScripts(ctx context.Context, limit int) ([]Script, error) {
+	if limit < 1 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT d.id,d.name,d.description,d.created_at,d.updated_at
+		FROM script_definitions d ORDER BY d.updated_at DESC,d.id LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Script, 0)
+	for rows.Next() {
+		var v Script
+		if err := rows.Scan(&v.ID, &v.Name, &v.Description, &v.CreatedAt, &v.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *Store) GetScript(ctx context.Context, id uuid.UUID) (Script, error) {
+	var script Script
+	err := s.Pool.QueryRow(ctx, `SELECT id,name,description,created_at,updated_at FROM script_definitions WHERE id=$1`, id).Scan(&script.ID, &script.Name, &script.Description, &script.CreatedAt, &script.UpdatedAt)
+	if err != nil {
+		return Script{}, err
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id,script_id,version,runtime,image,source,source_sha256,parameters,outputs,created_at,published_at
+		FROM script_versions WHERE script_id=$1 ORDER BY version DESC`, id)
+	if err != nil {
+		return Script{}, err
+	}
+	defer rows.Close()
+	script.Versions = make([]ScriptVersion, 0)
+	for rows.Next() {
+		var v ScriptVersion
+		if err := rows.Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt); err != nil {
+			return Script{}, err
+		}
+		script.Versions = append(script.Versions, v)
+	}
+	return script, rows.Err()
+}
+
+func (s *Store) CreateScriptDraft(ctx context.Context, scriptID uuid.UUID) (ScriptVersion, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	defer tx.Rollback(ctx)
+	var base ScriptVersion
+	err = tx.QueryRow(ctx, `SELECT runtime,image,source,parameters,outputs FROM script_versions WHERE script_id=$1 ORDER BY version DESC LIMIT 1 FOR UPDATE`, scriptID).Scan(&base.Runtime, &base.Image, &base.Source, &base.Parameters, &base.Outputs)
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	var version int
+	err = tx.QueryRow(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM script_versions WHERE script_id=$1`, scriptID).Scan(&version)
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	input := ScriptInput{Runtime: base.Runtime, Image: base.Image, Source: base.Source, Parameters: base.Parameters, Outputs: base.Outputs}
+	created, err := insertScriptVersion(ctx, tx, scriptID, version, input)
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE script_definitions SET updated_at=clock_timestamp() WHERE id=$1`, scriptID)
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return ScriptVersion{}, err
+	}
+	return created, nil
+}
+
+func (s *Store) UpdateScriptDraft(ctx context.Context, scriptID uuid.UUID, input ScriptInput) (ScriptVersion, error) {
+	input = normalizeScriptInput(input)
+	if err := validateScriptInput(input, false); err != nil {
+		return ScriptVersion{}, err
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	defer tx.Rollback(ctx)
+	var v ScriptVersion
+	err = tx.QueryRow(ctx, `UPDATE script_versions SET runtime=$2,image=$3,source=$4,source_sha256=$5,parameters=$6,outputs=$7
+		WHERE script_id=$1 AND published_at IS NULL RETURNING id,script_id,version,runtime,image,source,source_sha256,parameters,outputs,created_at,published_at`, scriptID, input.Runtime, input.Image, input.Source, sourceHash(input.Source), input.Parameters, input.Outputs).
+		Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt)
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE script_definitions SET name=COALESCE(NULLIF($2::text,''),name),description=$3,updated_at=clock_timestamp() WHERE id=$1`, scriptID, strings.TrimSpace(input.Name), strings.TrimSpace(input.Description))
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return ScriptVersion{}, err
+	}
+	return v, nil
+}
+
+func (s *Store) PublishScript(ctx context.Context, scriptID uuid.UUID, allowedImages []string) (ScriptVersion, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	defer tx.Rollback(ctx)
+	var v ScriptVersion
+	err = tx.QueryRow(ctx, `SELECT id,script_id,version,runtime,image,source,source_sha256,parameters,outputs,created_at,published_at
+		FROM script_versions WHERE script_id=$1 AND published_at IS NULL FOR UPDATE`, scriptID).Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt)
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	if strings.TrimSpace(v.Source) == "" || strings.TrimSpace(v.Runtime) == "" || strings.TrimSpace(v.Image) == "" {
+		return ScriptVersion{}, errors.New("draft requires runtime, image, and source before publication")
+	}
+	allowed := false
+	for _, image := range allowedImages {
+		if image == v.Image {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return ScriptVersion{}, errors.New("image is not in the administrator allowlist")
+	}
+	err = tx.QueryRow(ctx, `UPDATE script_versions SET published_at=clock_timestamp() WHERE id=$1 RETURNING published_at`, v.ID).Scan(&v.PublishedAt)
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE script_definitions SET updated_at=clock_timestamp() WHERE id=$1`, scriptID)
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return ScriptVersion{}, err
+	}
+	return v, nil
+}
+
+func (s *Store) CreateWorkflow(ctx context.Context, input WorkflowInput) (Workflow, error) {
+	input = normalizeWorkflowInput(input)
+	if err := validateWorkflowMetadata(input); err != nil {
+		return Workflow{}, err
+	}
+	definition := input.Definition
+	if definition.Tasks == nil {
+		definition.Tasks = []workflow.Task{}
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Workflow{}, err
+	}
+	defer tx.Rollback(ctx)
+	var result Workflow
+	err = tx.QueryRow(ctx, `INSERT INTO workflow_definitions(name,description) VALUES($1,$2) RETURNING id,name,description,created_at,updated_at`, strings.TrimSpace(input.Name), strings.TrimSpace(input.Description)).Scan(&result.ID, &result.Name, &result.Description, &result.CreatedAt, &result.UpdatedAt)
+	if err != nil {
+		return Workflow{}, err
+	}
+	v, err := insertWorkflowVersion(ctx, tx, result.ID, 1, definition)
+	if err != nil {
+		return Workflow{}, err
+	}
+	result.Versions = []WorkflowVersion{v}
+	if err = tx.Commit(ctx); err != nil {
+		return Workflow{}, err
+	}
+	return result, nil
+}
+
+func (s *Store) ListWorkflows(ctx context.Context, limit int) ([]Workflow, error) {
+	if limit < 1 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id,name,description,created_at,updated_at FROM workflow_definitions ORDER BY updated_at DESC,id LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Workflow, 0)
+	for rows.Next() {
+		var v Workflow
+		if err := rows.Scan(&v.ID, &v.Name, &v.Description, &v.CreatedAt, &v.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetWorkflow(ctx context.Context, id uuid.UUID) (Workflow, error) {
+	var result Workflow
+	err := s.Pool.QueryRow(ctx, `SELECT id,name,description,created_at,updated_at FROM workflow_definitions WHERE id=$1`, id).Scan(&result.ID, &result.Name, &result.Description, &result.CreatedAt, &result.UpdatedAt)
+	if err != nil {
+		return Workflow{}, err
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id,workflow_id,version,definition,created_at,published_at FROM workflow_versions WHERE workflow_id=$1 ORDER BY version DESC`, id)
+	if err != nil {
+		return Workflow{}, err
+	}
+	defer rows.Close()
+	result.Versions = make([]WorkflowVersion, 0)
+	for rows.Next() {
+		var v WorkflowVersion
+		var raw []byte
+		if err := rows.Scan(&v.ID, &v.WorkflowID, &v.Version, &raw, &v.CreatedAt, &v.PublishedAt); err != nil {
+			return Workflow{}, err
+		}
+		if err := json.Unmarshal(raw, &v.Definition); err != nil {
+			return Workflow{}, err
+		}
+		result.Versions = append(result.Versions, v)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) CreateWorkflowDraft(ctx context.Context, workflowID uuid.UUID) (WorkflowVersion, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	defer tx.Rollback(ctx)
+	var raw []byte
+	err = tx.QueryRow(ctx, `SELECT definition FROM workflow_versions WHERE workflow_id=$1 ORDER BY version DESC LIMIT 1 FOR UPDATE`, workflowID).Scan(&raw)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	var base workflow.Definition
+	if err = json.Unmarshal(raw, &base); err != nil {
+		return WorkflowVersion{}, err
+	}
+	var version int
+	err = tx.QueryRow(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM workflow_versions WHERE workflow_id=$1`, workflowID).Scan(&version)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	v, err := insertWorkflowVersion(ctx, tx, workflowID, version, base)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_definitions SET updated_at=clock_timestamp() WHERE id=$1`, workflowID)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return WorkflowVersion{}, err
+	}
+	return v, nil
+}
+
+func (s *Store) UpdateWorkflowDraft(ctx context.Context, workflowID uuid.UUID, definition workflow.Definition) (WorkflowVersion, error) {
+	if definition.Tasks == nil {
+		definition.Tasks = []workflow.Task{}
+	}
+	if len(definition.Tasks) > workflow.MaxTasks {
+		return WorkflowVersion{}, errors.New("workflow exceeds task limit")
+	}
+	raw, err := json.Marshal(definition)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	if len(raw) > 128*1024 {
+		return WorkflowVersion{}, errors.New("workflow definition exceeds 128 KiB")
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	defer tx.Rollback(ctx)
+	var v WorkflowVersion
+	var stored []byte
+	err = tx.QueryRow(ctx, `UPDATE workflow_versions SET definition=$2 WHERE workflow_id=$1 AND published_at IS NULL
+		RETURNING id,workflow_id,version,definition,created_at,published_at`, workflowID, raw).Scan(&v.ID, &v.WorkflowID, &v.Version, &stored, &v.CreatedAt, &v.PublishedAt)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	if err = json.Unmarshal(stored, &v.Definition); err != nil {
+		return WorkflowVersion{}, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_definitions SET updated_at=clock_timestamp() WHERE id=$1`, workflowID)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return WorkflowVersion{}, err
+	}
+	return v, nil
+}
+
+func (s *Store) PublishWorkflow(ctx context.Context, workflowID uuid.UUID) (WorkflowVersion, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	defer tx.Rollback(ctx)
+	var v WorkflowVersion
+	var raw []byte
+	err = tx.QueryRow(ctx, `SELECT id,workflow_id,version,definition,created_at,published_at FROM workflow_versions WHERE workflow_id=$1 AND published_at IS NULL FOR UPDATE`, workflowID).Scan(&v.ID, &v.WorkflowID, &v.Version, &raw, &v.CreatedAt, &v.PublishedAt)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	if err = json.Unmarshal(raw, &v.Definition); err != nil {
+		return WorkflowVersion{}, err
+	}
+	if issues := workflow.Validate(v.Definition); len(issues) > 0 {
+		return WorkflowVersion{}, &WorkflowValidationError{Issues: issues}
+	}
+	versionIDs := make([]uuid.UUID, 0, len(v.Definition.Tasks))
+	seen := make(map[uuid.UUID]struct{}, len(v.Definition.Tasks))
+	for _, task := range v.Definition.Tasks {
+		id, parseErr := uuid.Parse(task.ScriptVersionID)
+		if parseErr != nil {
+			return WorkflowVersion{}, &WorkflowValidationError{Issues: []workflow.Issue{{TaskID: task.ID, Field: "script_version_id", Message: "must be a valid UUID"}}}
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			versionIDs = append(versionIDs, id)
+		}
+	}
+	var publishedCount int
+	if len(versionIDs) > 0 {
+		err = tx.QueryRow(ctx, `SELECT count(*) FROM script_versions WHERE id=ANY($1::uuid[]) AND published_at IS NOT NULL`, versionIDs).Scan(&publishedCount)
+		if err != nil {
+			return WorkflowVersion{}, err
+		}
+	}
+	if publishedCount != len(versionIDs) {
+		return WorkflowVersion{}, &WorkflowValidationError{Issues: []workflow.Issue{{Field: "tasks", Message: "every task must reference an existing published script version"}}}
+	}
+	err = tx.QueryRow(ctx, `UPDATE workflow_versions SET published_at=clock_timestamp() WHERE id=$1 RETURNING published_at`, v.ID).Scan(&v.PublishedAt)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_definitions SET updated_at=clock_timestamp() WHERE id=$1`, workflowID)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return WorkflowVersion{}, err
+	}
+	return v, nil
+}
+
+func insertScriptVersion(ctx context.Context, tx pgx.Tx, scriptID uuid.UUID, version int, input ScriptInput) (ScriptVersion, error) {
+	var v ScriptVersion
+	err := tx.QueryRow(ctx, `INSERT INTO script_versions(script_id,version,runtime,image,source,source_sha256,parameters,outputs)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id,script_id,version,runtime,image,source,source_sha256,parameters,outputs,created_at,published_at`, scriptID, version, input.Runtime, input.Image, input.Source, sourceHash(input.Source), input.Parameters, input.Outputs).
+		Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt)
+	return v, err
+}
+
+func insertWorkflowVersion(ctx context.Context, tx pgx.Tx, workflowID uuid.UUID, version int, definition workflow.Definition) (WorkflowVersion, error) {
+	if definition.Tasks == nil {
+		definition.Tasks = []workflow.Task{}
+	}
+	raw, err := json.Marshal(definition)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	if len(raw) > 128*1024 {
+		return WorkflowVersion{}, errors.New("workflow definition exceeds 128 KiB")
+	}
+	var v WorkflowVersion
+	var stored []byte
+	err = tx.QueryRow(ctx, `INSERT INTO workflow_versions(workflow_id,version,definition) VALUES($1,$2,$3)
+		RETURNING id,workflow_id,version,definition,created_at,published_at`, workflowID, version, raw).Scan(&v.ID, &v.WorkflowID, &v.Version, &stored, &v.CreatedAt, &v.PublishedAt)
+	if err == nil {
+		err = json.Unmarshal(stored, &v.Definition)
+	}
+	return v, err
+}
+
+func normalizeScriptInput(v ScriptInput) ScriptInput {
+	if len(v.Parameters) == 0 {
+		v.Parameters = json.RawMessage(`{}`)
+	}
+	if len(v.Outputs) == 0 {
+		v.Outputs = json.RawMessage(`{}`)
+	}
+	return v
+}
+func validateScriptInput(v ScriptInput, includeMetadata bool) error {
+	if includeMetadata && (strings.TrimSpace(v.Name) == "" || len(strings.TrimSpace(v.Name)) > 120) {
+		return errors.New("name must be between 1 and 120 characters")
+	}
+	if strings.TrimSpace(v.Runtime) == "" || len(strings.TrimSpace(v.Runtime)) > 80 {
+		return errors.New("runtime must be between 1 and 80 characters")
+	}
+	if strings.TrimSpace(v.Image) == "" || len(strings.TrimSpace(v.Image)) > 512 {
+		return errors.New("image must be between 1 and 512 characters")
+	}
+	if len(v.Source) == 0 || len(v.Source) > 128*1024 {
+		return errors.New("source must be between 1 byte and 128 KiB")
+	}
+	for name, raw := range map[string]json.RawMessage{"parameters": v.Parameters, "outputs": v.Outputs} {
+		var value map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+			return fmt.Errorf("%s must be a JSON object", name)
+		}
+	}
+	return nil
+}
+func validateWorkflowMetadata(v WorkflowInput) error {
+	if strings.TrimSpace(v.Name) == "" || len(strings.TrimSpace(v.Name)) > 120 {
+		return errors.New("name must be between 1 and 120 characters")
+	}
+	if len(v.Description) > 4096 {
+		return errors.New("description exceeds 4 KiB")
+	}
+	return nil
+}
+func normalizeWorkflowInput(v WorkflowInput) WorkflowInput {
+	if v.Definition.Tasks == nil {
+		v.Definition.Tasks = []workflow.Task{}
+	}
+	return v
+}
+func sourceHash(source string) string {
+	sum := sha256.Sum256([]byte(source))
+	return hex.EncodeToString(sum[:])
+}

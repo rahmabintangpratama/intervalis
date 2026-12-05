@@ -1,0 +1,235 @@
+export type RunState =
+  | 'queued'
+  | 'starting'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancel_requested'
+  | 'cancelled'
+  | 'unknown'
+  | string;
+
+export interface RunRecord {
+  id: string;
+  state: RunState;
+  image?: string;
+  created_at?: string;
+  started_at?: string;
+  completed_at?: string;
+  finished_at?: string;
+  updated_at?: string;
+  exit_code?: number | null;
+  logs?: string | string[];
+  output?: unknown;
+  error?: string;
+}
+
+export interface CreateRunInput {
+  image: string;
+  script: string;
+  timeout_seconds: number;
+}
+
+export interface RunPage {
+  items: RunRecord[];
+  nextCursor: string | null;
+}
+
+export interface ScriptVersion {
+  id: string; script_id: string; version: number; runtime: string; image: string;
+  source: string; source_sha256: string; parameters: unknown; outputs: unknown;
+  created_at: string; published_at?: string | null;
+}
+export interface ScriptRecord {
+  id: string; name: string; description: string; created_at: string; updated_at: string;
+  versions?: ScriptVersion[];
+}
+export interface ScriptInput {
+  name: string; description: string; runtime: string; image: string; source: string;
+  parameters: unknown; outputs: unknown;
+}
+export interface WorkflowTask {
+  id: string; name: string; script_version_id: string; depends_on?: string[];
+  inputs?: Record<string, unknown>;
+}
+export interface WorkflowDefinition { tasks: WorkflowTask[] }
+export interface WorkflowVersion {
+  id: string; workflow_id: string; version: number; definition: WorkflowDefinition;
+  created_at: string; published_at?: string | null;
+}
+export interface WorkflowRecord {
+  id: string; name: string; description: string; created_at: string; updated_at: string;
+  versions?: WorkflowVersion[];
+}
+export interface WorkflowTaskRun {
+  id: string; workflow_run_id: string; task_key: string; script_version_id: string;
+  depends_on: string[]; input_snapshot: unknown; timeout_seconds: number; state: string;
+  created_at: string; started_at?: string | null; finished_at?: string | null;
+  exit_code?: number | null; logs: string; error?: string;
+}
+export interface WorkflowRunRecord {
+  id: string; workflow_version_id: string; state: string; input_snapshot: unknown;
+  created_at: string; started_at?: string | null; finished_at?: string | null;
+  error?: string; tasks?: WorkflowTaskRun[];
+}
+export interface ValidationIssue { task_id?: string; field: string; message: string }
+
+export interface ScheduleRecord {
+  id: string; name: string; workflow_version_id: string; kind: 'cron' | 'interval' | 'once' | string;
+  cron_expression?: string; interval_seconds?: number | null; timezone: string; starts_at: string;
+  once_at?: string | null; misfire_policy: 'catch_up' | 'skip' | string; misfire_grace_seconds: number;
+  catchup_limit: number; overlap_policy: 'forbid' | 'allow' | string; max_concurrent: number;
+  next_run_at?: string | null; enabled: boolean; created_at: string; updated_at: string;
+}
+export interface ScheduleInput {
+  name: string; workflow_version_id: string; kind: 'cron' | 'interval' | 'once';
+  cron_expression?: string; interval_seconds?: number; timezone: string; starts_at: string;
+  once_at?: string; misfire_policy: 'catch_up' | 'skip'; misfire_grace_seconds: number;
+  catchup_limit: number; overlap_policy: 'forbid' | 'allow'; max_concurrent: number;
+}
+export interface ScheduledOccurrence {
+  id: string; schedule_id: string; occurrence_at: string; state: string;
+  workflow_run_id?: string | null; reason?: string; created_at: string;
+}
+
+export class ApiError extends Error {
+  status: number;
+  issues: ValidationIssue[] = [];
+  constructor(message: string, status = 0, issues: ValidationIssue[] = []) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.issues = issues;
+  }
+}
+
+export class IntervalisApi {
+  constructor(private token = '', private base = '/api/v1') {}
+
+  setToken(token: string) {
+    this.token = token.trim();
+  }
+
+  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const headers = new Headers(init.headers);
+    headers.set('Accept', 'application/json');
+    if (init.body) headers.set('Content-Type', 'application/json');
+    if (this.token) headers.set('Authorization', `Bearer ${this.token}`);
+
+    let response: Response;
+    try {
+      response = await fetch(`${this.base}${path}`, { ...init, headers, credentials: 'same-origin' });
+    } catch {
+      throw new ApiError('Core could not be reached. Check the service and network connection.');
+    }
+
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      let message = response.statusText;
+      let issues: ValidationIssue[] = [];
+      if (detail && detail.length < 2048) {
+        try {
+          const payload = JSON.parse(detail) as { error?: unknown; issues?: ValidationIssue[] };
+          if (typeof payload.error === 'string') message = payload.error;
+          if (Array.isArray(payload.issues)) issues = payload.issues;
+        } catch {
+          message = detail;
+        }
+      }
+      throw new ApiError(message || 'Request failed (' + response.status + ')', response.status, issues);
+    }
+    if (response.status === 204) return undefined as T;
+    return response.json() as Promise<T>;
+  }
+
+  async listRuns(cursor?: string): Promise<RunPage> {
+    const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+    const payload = await this.request<{ items?: RunRecord[]; next_cursor?: string | null }>(`/runs${query}`);
+    return { items: payload.items ?? [], nextCursor: payload.next_cursor ?? null };
+  }
+
+  listRuntimeImages(): Promise<{ items: string[] }> {
+    return this.request('/runtime-images');
+  }
+
+  async checkHealth(): Promise<void> {
+    let response: Response;
+    try {
+      response = await fetch('/healthz', { credentials: 'same-origin' });
+    } catch {
+      throw new ApiError('Core could not be reached.');
+    }
+    if (!response.ok) throw new ApiError(`Core health check failed (${response.status}).`, response.status);
+  }
+
+  createRun(input: CreateRunInput): Promise<{ id: string; state: RunState }> {
+    return this.request('/runs', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  getRun(id: string): Promise<RunRecord> {
+    return this.request(`/runs/${encodeURIComponent(id)}`);
+  }
+
+  async listScripts(): Promise<ScriptRecord[]> {
+    const payload = await this.request<{ items?: ScriptRecord[] }>('/scripts');
+    return payload.items ?? [];
+  }
+  getScript(id: string): Promise<ScriptRecord> {
+    return this.request('/scripts/' + encodeURIComponent(id));
+  }
+  createScript(input: ScriptInput): Promise<ScriptRecord> {
+    return this.request('/scripts', { method: 'POST', body: JSON.stringify(input) });
+  }
+  createScriptDraft(id: string): Promise<ScriptVersion> {
+    return this.request('/scripts/' + encodeURIComponent(id) + '/draft', { method: 'POST', body: '{}' });
+  }
+  updateScriptDraft(id: string, input: ScriptInput): Promise<ScriptVersion> {
+    return this.request('/scripts/' + encodeURIComponent(id) + '/draft', { method: 'PATCH', body: JSON.stringify(input) });
+  }
+  publishScript(id: string): Promise<ScriptVersion> {
+    return this.request('/scripts/' + encodeURIComponent(id) + '/publish', { method: 'POST', body: '{}' });
+  }
+  async listWorkflows(): Promise<WorkflowRecord[]> {
+    const payload = await this.request<{ items?: WorkflowRecord[] }>('/workflows');
+    return payload.items ?? [];
+  }
+  getWorkflow(id: string): Promise<WorkflowRecord> {
+    return this.request('/workflows/' + encodeURIComponent(id));
+  }
+  createWorkflow(name: string, description: string): Promise<WorkflowRecord> {
+    const input = { name, description, definition: { tasks: [] } };
+    return this.request('/workflows', { method: 'POST', body: JSON.stringify(input) });
+  }
+  createWorkflowDraft(id: string): Promise<WorkflowVersion> {
+    return this.request('/workflows/' + encodeURIComponent(id) + '/draft', { method: 'POST', body: '{}' });
+  }
+  updateWorkflowDraft(id: string, definition: WorkflowDefinition): Promise<WorkflowVersion> {
+    return this.request('/workflows/' + encodeURIComponent(id) + '/draft', { method: 'PATCH', body: JSON.stringify(definition) });
+  }
+  publishWorkflow(id: string): Promise<WorkflowVersion> {
+    return this.request('/workflows/' + encodeURIComponent(id) + '/publish', { method: 'POST', body: '{}' });
+  }
+  startWorkflowRun(versionId: string): Promise<WorkflowRunRecord> {
+    return this.request('/workflow-versions/' + encodeURIComponent(versionId) + '/runs', {
+      method: 'POST',
+      body: JSON.stringify({ input: {} })
+    });
+  }
+  getWorkflowRun(id: string): Promise<WorkflowRunRecord> {
+    return this.request('/workflow-runs/' + encodeURIComponent(id));
+  }
+  async listSchedules(): Promise<ScheduleRecord[]> {
+    const payload = await this.request<{ items?: ScheduleRecord[] }>('/schedules');
+    return payload.items ?? [];
+  }
+  createSchedule(input: ScheduleInput): Promise<ScheduleRecord> {
+    return this.request('/schedules', { method: 'POST', body: JSON.stringify(input) });
+  }
+  async listScheduleOccurrences(id: string): Promise<ScheduledOccurrence[]> {
+    const payload = await this.request<{ items?: ScheduledOccurrence[] }>('/schedules/' + encodeURIComponent(id) + '/occurrences');
+    return payload.items ?? [];
+  }
+  setScheduleEnabled(id: string, enabled: boolean): Promise<ScheduleRecord> {
+    return this.request('/schedules/' + encodeURIComponent(id) + '/enabled', { method: 'POST', body: JSON.stringify({ enabled }) });
+  }
+}

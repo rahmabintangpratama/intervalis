@@ -1,0 +1,25 @@
+# Go
+/bin/
+/coverage.out
+/coverage.html
+
+# Frontend
+/ui/node_modules/
+/ui/dist/
+/ui/.svelte-kit/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.local
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Test output
+/tmp/
+/artifacts/

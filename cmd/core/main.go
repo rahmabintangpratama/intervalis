@@ -1,0 +1,87 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/intervalis/intervalis/internal/config"
+	"github.com/intervalis/intervalis/internal/httpapi"
+	"github.com/intervalis/intervalis/internal/store"
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	cfg, err := config.LoadCore()
+	if err != nil {
+		logger.Error("configuration failed", "error", err)
+		os.Exit(2)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	st, err := store.Open(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
+	if err != nil {
+		logger.Error("database connection failed", "error", err)
+		os.Exit(1)
+	}
+	defer st.Pool.Close()
+	if err := st.Migrate(ctx); err != nil {
+		logger.Error("database migration failed", "error", err)
+		os.Exit(1)
+	}
+	srv := &http.Server{Addr: cfg.ListenAddr, Handler: (&httpapi.Server{Store: st, Config: cfg}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
+	stop, stopCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopCancel()
+	go func() {
+		<-stop.Done()
+		shutdown, c := context.WithTimeout(context.Background(), 10*time.Second)
+		defer c()
+		_ = srv.Shutdown(shutdown)
+	}()
+	logger.Info("core listening", "address", cfg.ListenAddr)
+	go runScheduler(stop, st, logger)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Error("http server failed", "error", err)
+		os.Exit(1)
+	}
+}
+
+func runScheduler(ctx context.Context, st *store.Store, logger *slog.Logger) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	var lastError string
+	tick := func() {
+		tickCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		processed, err := st.TickSchedules(tickCtx, time.Now().UTC(), 32)
+		if err != nil {
+			message := err.Error()
+			if message != lastError {
+				logger.Warn("schedule tick failed", "error", err)
+				lastError = message
+			}
+			return
+		}
+		if lastError != "" {
+			logger.Info("schedule ticking recovered")
+			lastError = ""
+		}
+		if processed > 0 {
+			logger.Info("schedule occurrences materialized", "count", processed)
+		}
+	}
+	tick()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tick()
+		}
+	}
+}

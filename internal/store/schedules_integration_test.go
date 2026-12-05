@@ -1,0 +1,451 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/workflow"
+)
+
+func TestScheduleTickRecoveryAndDuplicateSafetyPostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	disableScheduleTestResidue(t, st, ctx)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("b", 64)
+	script := createPublishedScript(t, st, ctx, "schedule-script-"+integrationSuffix(), image)
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "schedule-workflow-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Run", ScriptVersionID: script.ID.String()}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfVersion, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	start := now.Add(-4 * time.Minute)
+	schedule, err := st.CreateSchedule(ctx, ScheduleInput{Name: "recovery", WorkflowVersionID: wfVersion.ID, Kind: "interval", IntervalSeconds: 60, Timezone: "UTC", StartsAt: start, MisfireGraceSeconds: 30, CatchupLimit: 2, OverlapPolicy: "allow", MaxConcurrent: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, schedule.ID) })
+	if schedule.NextRunAt == nil || !schedule.NextRunAt.Equal(start) {
+		t.Fatalf("first cursor=%v want %v", schedule.NextRunAt, start)
+	}
+	type tickResult struct {
+		count int
+		err   error
+	}
+	ticks := make(chan tickResult, 2)
+	var tickWG sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		tickWG.Add(1)
+		go func() { defer tickWG.Done(); n, err := st.TickSchedules(ctx, now, 20); ticks <- tickResult{n, err} }()
+	}
+	tickWG.Wait()
+	close(ticks)
+	created := 0
+	for result := range ticks {
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		created += result.count
+	}
+	for i := 0; i < 10; i++ {
+		n, err := st.TickSchedules(ctx, now, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		created += n
+		if n == 0 {
+			break
+		}
+	}
+	if created != 4 {
+		t.Fatalf("bounded ticks processed %d occurrence records, want 4 including a coalesced summary", created)
+	}
+	items, err := st.ListScheduledOccurrences(ctx, schedule.ID, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 4 {
+		t.Fatalf("occurrence count=%d want 4 (three runs and one summary)", len(items))
+	}
+	seen := map[time.Time]bool{}
+	queued, skipped := 0, 0
+	for _, item := range items {
+		if seen[item.OccurrenceAt] {
+			t.Fatalf("duplicate occurrence instant %s", item.OccurrenceAt)
+		}
+		seen[item.OccurrenceAt] = true
+		if item.State == "queued" {
+			queued++
+		} else if item.State == "skipped" {
+			skipped++
+		}
+	}
+	if queued != 3 || skipped != 1 {
+		t.Fatalf("queued=%d skipped=%d, want catchup cap 2 plus current occurrence and one coalesced overflow summary", queued, skipped)
+	}
+	for _, item := range items {
+		if item.State == "skipped" && item.CoalescedCount != 2 {
+			t.Fatalf("coalesced count=%d want2", item.CoalescedCount)
+		}
+	}
+	var runs, attempts int
+	if err := st.Pool.QueryRow(ctx, `SELECT count(*) FROM workflow_runs WHERE workflow_version_id=$1`, wfVersion.ID).Scan(&runs); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Pool.QueryRow(ctx, `SELECT count(*) FROM execution_attempts e JOIN workflow_task_runs t ON t.id=e.workflow_task_run_id JOIN workflow_runs r ON r.id=t.workflow_run_id WHERE r.workflow_version_id=$1`, wfVersion.ID).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	if runs != queued || attempts != queued {
+		t.Fatalf("runs=%d attempts=%d queued occurrences=%d", runs, attempts, queued)
+	}
+	// Restart/recovery is just another bounded tick: cursor state was committed with all rows.
+	future := now.Add(time.Minute)
+	created, err = st.TickSchedules(ctx, future, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created != 1 {
+		t.Fatalf("recovery tick processed %d, want 1", created)
+	}
+	items, err = st.ListScheduledOccurrences(ctx, schedule.ID, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 5 {
+		t.Fatalf("after recovery occurrence count=%d want 5", len(items))
+	}
+	if _, err := st.SetScheduleEnabled(ctx, schedule.ID, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScheduleCatchupLimitPersistsAcrossSmallTicksPostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	disableScheduleTestResidue(t, st, ctx)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("d", 64)
+	script := createPublishedScript(t, st, ctx, "catchup-persistent-script", image)
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "catchup-persistent-workflow-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Run", ScriptVersionID: script.ID.String()}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfVersion, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	schedule, err := st.CreateSchedule(ctx, ScheduleInput{Name: "catchup-progress-" + integrationSuffix(), WorkflowVersionID: wfVersion.ID, Kind: "interval", IntervalSeconds: 60, Timezone: "UTC", StartsAt: now.Add(-4 * time.Minute), MisfireGraceSeconds: 30, CatchupLimit: 2, OverlapPolicy: "allow", MaxConcurrent: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, schedule.ID) })
+	for i := 0; i < 4; i++ {
+		processed, err := st.TickSchedules(ctx, now, 1)
+		if err != nil {
+			t.Fatalf("tick %d: %v", i+1, err)
+		}
+		if processed != 1 {
+			t.Fatalf("tick %d processed %d occurrences, want 1", i+1, processed)
+		}
+		if i == 1 {
+			var progress int
+			if err := st.Pool.QueryRow(ctx, `SELECT catchup_progress FROM schedules WHERE id=$1`, schedule.ID).Scan(&progress); err != nil {
+				t.Fatal(err)
+			}
+			if progress != 2 {
+				t.Fatalf("catchup progress after two ticks=%d want 2", progress)
+			}
+		}
+	}
+	occurrences, err := st.ListScheduledOccurrences(ctx, schedule.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, skipped := 0, 0
+	for _, occurrence := range occurrences {
+		if occurrence.State == "queued" {
+			queued++
+		} else {
+			skipped++
+		}
+	}
+	if queued != 3 || skipped != 1 {
+		t.Fatalf("catch-up across repeated small ticks queued=%d skipped=%d, want 3/1 with a coalesced summary", queued, skipped)
+	}
+}
+
+func TestScheduleOverlapPolicyAndOneTimeExhaustionPostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	disableScheduleTestResidue(t, st, ctx)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("c", 64)
+	script := createPublishedScript(t, st, ctx, "overlap-script-"+integrationSuffix(), image)
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "overlap-workflow-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Run", ScriptVersionID: script.ID.String()}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfVersion, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	start := now.Add(-time.Minute)
+	overlapSchedule, err := st.CreateSchedule(ctx, ScheduleInput{Name: "overlap", WorkflowVersionID: wfVersion.ID, Kind: "interval", IntervalSeconds: 60, Timezone: "UTC", StartsAt: start, MisfireGraceSeconds: 120, CatchupLimit: 5, OverlapPolicy: "forbid", MaxConcurrent: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, overlapSchedule.ID) })
+	for i := 0; i < 10; i++ {
+		if _, err := st.TickSchedules(ctx, now, 10); err != nil {
+			t.Fatal(err)
+		}
+		occurrences, err := st.ListScheduledOccurrences(ctx, overlapSchedule.ID, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(occurrences) == 2 {
+			break
+		}
+	}
+	occurrences, err := st.ListScheduledOccurrences(ctx, overlapSchedule.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, skipped := 0, 0
+	for _, item := range occurrences {
+		if item.State == "queued" {
+			queued++
+		} else {
+			skipped++
+		}
+	}
+	if queued != 1 || skipped != 1 {
+		t.Fatalf("overlap queued=%d skipped=%d", queued, skipped)
+	}
+	if _, err := st.SetScheduleEnabled(ctx, overlapSchedule.ID, false); err != nil {
+		t.Fatal(err)
+	}
+
+	bounded, err := st.CreateSchedule(ctx, ScheduleInput{Name: "bounded-overlap-" + integrationSuffix(), WorkflowVersionID: wfVersion.ID, Kind: "interval", IntervalSeconds: 60, Timezone: "UTC", StartsAt: now.Add(-2 * time.Minute), MisfireGraceSeconds: 180, CatchupLimit: 5, OverlapPolicy: "allow", MaxConcurrent: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, bounded.ID) })
+	processed := 0
+	for i := 0; i < 10; i++ {
+		n, err := st.TickSchedules(ctx, now, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		processed += n
+		occurrences, err := st.ListScheduledOccurrences(ctx, bounded.ID, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(occurrences) == 3 {
+			break
+		}
+	}
+	if processed != 3 {
+		t.Fatalf("bounded overlap processed=%d want 3", processed)
+	}
+	boundedOccurrences, err := st.ListScheduledOccurrences(ctx, bounded.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, skipped = 0, 0
+	for _, item := range boundedOccurrences {
+		if item.State == "queued" {
+			queued++
+		} else {
+			skipped++
+		}
+	}
+	if queued != 2 || skipped != 1 {
+		t.Fatalf("bounded overlap queued=%d skipped=%d want 2/1", queued, skipped)
+	}
+
+	onceAt := now.Add(-time.Second)
+	once, err := st.CreateSchedule(ctx, ScheduleInput{Name: "one-time", WorkflowVersionID: wfVersion.ID, Kind: "once", Timezone: "UTC", StartsAt: now.Add(-time.Hour), OnceAt: &onceAt, OverlapPolicy: "allow", MaxConcurrent: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, once.ID) })
+	processed, err = st.TickSchedules(ctx, now, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if processed != 1 {
+		t.Fatalf("one-time processed=%d want 1", processed)
+	}
+	got, err := st.ListSchedules(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found Schedule
+	for _, item := range got {
+		if item.ID == once.ID {
+			found = item
+		}
+	}
+	if found.Enabled || found.NextRunAt != nil {
+		t.Fatalf("one-time schedule should exhaust after its only occurrence: %#v", found)
+	}
+	if _, err := st.SetScheduleEnabled(ctx, once.ID, true); !errors.Is(err, ErrScheduleExhausted) {
+		t.Fatalf("enabling exhausted one-time schedule returned %v", err)
+	}
+	rows, err := st.ListScheduledOccurrences(ctx, once.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("one-time occurrences=%d want 1", len(rows))
+	}
+	var snapshot json.RawMessage
+	if err := st.Pool.QueryRow(ctx, `SELECT input_snapshot FROM workflow_runs WHERE id=$1`, *rows[0].WorkflowRunID).Scan(&snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if string(snapshot) != "{}" {
+		t.Fatalf("unexpected input snapshot %s", snapshot)
+	}
+}
+
+func TestScheduleCoalescesLargeBacklogAndRotatesSchedulesPostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("f", 64)
+	script := createPublishedScript(t, st, ctx, "schedule-large-backlog", image)
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "schedule-large-backlog-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Run", ScriptVersionID: script.ID.String()}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfv, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	backlog, err := st.CreateSchedule(ctx, ScheduleInput{Name: "large-backlog-" + integrationSuffix(), WorkflowVersionID: wfv.ID, Kind: "interval", IntervalSeconds: 1, Timezone: "UTC", StartsAt: now.Add(-365 * 24 * time.Hour), MisfireGraceSeconds: 60, CatchupLimit: 1, OverlapPolicy: "forbid", MaxConcurrent: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, backlog.ID) })
+	current, err := st.CreateSchedule(ctx, ScheduleInput{Name: "fair-current-" + integrationSuffix(), WorkflowVersionID: wfv.ID, Kind: "once", Timezone: "UTC", StartsAt: now, OnceAt: &now, OverlapPolicy: "forbid", MaxConcurrent: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, current.ID) })
+	if _, err := st.TickSchedules(ctx, now, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TickSchedules(ctx, now, 1); err != nil {
+		t.Fatal(err)
+	}
+	currentItems, err := st.ListScheduledOccurrences(ctx, current.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(currentItems) != 1 {
+		t.Fatalf("new schedule starved behind old backlog; got %d occurrences", len(currentItems))
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := st.TickSchedules(ctx, now, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, err := st.ListScheduledOccurrences(ctx, backlog.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var summary *ScheduledOccurrence
+	for i := range items {
+		if items[i].CoalescedCount > 1 {
+			summary = &items[i]
+		}
+	}
+	if summary == nil || summary.CoalescedCount < 30_000_000 {
+		t.Fatalf("year-long one-second backlog was not summarized in bounded work: %#v", items)
+	}
+}
+
+func disableScheduleTestResidue(t *testing.T, st *Store, ctx context.Context) {
+	t.Helper()
+	if _, err := st.Pool.Exec(ctx, `UPDATE schedules SET enabled=false,next_run_at=NULL WHERE name IN ('recovery','overlap','one-time')`); err != nil {
+		t.Fatalf("disable old disposable schedule test rows: %v", err)
+	}
+}
+
+func cleanupScheduledTestData(t *testing.T, st *Store, scheduleID uuid.UUID) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := st.Pool.Begin(ctx)
+	if err != nil {
+		t.Errorf("begin cleanup for schedule %s: %v", scheduleID, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	runRows, err := tx.Query(ctx, `SELECT workflow_run_id FROM scheduled_occurrences WHERE schedule_id=$1 AND workflow_run_id IS NOT NULL`, scheduleID)
+	if err != nil {
+		t.Errorf("read workflow runs for schedule cleanup: %v", err)
+		return
+	}
+	runIDs := make([]uuid.UUID, 0)
+	for runRows.Next() {
+		var runID uuid.UUID
+		if err := runRows.Scan(&runID); err != nil {
+			runRows.Close()
+			t.Errorf("scan workflow run for cleanup: %v", err)
+			return
+		}
+		runIDs = append(runIDs, runID)
+	}
+	if err := runRows.Err(); err != nil {
+		runRows.Close()
+		t.Errorf("read workflow run cleanup rows: %v", err)
+		return
+	}
+	runRows.Close()
+	queries := []string{
+		`DELETE FROM execution_attempts e USING workflow_task_runs t,workflow_runs r,scheduled_occurrences o WHERE e.workflow_task_run_id=t.id AND t.workflow_run_id=r.id AND o.workflow_run_id=r.id AND o.schedule_id=$1`,
+		`DELETE FROM workflow_task_runs t USING workflow_runs r,scheduled_occurrences o WHERE t.workflow_run_id=r.id AND o.workflow_run_id=r.id AND o.schedule_id=$1`,
+		`UPDATE scheduled_occurrences SET state='skipped',workflow_run_id=NULL,reason='integration test cleanup' WHERE schedule_id=$1`,
+		`DELETE FROM scheduled_occurrences WHERE schedule_id=$1`,
+	}
+	for _, query := range queries {
+		if _, err := tx.Exec(ctx, query, scheduleID); err != nil {
+			t.Errorf("cleanup schedule %s: %v", scheduleID, err)
+			return
+		}
+	}
+	if len(runIDs) > 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM workflow_runs WHERE id=ANY($1::uuid[])`, runIDs); err != nil {
+			t.Errorf("delete workflow runs for schedule cleanup: %v", err)
+			return
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM schedules WHERE id=$1`, scheduleID); err != nil {
+		t.Errorf("delete schedule %s: %v", scheduleID, err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Errorf("commit cleanup for schedule %s: %v", scheduleID, err)
+	}
+}

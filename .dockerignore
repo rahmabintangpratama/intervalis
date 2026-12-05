@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+!.env.example
+ui/node_modules
+ui/dist
+ui/.svelte-kit
+coverage.out
+coverage.html
+artifacts
