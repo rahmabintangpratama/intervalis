@@ -14,12 +14,13 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. `docs/PRODU
 ## Engineering practice
 
 - Keep changes focused, English source/comments/docs, and avoid speculative packages or generated artifacts in Git.
+- Keep third-party agent skills and temporary agent artifacts outside the product repository; use session-managed tooling instead.
 - Keep Intervalis general-purpose; do not add unnecessary references to private products, organizations, or environments. Preserve unrelated workspace changes and never alter external production systems, user data, or the Doop canvas.
 - Write repository content in English. Other languages belong in an intentional i18n implementation.
 - Use synthetic data and disposable environments for destructive, failure, security, and resource tests.
 - Test changed behavior and integration boundaries. Report passed, failed, skipped, blocked, and unverified checks accurately.
 - Review rendered UI at desktop/tablet/mobile sizes and both themes; source inspection alone is not UI verification.
-- Follow `docs/DESIGN.md` and the installed Anti-Slop rules for interface and user-facing copy. Verify actual rendered screens; automated checks do not replace visual review.
+- Follow `docs/DESIGN.md` and applicable session-provided Anti-Slop guidance for interface and user-facing copy. Verify actual rendered screens; automated checks do not replace visual review.
 - Do not use blocking native browser dialogs (`window.confirm`, `alert`, or `prompt`) for application workflows. Use accessible Svelte dialogs or non-blocking feedback, with keyboard and DOM-automation support.
 - Design shared components for long identifiers, wrapping names, responsive sizing, and stable alignment. Preserve full identifiers through accessible disclosure/copy where visually truncated.
 - Agents must own distinct files/components or coordinate before overlapping edits. The lead integrates and verifies work; agent completion is not evidence by itself.
@@ -34,7 +35,3 @@ A feature is done when its behavior is integrated, appropriate tests pass, error
 ## Commands
 
 Use commands documented in `README.md` after implementation provides them. Do not invent successful build/test results.
-
-## antislop
-
-For interface, copy, accessibility, mobile-layout, or code-comment work, read `.agents/skills/antislop.md` and the relevant skill in `.agents/skills/`. The installed release is 4.0.2. Resolve the session mode before work; this project requires actual rendered review and the skill's Delivery Gate.
