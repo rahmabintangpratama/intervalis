@@ -277,6 +277,50 @@ func (s *Store) CreateScriptDraft(ctx context.Context, scriptID uuid.UUID) (Scri
 	return created, nil
 }
 
+// CreateScriptDraftFromVersion creates a new unpublished version using the
+// exact payload of a published version from the same script. Published rows
+// remain immutable and version numbers always increase.
+func (s *Store) CreateScriptDraftFromVersion(ctx context.Context, scriptID, sourceVersionID uuid.UUID) (ScriptVersion, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	defer tx.Rollback(ctx)
+	definitionQuery, definitionArgs := `SELECT id FROM script_definitions WHERE id=$1`, []any{scriptID}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		definitionQuery += ` AND workspace_id=$2`
+		definitionArgs = append(definitionArgs, workspace)
+	}
+	var lockedID uuid.UUID
+	if err := tx.QueryRow(ctx, definitionQuery+` FOR UPDATE`, definitionArgs...).Scan(&lockedID); err != nil {
+		return ScriptVersion{}, err
+	}
+	var base ScriptVersion
+	if err := tx.QueryRow(ctx, `SELECT runtime,image,COALESCE(runtime_profile_version_id::text,''),source,parameters,outputs
+		FROM script_versions WHERE id=$1 AND script_id=$2 AND published_at IS NOT NULL FOR SHARE`, sourceVersionID, scriptID).
+		Scan(&base.Runtime, &base.Image, &base.RuntimeProfileVersionID, &base.Source, &base.Parameters, &base.Outputs); err != nil {
+		return ScriptVersion{}, err
+	}
+	var version int
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM script_versions WHERE script_id=$1`, scriptID).Scan(&version); err != nil {
+		return ScriptVersion{}, err
+	}
+	created, err := insertScriptVersion(ctx, tx, scriptID, version, ScriptInput{
+		Runtime: base.Runtime, Image: base.Image, RuntimeProfileVersionID: base.RuntimeProfileVersionID,
+		Source: base.Source, Parameters: base.Parameters, Outputs: base.Outputs,
+	})
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE script_definitions SET updated_at=clock_timestamp() WHERE id=$1`, scriptID); err != nil {
+		return ScriptVersion{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ScriptVersion{}, err
+	}
+	return created, nil
+}
+
 func (s *Store) UpdateScriptDraft(ctx context.Context, scriptID uuid.UUID, input ScriptInput) (ScriptVersion, error) {
 	input = normalizeScriptInput(input)
 	if err := validateScriptInput(input, false); err != nil {
@@ -534,6 +578,49 @@ func (s *Store) CreateWorkflowDraft(ctx context.Context, workflowID uuid.UUID) (
 		return WorkflowVersion{}, err
 	}
 	return v, nil
+}
+
+// CreateWorkflowDraftFromVersion creates a new unpublished workflow version
+// from an immutable published definition belonging to the same workflow.
+func (s *Store) CreateWorkflowDraftFromVersion(ctx context.Context, workflowID, sourceVersionID uuid.UUID) (WorkflowVersion, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	defer tx.Rollback(ctx)
+	definitionQuery, definitionArgs := `SELECT id FROM workflow_definitions WHERE id=$1`, []any{workflowID}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		definitionQuery += ` AND workspace_id=$2`
+		definitionArgs = append(definitionArgs, workspace)
+	}
+	var lockedID uuid.UUID
+	if err := tx.QueryRow(ctx, definitionQuery+` FOR UPDATE`, definitionArgs...).Scan(&lockedID); err != nil {
+		return WorkflowVersion{}, err
+	}
+	var raw []byte
+	if err := tx.QueryRow(ctx, `SELECT definition FROM workflow_versions
+		WHERE id=$1 AND workflow_id=$2 AND published_at IS NOT NULL FOR SHARE`, sourceVersionID, workflowID).Scan(&raw); err != nil {
+		return WorkflowVersion{}, err
+	}
+	var definition workflow.Definition
+	if err := json.Unmarshal(raw, &definition); err != nil {
+		return WorkflowVersion{}, err
+	}
+	var version int
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM workflow_versions WHERE workflow_id=$1`, workflowID).Scan(&version); err != nil {
+		return WorkflowVersion{}, err
+	}
+	created, err := insertWorkflowVersion(ctx, tx, workflowID, version, definition)
+	if err != nil {
+		return WorkflowVersion{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_definitions SET updated_at=clock_timestamp() WHERE id=$1`, workflowID); err != nil {
+		return WorkflowVersion{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return WorkflowVersion{}, err
+	}
+	return created, nil
 }
 
 func (s *Store) UpdateWorkflowDraft(ctx context.Context, workflowID uuid.UUID, definition workflow.Definition) (WorkflowVersion, error) {

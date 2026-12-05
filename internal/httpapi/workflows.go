@@ -23,6 +23,7 @@ func RegisterWorkflowRoutes(mux *http.ServeMux, s *Server) {
 	mux.Handle("GET /api/v1/scripts", s.workspaceSelected(http.HandlerFunc(s.listScripts)))
 	mux.Handle("GET /api/v1/scripts/{id}", s.workspaceSelected(http.HandlerFunc(s.getScript)))
 	mux.Handle("POST /api/v1/scripts/{id}/draft", s.workspaceEditor(http.HandlerFunc(s.createScriptDraft)))
+	mux.Handle("POST /api/v1/scripts/{id}/versions/{versionID}/draft", s.workspaceEditor(http.HandlerFunc(s.restoreScriptVersionToDraft)))
 	mux.Handle("PATCH /api/v1/scripts/{id}/draft", s.workspaceEditor(http.HandlerFunc(s.updateScriptDraft)))
 	mux.Handle("POST /api/v1/scripts/{id}/publish", s.workspaceEditor(http.HandlerFunc(s.publishScript)))
 	mux.Handle("POST /api/v1/scripts/{id}/test", s.workspaceEditor(http.HandlerFunc(s.testScriptDraft)))
@@ -31,6 +32,7 @@ func RegisterWorkflowRoutes(mux *http.ServeMux, s *Server) {
 	mux.Handle("GET /api/v1/workflows", s.workspaceSelected(http.HandlerFunc(s.listWorkflows)))
 	mux.Handle("GET /api/v1/workflows/{id}", s.workspaceSelected(http.HandlerFunc(s.getWorkflow)))
 	mux.Handle("POST /api/v1/workflows/{id}/draft", s.workspaceEditor(http.HandlerFunc(s.createWorkflowDraft)))
+	mux.Handle("POST /api/v1/workflows/{id}/versions/{versionID}/draft", s.workspaceEditor(http.HandlerFunc(s.restoreWorkflowVersionToDraft)))
 	mux.Handle("PATCH /api/v1/workflows/{id}/draft", s.workspaceEditor(http.HandlerFunc(s.updateWorkflowDraft)))
 	mux.Handle("POST /api/v1/workflows/{id}/publish", s.workspaceEditor(http.HandlerFunc(s.publishWorkflow)))
 }
@@ -123,6 +125,26 @@ func (s *Server) createScriptDraft(w http.ResponseWriter, r *http.Request) {
 	result, err := s.Store.CreateScriptDraft(ctx, id)
 	if err != nil {
 		writeStoreError(w, err, "could not create script draft")
+		return
+	}
+	writeJSON(w, http.StatusCreated, result)
+}
+
+func (s *Server) restoreScriptVersionToDraft(w http.ResponseWriter, r *http.Request) {
+	id, ok := definitionID(w, r)
+	if !ok {
+		return
+	}
+	sourceVersionID, err := uuid.Parse(r.PathValue("versionID"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid script version id")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	result, err := s.Store.CreateScriptDraftFromVersion(ctx, id, sourceVersionID)
+	if err != nil {
+		writeStoreError(w, err, "could not restore script version to draft")
 		return
 	}
 	writeJSON(w, http.StatusCreated, result)
@@ -274,6 +296,26 @@ func (s *Server) createWorkflowDraft(w http.ResponseWriter, r *http.Request) {
 	result, err := s.Store.CreateWorkflowDraft(ctx, id)
 	if err != nil {
 		writeStoreError(w, err, "could not create workflow draft")
+		return
+	}
+	writeJSON(w, http.StatusCreated, result)
+}
+
+func (s *Server) restoreWorkflowVersionToDraft(w http.ResponseWriter, r *http.Request) {
+	id, ok := definitionID(w, r)
+	if !ok {
+		return
+	}
+	sourceVersionID, err := uuid.Parse(r.PathValue("versionID"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid workflow version id")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	result, err := s.Store.CreateWorkflowDraftFromVersion(ctx, id, sourceVersionID)
+	if err != nil {
+		writeStoreError(w, err, "could not restore workflow version to draft")
 		return
 	}
 	writeJSON(w, http.StatusCreated, result)

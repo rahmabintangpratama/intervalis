@@ -17,6 +17,8 @@ Core entities: Workspace, User/Role, Script, ScriptVersion, RuntimeProfile, Work
 
 Published versions are immutable. Runs snapshot version IDs, digests, non-secret parameters, resolved runtime/image digests, schedule occurrence/data interval, and policy inputs. Secret values stay encrypted and are resolved only for authorized execution; snapshots store references/version identifiers, never plaintext.
 
+Restoring an earlier published script or workflow version creates the next monotonically numbered unpublished version using the source version's exact immutable payload. The source version must be published and belong to the requested definition in the selected workspace. A current draft is never overwritten; the single-draft constraint returns a conflict until it is resolved. Existing runs remain pinned to their original version IDs.
+
 Task-run records copy the published task display name and stable task key at creation, so history remains understandable after later draft edits. Pre-migration rows may use their task key as the display name.
 
 Use foreign keys, unique occurrence identity, state constraints where feasible, bounded transactions, and indexes matching claim/reconcile/retention queries. Keep app DB pool/concurrency bounded. Migrations use a controlled DDL identity; runtime role should not be superuser and should receive only necessary privileges.

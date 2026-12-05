@@ -564,6 +564,9 @@ export class IntervalisApi {
   createScriptDraft(id: string): Promise<ScriptVersion> {
     return this.request('/scripts/' + encodeURIComponent(id) + '/draft', { method: 'POST', body: '{}' });
   }
+  createScriptDraftFromVersion(id: string, versionId: string): Promise<ScriptVersion> {
+    return this.request('/scripts/' + encodeURIComponent(id) + '/versions/' + encodeURIComponent(versionId) + '/draft', { method: 'POST', body: '{}' });
+  }
   updateScriptDraft(id: string, input: ScriptInput): Promise<ScriptVersion> {
     return this.request('/scripts/' + encodeURIComponent(id) + '/draft', { method: 'PATCH', body: JSON.stringify(input) });
   }
@@ -588,6 +591,9 @@ export class IntervalisApi {
   }
   createWorkflowDraft(id: string): Promise<WorkflowVersion> {
     return this.request('/workflows/' + encodeURIComponent(id) + '/draft', { method: 'POST', body: '{}' });
+  }
+  createWorkflowDraftFromVersion(id: string, versionId: string): Promise<WorkflowVersion> {
+    return this.request('/workflows/' + encodeURIComponent(id) + '/versions/' + encodeURIComponent(versionId) + '/draft', { method: 'POST', body: '{}' });
   }
   updateWorkflowDraft(id: string, definition: WorkflowDefinition): Promise<WorkflowVersion> {
     return this.request('/workflows/' + encodeURIComponent(id) + '/draft', { method: 'PATCH', body: JSON.stringify(definition) });

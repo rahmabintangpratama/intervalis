@@ -190,6 +190,125 @@ func TestScriptAndWorkflowVersionLifecyclePostgres(t *testing.T) {
 	}
 }
 
+func TestRestorePublishedDefinitionVersionCreatesNewDraftPostgres(t *testing.T) {
+	st, ctx := openWorkflowIntegrationStore(t)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("e", 64)
+	script, err := st.CreateScript(ctx, ScriptInput{
+		Name: "restore-script-" + integrationSuffix(), Runtime: "python", Image: image,
+		Source: "print('version one')", Parameters: json.RawMessage(`{"region":{"type":"string"}}`),
+		Outputs: json.RawMessage(`{"count":{"type":"integer"}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptV1, err := st.PublishScript(ctx, script.ID, []string{image})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateScriptDraft(ctx, script.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateScriptDraft(ctx, script.ID, ScriptInput{
+		Name: script.Name, Runtime: "python", Image: image, Source: "print('version two')",
+		Parameters: json.RawMessage(`{"region":{"type":"string"},"limit":{"type":"integer"}}`),
+		Outputs:    json.RawMessage(`{"count":{"type":"integer"},"rows":{"type":"integer"}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PublishScript(ctx, script.ID, []string{image}); err != nil {
+		t.Fatal(err)
+	}
+	scriptRestored, err := st.CreateScriptDraftFromVersion(ctx, script.ID, scriptV1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scriptRestored.Version != 3 || scriptRestored.PublishedAt != nil || scriptRestored.Source != scriptV1.Source ||
+		scriptRestored.Runtime != scriptV1.Runtime || scriptRestored.Image != scriptV1.Image ||
+		!jsonEqual(scriptRestored.Parameters, scriptV1.Parameters) || !jsonEqual(scriptRestored.Outputs, scriptV1.Outputs) {
+		t.Fatalf("restored script draft does not match immutable v1 payload: %#v", scriptRestored)
+	}
+	if _, err := st.CreateScriptDraftFromVersion(ctx, script.ID, scriptV1.ID); err == nil {
+		t.Fatal("restoring over an existing unpublished script draft should fail")
+	}
+	foreignScript, err := st.CreateScript(ctx, ScriptInput{Name: "restore-foreign-" + integrationSuffix(), Runtime: "python", Image: image, Source: "print('foreign')"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateScriptDraftFromVersion(ctx, foreignScript.ID, scriptV1.ID); !IsNoRows(err) {
+		t.Fatalf("script version from a different definition returned %v, want not found", err)
+	}
+	if _, err := st.CreateScriptDraftFromVersion(ctx, foreignScript.ID, foreignScript.Versions[0].ID); !IsNoRows(err) {
+		t.Fatalf("unpublished script version returned %v, want not found", err)
+	}
+	var foreignActor uuid.UUID
+	if err := st.Pool.QueryRow(ctx, `INSERT INTO intervalis_users(email,password_hash,role) VALUES($1,'unused','operator') RETURNING id`, "restore-scope-"+integrationSuffix()+"@example.test").Scan(&foreignActor); err != nil {
+		t.Fatal(err)
+	}
+	foreignWorkspace, err := st.CreateWorkspace(ctx, foreignActor, "Version restore scoped workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopedContext := WithWorkspace(ctx, foreignWorkspace)
+	scopedScript, err := st.CreateScript(scopedContext, ScriptInput{Name: "restore-scoped-" + integrationSuffix(), Runtime: "python", Image: image, Source: "print('scoped')"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateScriptDraftFromVersion(scopedContext, script.ID, scriptV1.ID); !IsNoRows(err) {
+		t.Fatalf("cross-workspace script restore returned %v, want not found", err)
+	}
+	if _, err := st.CreateScriptDraftFromVersion(scopedContext, scopedScript.ID, scriptV1.ID); !IsNoRows(err) {
+		t.Fatalf("cross-workspace script version restore returned %v, want not found", err)
+	}
+
+	workflowV1Definition := workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Original task", ScriptVersionID: scriptV1.ID.String()}}}
+	workflowRecord, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "restore-workflow-" + integrationSuffix(), Definition: workflowV1Definition})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflowV1, err := st.PublishWorkflow(ctx, workflowRecord.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateWorkflowDraft(ctx, workflowRecord.ID); err != nil {
+		t.Fatal(err)
+	}
+	workflowV2Definition := workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Edited task", ScriptVersionID: scriptV1.ID.String()}}}
+	if _, err := st.UpdateWorkflowDraft(ctx, workflowRecord.ID, workflowV2Definition); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PublishWorkflow(ctx, workflowRecord.ID); err != nil {
+		t.Fatal(err)
+	}
+	workflowRestored, err := st.CreateWorkflowDraftFromVersion(ctx, workflowRecord.ID, workflowV1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if workflowRestored.Version != 3 || workflowRestored.PublishedAt != nil || len(workflowRestored.Definition.Tasks) != 1 ||
+		workflowRestored.Definition.Tasks[0].Name != "Original task" {
+		t.Fatalf("restored workflow draft does not match immutable v1 definition: %#v", workflowRestored)
+	}
+	if _, err := st.CreateWorkflowDraftFromVersion(ctx, workflowRecord.ID, workflowV1.ID); err == nil {
+		t.Fatal("restoring over an existing unpublished workflow draft should fail")
+	}
+	foreignWorkflow, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "restore-foreign-workflow-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateWorkflowDraftFromVersion(ctx, foreignWorkflow.ID, workflowV1.ID); !IsNoRows(err) {
+		t.Fatalf("workflow version from a different definition returned %v, want not found", err)
+	}
+	scopedWorkflow, err := st.CreateWorkflow(scopedContext, WorkflowInput{Name: "restore-scoped-workflow-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateWorkflowDraftFromVersion(scopedContext, workflowRecord.ID, workflowV1.ID); !IsNoRows(err) {
+		t.Fatalf("cross-workspace workflow restore returned %v, want not found", err)
+	}
+	if _, err := st.CreateWorkflowDraftFromVersion(scopedContext, scopedWorkflow.ID, workflowV1.ID); !IsNoRows(err) {
+		t.Fatalf("cross-workspace workflow version restore returned %v, want not found", err)
+	}
+}
+
 func TestWorkflowExecutionAdvancesAtomicallyPostgres(t *testing.T) {
 	st, ctx := openWorkflowIntegrationStore(t)
 	image := "python:3.12-alpine@sha256:" + strings.Repeat("b", 64)

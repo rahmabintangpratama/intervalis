@@ -388,16 +388,23 @@
     } finally { saving = false; }
   }
 
-  async function createScriptDraft() {
-    if (!scriptDetail) return;
-    saving = true;
-    error = '';
-    try {
-      await api.createScriptDraft(scriptDetail.id);
-      await loadRoute();
-      success = 'Draft created from the latest version.';
-    } catch (value) { error = errorText(value); }
-    finally { saving = false; }
+  function createScriptDraftFrom(version: ScriptVersion) {
+    if (!scriptDetail || scriptDraft || !version.published_at || !canOperate) return;
+    requestConfirmation({
+      title: 'Create draft from this script version?',
+      description: 'Intervalis will copy this immutable version into a new editable draft.',
+      resource: `${scriptDetail.name} · v${version.version}`,
+      consequence: 'The published version and any runs using it remain unchanged. The new draft becomes the current editable version.',
+      confirmLabel: 'Create draft'
+    }, async () => {
+      saving = true;
+      error = '';
+      try {
+        await api.createScriptDraftFromVersion(scriptDetail!.id, version.id);
+        await loadRoute();
+        success = `New draft created from script version ${version.version}.`;
+      } finally { saving = false; }
+    });
   }
 
   function publishScript() {
@@ -434,16 +441,23 @@
     } finally { saving = false; }
   }
 
-  async function createWorkflowDraft() {
-    if (!workflowDetail) return;
-    saving = true;
-    error = '';
-    try {
-      await api.createWorkflowDraft(workflowDetail.id);
-      await loadRoute();
-      success = 'Draft created from the latest version.';
-    } catch (value) { error = errorText(value); }
-    finally { saving = false; }
+  function createWorkflowDraftFrom(version: WorkflowVersion) {
+    if (!workflowDetail || workflowDraft || !version.published_at || !canOperate) return;
+    requestConfirmation({
+      title: 'Create draft from this workflow version?',
+      description: 'Intervalis will copy this immutable workflow graph into a new editable draft.',
+      resource: `${workflowDetail.name} · v${version.version}`,
+      consequence: 'The published graph and existing runs remain unchanged. The new draft becomes the current editable version.',
+      confirmLabel: 'Create draft'
+    }, async () => {
+      saving = true;
+      error = '';
+      try {
+        await api.createWorkflowDraftFromVersion(workflowDetail!.id, version.id);
+        await loadRoute();
+        success = `New draft created from workflow version ${version.version}.`;
+      } finally { saving = false; }
+    });
   }
 
   function addTask() {
@@ -969,11 +983,12 @@
     </form>
   {:else if resource === 'scripts' && mode === 'detail' && scriptDetail}
     <div class="definition-detail-heading"><div><p class="record-id mono">{scriptDetail.id}</p><p class="detail-subtitle">{scriptDetail.description || 'No description'}</p></div><div class="definition-actions">
-      {#if canOperate && !scriptDraft && scriptDetail.versions?.length}<button class="button quiet" onclick={createScriptDraft} disabled={saving}>Create draft from latest</button>{/if}
+      {#if canOperate && !scriptDraft && activeScriptVersion?.published_at}<button class="button quiet" onclick={() => createScriptDraftFrom(activeScriptVersion!)} disabled={saving}>Create draft from v{activeScriptVersion.version}</button>{/if}
       {#if canOperate && scriptDraft && !scriptReadOnly}<button class="button quiet" onclick={testScriptDraft} disabled={saving || !form.source.trim() || !form.image.trim() || scriptTestInputBytes > 32 * 1024}>{saving ? 'Saving and testing…' : 'Save and test draft'}</button>{/if}
       {#if canOperate && scriptDraft && !scriptReadOnly}<button class="button quiet" onclick={saveScript} disabled={saving || !scriptDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishScript} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
     </div></div>
     <div class="version-bar"><label for="script-version">Version history</label><div class="select-control-wrap version-select"><select id="script-version" class="text-input select-control" bind:value={selectedScriptVersionId} onchange={(event) => chooseScriptVersion(event.currentTarget.value)}>{#each scriptDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if scriptReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
+    {#if canOperate && scriptDraft && scriptReadOnly}<p class="version-note">A draft already exists. Publish or finish that draft before creating another one from version history.</p>{/if}
     {#if activeScriptVersion}<div class="definition-form">
       <section class="definition-panel"><div class="definition-panel-heading"><div><h2>{scriptReadOnly ? 'Published source' : 'Draft source'}</h2><p>Published versions are immutable. Create a new draft to make changes.</p>{#if !scriptReadOnly && canOperate}<p>Save and test uses the workspace-scoped saved draft. Inputs are validated against its declared parameter schema, and testing does not publish a version.</p>{/if}</div></div>
         <div class="form-grid"><div class="field full"><label for="script-name-detail">Name</label><input id="script-name-detail" class="text-input" bind:value={form.name} readonly={scriptReadOnly || !canOperate} /></div>
@@ -1007,7 +1022,7 @@
     </form>
   {:else if resource === 'workflows' && mode === 'detail' && workflowDetail}
     <div class="definition-detail-heading"><div><p class="record-id mono">{workflowDetail.id}</p><p class="detail-subtitle">{workflowDetail.description || 'No description'}</p></div><div class="definition-actions">
-      {#if canOperate && !workflowDraft && workflowDetail.versions?.length}<button class="button quiet" onclick={createWorkflowDraft} disabled={saving}>Create draft from latest</button>{/if}
+      {#if canOperate && !workflowDraft && activeWorkflowVersion?.published_at}<button class="button quiet" onclick={() => createWorkflowDraftFrom(activeWorkflowVersion!)} disabled={saving}>Create draft from v{activeWorkflowVersion.version}</button>{/if}
       {#if canOperate && workflowReadOnly && activeWorkflowVersion?.published_at}
         <div class="field run-input-field"><label for="workflow-run-input">Workflow inputs (JSON object)</label><textarea id="workflow-run-input" class="code-editor json-editor" bind:value={workflowRunInputText} spellcheck="false" disabled={saving}></textarea></div>
         <button class="button primary" onclick={triggerWorkflowRun} disabled={saving}>{saving ? 'Starting…' : 'Start run'}</button>
@@ -1015,6 +1030,7 @@
       {#if canOperate && workflowDraft && !workflowReadOnly}<button class="button quiet" onclick={checkWorkflow} disabled={saving}>Check structure</button><button class="button quiet" onclick={saveWorkflow} disabled={saving || !workflowDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishWorkflow} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
     </div></div>
     <div class="version-bar"><label for="workflow-version">Version history</label><div class="select-control-wrap version-select"><select id="workflow-version" class="text-input select-control" bind:value={selectedWorkflowVersionId} onchange={(event) => chooseWorkflowVersion(event.currentTarget.value)}>{#each workflowDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if workflowReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
+    {#if canOperate && workflowDraft && workflowReadOnly}<p class="version-note">A draft already exists. Publish or finish that draft before creating another one from version history.</p>{/if}
     {#if activeWorkflowVersion}
       <section class="definition-panel graph-panel"><div class="definition-panel-heading"><div><h2>{workflowReadOnly ? 'Published graph' : 'Workflow graph'}</h2><p>Each dependency connects a prerequisite task to the task that waits for it.</p></div>{#if canOperate && !workflowReadOnly}<button class="button quiet compact" onclick={addTask} disabled={tasks.length >= 100}>Add task</button>{/if}</div>
         {#if tasks.length === 0}<div class="graph-empty">No tasks in this version.{#if canOperate && !workflowReadOnly}<span> Add a task to begin.</span>{/if}</div>{:else}
@@ -1145,6 +1161,7 @@
   .definition-detail-heading .record-id { margin: 0; }
   .detail-subtitle { margin: 5px 0 0; color: var(--muted); line-height: 1.45; }
   .version-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .version-note { color: var(--muted); font-size: 12px; margin: -4px 0 14px; }
   .version-select { width: min(100%, 390px); }
   .read-only-tag, .draft-tag { color: var(--muted); font-size: 11px; }
   .draft-tag { color: var(--warning); }
