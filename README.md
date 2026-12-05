@@ -10,7 +10,7 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. This reposi
 - Validate workflow DAG structure and published script-version references.
 - Start manual workflow runs; independent tasks and dependencies are queued durably and workflow state advances transactionally.
 - Pass bounded JSON inputs to workflow runs, map literals and workflow/task output references into declared script parameters, and persist schema-validated structured task outputs for dependency tasks and run inspection.
-- Create cron, fixed interval, and one-time schedules pinned to published workflow versions; supply bounded JSON workflow inputs, configure timezone, catch-up/skip, overlap policy, and concurrency; inspect occurrence history and pause/resume schedules.
+- Create and edit cron, fixed interval, and one-time schedules pinned to published workflow versions; supply bounded JSON workflow inputs, configure timezone, catch-up/skip, overlap policy, and concurrency; inspect occurrence history and pause/resume schedules. Schedule edits retain existing run snapshots and record workspace-scoped configuration history and audit events.
 - Preview a bounded set of nominal schedule occurrences before creation, and inspect authenticated Runner capacity and admission telemetry from the Runs screen.
 - Request an explicit historical schedule backfill over a half-open range of up to 31 days and 100 nominal occurrences; occurrence identity is idempotent and overlap limits remain in force.
 - Administrators can provision instance-wide admin/operator/viewer accounts, reset passwords, deactivate accounts, and inspect the account audit trail. Viewers are read-only for public mutations.

@@ -592,6 +592,179 @@ func TestScheduleCoalescesLargeBacklogAndRotatesSchedulesPostgres(t *testing.T) 
 	}
 }
 
+func TestScheduleRevisionsPreserveOccurrencesAndEnforceWorkspaceScopePostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	var owner, outsider uuid.UUID
+	if err := st.Pool.QueryRow(ctx, `INSERT INTO intervalis_users(email,password_hash,role) VALUES($1,'test-hash','admin') RETURNING id`, "schedule-revision-owner-"+integrationSuffix()+"@example.test").Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Pool.QueryRow(ctx, `INSERT INTO intervalis_users(email,password_hash,role) VALUES($1,'test-hash','operator') RETURNING id`, "schedule-revision-outsider-"+integrationSuffix()+"@example.test").Scan(&outsider); err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := st.CreateWorkspace(ctx, owner, "Schedule revision workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherWorkspace, err := st.CreateWorkspace(ctx, outsider, "Other schedule workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaceCtx := WithWorkspace(ctx, workspace)
+	otherCtx := WithWorkspace(ctx, otherWorkspace)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("c", 64)
+	script := createPublishedScript(t, st, workspaceCtx, "schedule-revision-script", image)
+	wf, err := st.CreateWorkflow(workspaceCtx, WorkflowInput{Name: "schedule-revision-workflow-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Run", ScriptVersionID: script.ID.String()}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfVersion, err := st.PublishWorkflow(workspaceCtx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Minute)
+	oldOccurrenceAt := now.Add(-time.Minute)
+	created, err := st.CreateScheduleWithActor(workspaceCtx, owner, ScheduleInput{Name: "revision before", WorkflowVersionID: wfVersion.ID, Inputs: json.RawMessage(`{"batch":"before"}`), Kind: "once", Timezone: "UTC", StartsAt: oldOccurrenceAt, OnceAt: &oldOccurrenceAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, created.ID) })
+	if count, err := st.TickSchedules(workspaceCtx, now, 10); err != nil || count != 1 {
+		t.Fatalf("materialize initial one-time occurrence count=%d err=%v", count, err)
+	}
+	beforeOccurrences, err := st.ListScheduledOccurrences(workspaceCtx, created.ID, 10)
+	if err != nil || len(beforeOccurrences) != 1 || beforeOccurrences[0].WorkflowRunID == nil {
+		t.Fatalf("initial occurrence history=%#v err=%v", beforeOccurrences, err)
+	}
+	oldRun, err := st.GetWorkflowRun(workspaceCtx, *beforeOccurrences[0].WorkflowRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialHistory, err := st.ListScheduleRevisions(workspaceCtx, created.ID, 10)
+	if err != nil || len(initialHistory) != 1 || initialHistory[0].Revision != 1 || initialHistory[0].ActorID == nil || *initialHistory[0].ActorID != owner {
+		t.Fatalf("creation revision history=%#v err=%v", initialHistory, err)
+	}
+
+	newStart := now.Add(2 * time.Minute)
+	updated, err := st.UpdateSchedule(workspaceCtx, created.ID, owner, ScheduleInput{Name: "revision after", WorkflowVersionID: wfVersion.ID, Inputs: json.RawMessage(`{"batch":"after"}`), Kind: "interval", IntervalSeconds: 60, Timezone: "UTC", StartsAt: newStart})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.NextRunAt == nil || !updated.NextRunAt.Equal(newStart) {
+		t.Fatalf("edited interval cursor=%v want first future interval %v", updated.NextRunAt, newStart)
+	}
+	if updated.Enabled {
+		t.Fatal("editing an exhausted one-time schedule unexpectedly re-enabled it")
+	}
+	afterOccurrences, err := st.ListScheduledOccurrences(workspaceCtx, created.ID, 10)
+	if err != nil || len(afterOccurrences) != 1 || afterOccurrences[0].ID != beforeOccurrences[0].ID || !afterOccurrences[0].OccurrenceAt.Equal(oldOccurrenceAt) || afterOccurrences[0].WorkflowRunID == nil || *afterOccurrences[0].WorkflowRunID != *beforeOccurrences[0].WorkflowRunID {
+		t.Fatalf("schedule edit changed prior occurrence history: before=%#v after=%#v err=%v", beforeOccurrences, afterOccurrences, err)
+	}
+	newRun, err := st.GetWorkflowRun(workspaceCtx, *afterOccurrences[0].WorkflowRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !jsonEqual(newRun.InputSnapshot, oldRun.InputSnapshot) || !jsonEqual(newRun.InputSnapshot, json.RawMessage(`{"batch":"before"}`)) {
+		t.Fatalf("schedule edit changed prior workflow input snapshot from %s to %s", oldRun.InputSnapshot, newRun.InputSnapshot)
+	}
+	history, err := st.ListScheduleRevisions(workspaceCtx, created.ID, 10)
+	if err != nil || len(history) != 2 || history[0].Revision != 2 || history[1].Revision != 1 {
+		t.Fatalf("revision history order=%#v err=%v, want revisions [2,1]", history, err)
+	}
+	var config ScheduleInput
+	if err := json.Unmarshal(history[0].Config, &config); err != nil || config.Name != "revision after" || history[0].ActorID == nil || *history[0].ActorID != owner {
+		t.Fatalf("latest schedule revision=%#v decoded config=%#v err=%v", history[0], config, err)
+	}
+	if _, err := st.ListScheduleRevisions(otherCtx, created.ID, 10); !IsNoRows(err) {
+		t.Fatalf("cross-workspace revision list returned %v, want not found", err)
+	}
+	if _, err := st.UpdateSchedule(otherCtx, created.ID, outsider, ScheduleInput{Name: "cross-scope", WorkflowVersionID: wfVersion.ID, Kind: "interval", IntervalSeconds: 60, Timezone: "UTC", StartsAt: newStart}); !IsNoRows(err) {
+		t.Fatalf("cross-workspace update returned %v, want not found", err)
+	}
+	if _, err := st.UpdateSchedule(workspaceCtx, created.ID, owner, ScheduleInput{Name: "invalid", WorkflowVersionID: wfVersion.ID, Inputs: json.RawMessage(`[]`), Kind: "interval", IntervalSeconds: 60, Timezone: "UTC", StartsAt: newStart}); !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("malformed edited inputs returned %v, want ErrInvalidSchedule", err)
+	}
+	unchanged, err := st.ListScheduleRevisions(workspaceCtx, created.ID, 10)
+	if err != nil || len(unchanged) != 2 {
+		t.Fatalf("invalid edit changed revision history: %#v err=%v", unchanged, err)
+	}
+}
+
+func TestScheduleEditRejectsPastOneTimeWhenEnabledPostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("f", 64)
+	script := createPublishedScript(t, st, ctx, "schedule-edit-once-script", image)
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "schedule-edit-once-workflow-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Run", ScriptVersionID: script.ID.String()}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfv, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().UTC().Add(time.Hour).Truncate(time.Minute)
+	schedule, err := st.CreateSchedule(ctx, ScheduleInput{Name: "future once", WorkflowVersionID: wfv.ID, Kind: "once", Timezone: "UTC", StartsAt: future, OnceAt: &future})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, schedule.ID) })
+	past := time.Now().UTC().Add(-time.Minute)
+	_, err = st.UpdateSchedule(ctx, schedule.ID, uuid.New(), ScheduleInput{Name: "past once", WorkflowVersionID: wfv.ID, Kind: "once", Timezone: "UTC", StartsAt: past, OnceAt: &past})
+	if !errors.Is(err, ErrScheduleExhausted) {
+		t.Fatalf("enabled one-time schedule edit returned %v, want ErrScheduleExhausted", err)
+	}
+	history, err := st.ListScheduleRevisions(ctx, schedule.ID, 10)
+	if err != nil || len(history) != 1 {
+		t.Fatalf("rejected edit changed history: %#v err=%v", history, err)
+	}
+}
+
+func TestScheduleEditPreservesUnmaterializedDueCursorPostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("9", 64)
+	script := createPublishedScript(t, st, ctx, "schedule-edit-due-script", image)
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "schedule-edit-due-workflow-" + integrationSuffix(), Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "run", Name: "Run", ScriptVersionID: script.ID.String()}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfv, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+	schedule, err := st.CreateSchedule(ctx, ScheduleInput{Name: "due recurring", WorkflowVersionID: wfv.ID, Kind: "interval", IntervalSeconds: 60, Timezone: "UTC", StartsAt: due})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, schedule.ID) })
+	if schedule.NextRunAt == nil || !schedule.NextRunAt.Equal(due) {
+		t.Fatalf("initial due cursor=%v want %v", schedule.NextRunAt, due)
+	}
+	_, err = st.UpdateSchedule(ctx, schedule.ID, uuid.New(), ScheduleInput{Name: "new recurring", WorkflowVersionID: wfv.ID, Kind: "interval", IntervalSeconds: 120, Timezone: "UTC", StartsAt: time.Now().UTC().Add(time.Hour)})
+	if !errors.Is(err, ErrScheduleDue) {
+		t.Fatalf("edit with an unmaterialized due occurrence returned %v, want ErrScheduleDue", err)
+	}
+	var nextRun time.Time
+	if err := st.Pool.QueryRow(ctx, `SELECT next_run_at FROM schedules WHERE id=$1`, schedule.ID).Scan(&nextRun); err != nil {
+		t.Fatal(err)
+	}
+	if !nextRun.Equal(due) {
+		t.Fatalf("rejected edit changed due cursor from %s to %s", due, nextRun)
+	}
+	history, err := st.ListScheduleRevisions(ctx, schedule.ID, 10)
+	if err != nil || len(history) != 1 {
+		t.Fatalf("rejected due edit changed revision history: %#v err=%v", history, err)
+	}
+}
+
 func disableScheduleTestResidue(t *testing.T, st *Store, ctx context.Context) {
 	t.Helper()
 	if _, err := st.Pool.Exec(ctx, `UPDATE schedules SET enabled=false,next_run_at=NULL WHERE name IN ('recovery','overlap','one-time')`); err != nil {

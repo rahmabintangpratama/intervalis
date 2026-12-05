@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added workspace-authorized schedule editing with atomic cursor updates, immutable configuration revisions, creator/change attribution, audited pause/resume, and explicit conflicts for due or exhausted occurrences.
 - Hardened Runner HTTP requests to reject redirects, preventing bearer credentials and artifact data from being forwarded to redirected endpoints.
 - Added operator reconciliation controls for unknown workflow tasks and workspace-editor retry actions with explicit consequences. Reconciled successes now keep polling while dependent tasks execute, and transient role-check failures remain visible.
 - Added bounded schedule-level JSON inputs. Scheduled and backfilled runs snapshot inputs, resolve root and dependency mappings, and pin scoped secret versions when each run is materialized.

@@ -161,6 +161,12 @@ export interface ScheduleInput {
   once_at?: string; misfire_policy: 'catch_up' | 'skip'; misfire_grace_seconds: number;
   catchup_limit: number; overlap_policy: 'forbid' | 'allow'; max_concurrent: number;
 }
+export interface ScheduleRevision {
+  revision: number;
+  actor_id?: string | null;
+  created_at: string;
+  config: ScheduleInput;
+}
 export interface SchedulePreviewInput {
   kind: 'cron' | 'interval' | 'once';
   cron_expression?: string;
@@ -567,6 +573,13 @@ export class IntervalisApi {
   }
   createSchedule(input: ScheduleInput): Promise<ScheduleRecord> {
     return this.request('/schedules', { method: 'POST', body: JSON.stringify(input) });
+  }
+  updateSchedule(id: string, input: ScheduleInput): Promise<ScheduleRecord> {
+    return this.request('/schedules/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify(input) });
+  }
+  async listScheduleRevisions(id: string): Promise<ScheduleRevision[]> {
+    const payload = await this.request<{ items?: ScheduleRevision[] }>('/schedules/' + encodeURIComponent(id) + '/revisions?limit=50');
+    return payload.items ?? [];
   }
   async previewSchedule(input: SchedulePreviewInput): Promise<string[]> {
     const payload = await this.request<{ items?: string[] }>('/schedules/preview', {

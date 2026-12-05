@@ -28,6 +28,12 @@ globalThis.fetch = async (url, init = {}) => {
   if (String(url).endsWith('/schedules/schedule-3/occurrences')) {
     return Response.json({ items: [{ id: 'occurrence-1', schedule_id: 'schedule-3', occurrence_at: '2026-12-05T12:00:00Z', state: 'queued', created_at: '2026-12-05T12:00:00Z' }] });
   }
+  if (String(url).endsWith('/schedules/schedule-3/revisions?limit=50')) {
+    return Response.json({ items: [{ revision: 2, actor_id: 'user-4', created_at: '2026-12-05T12:00:00Z', config: { name: 'Daily export' } }] });
+  }
+  if (String(url).endsWith('/schedules/schedule-3') && init.method === 'PUT') {
+    return Response.json({ id: 'schedule-3', ...JSON.parse(init.body), enabled: true });
+  }
   if (String(url).endsWith('/schedules/schedule-3/enabled')) {
     return Response.json({ id: 'schedule-3', enabled: JSON.parse(init.body).enabled });
   }
@@ -95,9 +101,20 @@ const occurrences = await api.listScheduleOccurrences('schedule-3');
 assert.equal(occurrences[0].state, 'queued');
 assert.equal(requests[7].url, '/api/v1/schedules/schedule-3/occurrences');
 
+const revisedSchedule = await api.updateSchedule('schedule-3', scheduleInput);
+assert.equal(revisedSchedule.id, 'schedule-3');
+assert.equal(requests.at(-1).url, '/api/v1/schedules/schedule-3');
+assert.equal(requests.at(-1).init.method, 'PUT');
+assert.deepEqual(JSON.parse(requests.at(-1).init.body), scheduleInput);
+
+const revisions = await api.listScheduleRevisions('schedule-3');
+assert.equal(revisions[0].revision, 2);
+assert.equal(revisions[0].actor_id, 'user-4');
+assert.equal(requests.at(-1).url, '/api/v1/schedules/schedule-3/revisions?limit=50');
+
 const updatedSchedule = await api.setScheduleEnabled('schedule-3', false);
 assert.equal(updatedSchedule.enabled, false);
-assert.equal(requests[8].init.method, 'POST');
-assert.equal(requests[8].init.body, JSON.stringify({ enabled: false }));
+assert.equal(requests.at(-1).init.method, 'POST');
+assert.equal(requests.at(-1).init.body, JSON.stringify({ enabled: false }));
 
-console.log('API adapter smoke passed: workspace-scoped workflow/recovery/schedule routes and validation issue handling.');
+console.log('API adapter smoke passed: workspace-scoped workflow/recovery/schedule edit, history, and validation routes.');

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +16,7 @@ import (
 
 var ErrInvalidSchedule = errors.New("invalid schedule")
 var ErrScheduleExhausted = errors.New("schedule has no future occurrence")
+var ErrScheduleDue = errors.New("schedule has an occurrence awaiting scheduler processing")
 var ErrInvalidBackfill = errors.New("invalid schedule backfill")
 var ErrBackfillLimitExceeded = errors.New("backfill occurrence limit exceeded")
 
@@ -56,6 +58,14 @@ type ScheduleInput struct {
 	CatchupLimit        int             `json:"catchup_limit,omitempty"`
 	OverlapPolicy       string          `json:"overlap_policy,omitempty"`
 	MaxConcurrent       int             `json:"max_concurrent,omitempty"`
+}
+
+type ScheduleRevision struct {
+	ScheduleID uuid.UUID       `json:"schedule_id"`
+	Revision   int64           `json:"revision"`
+	ActorID    *uuid.UUID      `json:"actor_id,omitempty"`
+	Config     json.RawMessage `json:"config"`
+	CreatedAt  time.Time       `json:"created_at"`
 }
 
 type ScheduledOccurrence struct {
@@ -201,6 +211,15 @@ func firstBackfillOccurrence(spec scheduler.Spec, from time.Time) (time.Time, bo
 }
 
 func (s *Store) CreateSchedule(ctx context.Context, input ScheduleInput) (Schedule, error) {
+	return s.createSchedule(ctx, uuid.Nil, input)
+}
+
+// CreateScheduleWithActor records the authenticated creator in revision history.
+func (s *Store) CreateScheduleWithActor(ctx context.Context, actor uuid.UUID, input ScheduleInput) (Schedule, error) {
+	return s.createSchedule(ctx, actor, input)
+}
+
+func (s *Store) createSchedule(ctx context.Context, actor uuid.UUID, input ScheduleInput) (Schedule, error) {
 	if len(input.Inputs) == 0 {
 		input.Inputs = json.RawMessage(`{}`)
 	}
@@ -229,8 +248,14 @@ func (s *Store) CreateSchedule(ctx context.Context, input ScheduleInput) (Schedu
 	if input.Timezone == "" {
 		return Schedule{}, fmt.Errorf("%w: timezone is required", ErrInvalidSchedule)
 	}
-	if input.Name == "" || len(input.Name) > 120 {
+	if strings.TrimSpace(input.Name) == "" || len(input.Name) > 120 {
 		return Schedule{}, fmt.Errorf("%w: name must be 1 to 120 characters", ErrInvalidSchedule)
+	}
+	if input.Kind == string(scheduler.KindInterval) && (input.IntervalSeconds < 1 || input.IntervalSeconds > 365*24*60*60) {
+		return Schedule{}, fmt.Errorf("%w: interval_seconds must be between 1 and 31536000", ErrInvalidSchedule)
+	}
+	if input.Kind != string(scheduler.KindInterval) && input.IntervalSeconds != 0 {
+		return Schedule{}, fmt.Errorf("%w: interval_seconds is only valid for interval schedules", ErrInvalidSchedule)
 	}
 	if input.MisfireGraceSeconds < 0 || input.MisfireGraceSeconds > 86400 {
 		return Schedule{}, fmt.Errorf("%w: misfire_grace_seconds must be between 0 and 86400", ErrInvalidSchedule)
@@ -341,6 +366,14 @@ func (s *Store) CreateSchedule(ctx context.Context, input ScheduleInput) (Schedu
 	if err != nil {
 		return Schedule{}, err
 	}
+	if err := insertScheduleRevision(ctx, tx, result.ID, workspace, 1, actor, input); err != nil {
+		return Schedule{}, err
+	}
+	if actor != uuid.Nil {
+		if err := insertAudit(ctx, tx, actor, "schedule.created", "schedule", result.ID.String(), map[string]any{"revision": 1}); err != nil {
+			return Schedule{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return Schedule{}, err
 	}
@@ -371,16 +404,302 @@ func (s *Store) ListSchedules(ctx context.Context, limit int) ([]Schedule, error
 	return items, rows.Err()
 }
 
+// UpdateSchedule replaces editable configuration as one transaction. Existing
+// occurrences and runs retain the configuration with which they were created.
+func (s *Store) UpdateSchedule(ctx context.Context, id, actor uuid.UUID, input ScheduleInput) (Schedule, error) {
+	input, spec, _, scheduleInputs, err := prepareScheduleInput(input)
+	if err != nil {
+		return Schedule{}, err
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Schedule{}, err
+	}
+	defer tx.Rollback(ctx)
+	query, args := `SELECT id,name,workflow_version_id,inputs,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress FROM schedules WHERE id=$1`, []any{id}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		query += ` AND workspace_id=$2`
+		args = append(args, workspace)
+	}
+	current, err := scanSchedule(tx.QueryRow(ctx, query+` FOR UPDATE`, args...))
+	if err != nil {
+		return Schedule{}, err
+	}
+	if current.NextRunAt != nil && !current.NextRunAt.After(time.Now().UTC()) {
+		return Schedule{}, ErrScheduleDue
+	}
+	if err := validateScheduleDefinitionTx(ctx, tx, input, scheduleInputs); err != nil {
+		return Schedule{}, err
+	}
+	next, exists, err := nextScheduleOccurrenceAfter(spec, time.Now().UTC())
+	if err != nil {
+		return Schedule{}, fmt.Errorf("%w: %v", ErrInvalidSchedule, err)
+	}
+	if current.Enabled && !exists {
+		return Schedule{}, ErrScheduleExhausted
+	}
+	var nextRunAt *time.Time
+	if exists {
+		nextRunAt = &next
+	}
+	workspace, scoped := workspaceID(ctx)
+	if !scoped {
+		if err := tx.QueryRow(ctx, `SELECT workspace_id FROM schedules WHERE id=$1`, id).Scan(&workspace); err != nil {
+			return Schedule{}, err
+		}
+	}
+	query = `UPDATE schedules SET name=$2,workflow_version_id=$3,inputs=$4::jsonb,kind=$5,cron_expression=$6,interval_seconds=NULLIF($7,0),timezone=$8,starts_at=$9,once_at=$10,misfire_policy=$11,misfire_grace_seconds=$12,catchup_limit=$13,overlap_policy=$14,max_concurrent=$15,next_run_at=$16,revision=revision+1,updated_at=clock_timestamp(),catchup_progress=0 WHERE id=$1`
+	args = []any{id, input.Name, input.WorkflowVersionID, input.Inputs, input.Kind, input.CronExpression, input.IntervalSeconds, input.Timezone, input.StartsAt, input.OnceAt, input.MisfirePolicy, input.MisfireGraceSeconds, input.CatchupLimit, input.OverlapPolicy, input.MaxConcurrent, nextRunAt}
+	if scoped {
+		query += ` AND workspace_id=$17`
+		args = append(args, workspace)
+	}
+	query += ` AND (next_run_at IS NULL OR next_run_at > clock_timestamp())`
+	result, err := scanSchedule(tx.QueryRow(ctx, query+` RETURNING id,name,workflow_version_id,inputs,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress`, args...))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Schedule{}, ErrScheduleDue
+		}
+		return Schedule{}, err
+	}
+	var revision int64
+	if err := tx.QueryRow(ctx, `SELECT revision FROM schedules WHERE id=$1`, id).Scan(&revision); err != nil {
+		return Schedule{}, err
+	}
+	if err := insertScheduleRevision(ctx, tx, id, workspace, revision, actor, input); err != nil {
+		return Schedule{}, err
+	}
+	if err := insertAudit(ctx, tx, actor, "schedule.updated", "schedule", id.String(), map[string]any{"revision": revision}); err != nil {
+		return Schedule{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Schedule{}, err
+	}
+	return result, nil
+}
+
+func (s *Store) ListScheduleRevisions(ctx context.Context, id uuid.UUID, limit int) ([]ScheduleRevision, error) {
+	query, args := `SELECT workspace_id FROM schedules WHERE id=$1`, []any{id}
+	workspace, scoped := workspaceID(ctx)
+	if scoped {
+		query += ` AND workspace_id=$2`
+		args = append(args, workspace)
+	}
+	if err := s.Pool.QueryRow(ctx, query, args...).Scan(&workspace); err != nil {
+		return nil, err
+	}
+	if limit < 1 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT schedule_id,revision,actor_id,config,created_at FROM schedule_revisions WHERE schedule_id=$1 AND workspace_id=$2 ORDER BY revision DESC LIMIT $3`, id, workspace, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ScheduleRevision, 0)
+	for rows.Next() {
+		var item ScheduleRevision
+		if err := rows.Scan(&item.ScheduleID, &item.Revision, &item.ActorID, &item.Config, &item.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func insertScheduleRevision(ctx context.Context, tx pgx.Tx, scheduleID, workspaceID uuid.UUID, revision int64, actor uuid.UUID, input ScheduleInput) error {
+	config, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	var actorID any
+	if actor != uuid.Nil {
+		actorID = actor
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO schedule_revisions(schedule_id,workspace_id,revision,actor_id,config) VALUES($1,$2,$3,$4,$5::jsonb)`, scheduleID, workspaceID, revision, actorID, config)
+	return err
+}
+
+func prepareScheduleInput(input ScheduleInput) (ScheduleInput, scheduler.Spec, time.Time, map[string]json.RawMessage, error) {
+	if len(input.Inputs) == 0 {
+		input.Inputs = json.RawMessage(`{}`)
+	}
+	var values map[string]json.RawMessage
+	if len(input.Inputs) > 32*1024 || json.Unmarshal(input.Inputs, &values) != nil || values == nil {
+		return input, scheduler.Spec{}, time.Time{}, nil, fmt.Errorf("%w: inputs must be a JSON object no larger than 32 KiB", ErrInvalidSchedule)
+	}
+	if input.MisfirePolicy == "" {
+		input.MisfirePolicy = string(scheduler.MisfireCatchUp)
+	}
+	if input.Kind == string(scheduler.KindOnce) && input.StartsAt.IsZero() && input.OnceAt != nil {
+		input.StartsAt = *input.OnceAt
+	}
+	if input.MisfireGraceSeconds == 0 {
+		input.MisfireGraceSeconds = 60
+	}
+	if input.CatchupLimit == 0 {
+		input.CatchupLimit = 3
+	}
+	if input.OverlapPolicy == "" {
+		input.OverlapPolicy = string(scheduler.OverlapForbid)
+	}
+	if input.MaxConcurrent == 0 {
+		input.MaxConcurrent = 1
+	}
+	if input.Timezone == "" || strings.TrimSpace(input.Name) == "" || len(input.Name) > 120 {
+		return input, scheduler.Spec{}, time.Time{}, nil, fmt.Errorf("%w: name and timezone are required; name must be no longer than 120 characters", ErrInvalidSchedule)
+	}
+	if input.Kind == string(scheduler.KindInterval) && (input.IntervalSeconds < 1 || input.IntervalSeconds > 365*24*60*60) {
+		return input, scheduler.Spec{}, time.Time{}, nil, fmt.Errorf("%w: interval_seconds must be between 1 and 31536000", ErrInvalidSchedule)
+	}
+	if input.Kind != string(scheduler.KindInterval) && input.IntervalSeconds != 0 {
+		return input, scheduler.Spec{}, time.Time{}, nil, fmt.Errorf("%w: interval_seconds is only valid for interval schedules", ErrInvalidSchedule)
+	}
+	if input.MisfireGraceSeconds < 0 || input.MisfireGraceSeconds > 86400 {
+		return input, scheduler.Spec{}, time.Time{}, nil, fmt.Errorf("%w: misfire_grace_seconds must be between 0 and 86400", ErrInvalidSchedule)
+	}
+	spec := scheduler.Spec{Kind: scheduler.Kind(input.Kind), CronExpression: input.CronExpression, Interval: time.Duration(input.IntervalSeconds) * time.Second, Timezone: input.Timezone, StartsAt: input.StartsAt, OnceAt: input.OnceAt, MisfirePolicy: scheduler.MisfirePolicy(input.MisfirePolicy), MisfireGrace: time.Duration(input.MisfireGraceSeconds) * time.Second, CatchupLimit: input.CatchupLimit, OverlapPolicy: scheduler.OverlapPolicy(input.OverlapPolicy), MaxConcurrent: input.MaxConcurrent}
+	if err := scheduler.Validate(spec); err != nil {
+		return input, scheduler.Spec{}, time.Time{}, nil, fmt.Errorf("%w: %v", ErrInvalidSchedule, err)
+	}
+	next, err := scheduler.FirstOccurrence(spec)
+	if err != nil {
+		return input, scheduler.Spec{}, time.Time{}, nil, fmt.Errorf("%w: %v", ErrInvalidSchedule, err)
+	}
+	if spec.Kind != scheduler.KindInterval {
+		input.IntervalSeconds = 0
+	}
+	if spec.Kind != scheduler.KindCron {
+		input.CronExpression = ""
+	}
+	return input, spec, next, values, nil
+}
+
+func nextScheduleOccurrenceAfter(spec scheduler.Spec, now time.Time) (time.Time, bool, error) {
+	first, err := scheduler.FirstOccurrence(spec)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if first.After(now) {
+		return first, true, nil
+	}
+	switch spec.Kind {
+	case scheduler.KindOnce:
+		return time.Time{}, false, nil
+	case scheduler.KindCron:
+		return scheduler.NextOccurrence(spec, now)
+	case scheduler.KindInterval:
+		elapsed := now.Sub(first)
+		maxDuration := time.Duration(1<<63 - 1)
+		if elapsed >= maxDuration-spec.Interval {
+			return time.Time{}, false, errors.New("schedule interval is too old for safe cursor calculation")
+		}
+		steps := elapsed/spec.Interval + 1
+		return first.Add(steps * spec.Interval), true, nil
+	default:
+		return time.Time{}, false, fmt.Errorf("unsupported schedule kind %q", spec.Kind)
+	}
+}
+
+func validateScheduleDefinitionTx(ctx context.Context, tx pgx.Tx, input ScheduleInput, scheduleInputs map[string]json.RawMessage) error {
+	query, args := `SELECT v.definition FROM workflow_versions v WHERE v.id=$1 AND v.published_at IS NOT NULL`, []any{input.WorkflowVersionID}
+	if workspace, scoped := workspaceID(ctx); scoped {
+		query = `SELECT v.definition FROM workflow_versions v JOIN workflow_definitions d ON d.id=v.workflow_id WHERE v.id=$1 AND v.published_at IS NOT NULL AND d.workspace_id=$2`
+		args = append(args, workspace)
+	}
+	var raw []byte
+	if err := tx.QueryRow(ctx, query+` FOR SHARE`, args...).Scan(&raw); err != nil {
+		return err
+	}
+	var definition workflow.Definition
+	if err := json.Unmarshal(raw, &definition); err != nil {
+		return err
+	}
+	if issues := workflow.Validate(definition); len(issues) > 0 {
+		return &WorkflowValidationError{Issues: issues}
+	}
+	if issues := workflow.ValidateWorkflowReferences(definition, scheduleInputs); len(issues) > 0 {
+		return fmt.Errorf("%w: %s", ErrInvalidSchedule, issues[0].Error())
+	}
+	versionIDs := make([]uuid.UUID, 0, len(definition.Tasks))
+	seen := make(map[uuid.UUID]bool, len(definition.Tasks))
+	for _, task := range definition.Tasks {
+		if len(task.DependsOn) == 0 {
+			values, err := workflow.ResolveInputs(task, scheduleInputs, nil)
+			if err != nil {
+				return fmt.Errorf("%w: %s", ErrInvalidSchedule, err.Error())
+			}
+			versionID, err := uuid.Parse(task.ScriptVersionID)
+			if err != nil {
+				return &WorkflowValidationError{Issues: []workflow.Issue{{TaskID: task.ID, Field: "script_version_id", Message: "must be a UUID"}}}
+			}
+			if err := validateTaskInputValues(ctx, tx, versionID, values); err != nil {
+				return fmt.Errorf("%w: task %q: %v", ErrInvalidSchedule, task.ID, err)
+			}
+		}
+		versionID, err := uuid.Parse(task.ScriptVersionID)
+		if err != nil {
+			return &WorkflowValidationError{Issues: []workflow.Issue{{TaskID: task.ID, Field: "script_version_id", Message: "must be a UUID"}}}
+		}
+		if !seen[versionID] {
+			seen[versionID] = true
+			versionIDs = append(versionIDs, versionID)
+		}
+	}
+	var count int
+	if workspace, scoped := workspaceID(ctx); scoped {
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM script_versions sv JOIN script_definitions sd ON sd.id=sv.script_id WHERE sv.id=ANY($1::uuid[]) AND sv.published_at IS NOT NULL AND sd.workspace_id=$2`, versionIDs, workspace).Scan(&count); err != nil {
+			return err
+		}
+	} else if err := tx.QueryRow(ctx, `SELECT count(*) FROM script_versions WHERE id=ANY($1::uuid[]) AND published_at IS NOT NULL`, versionIDs).Scan(&count); err != nil {
+		return err
+	}
+	if count != len(versionIDs) {
+		return &WorkflowValidationError{Issues: []workflow.Issue{{Field: "tasks", Message: "every task must reference an existing published script version"}}}
+	}
+	return nil
+}
+
 func (s *Store) SetScheduleEnabled(ctx context.Context, id uuid.UUID, enabled bool) (Schedule, error) {
+	return s.setScheduleEnabled(ctx, id, uuid.Nil, enabled)
+}
+
+// SetScheduleEnabledByActor updates schedule availability and records the
+// authenticated workspace editor who made the change.
+func (s *Store) SetScheduleEnabledByActor(ctx context.Context, id, actor uuid.UUID, enabled bool) (Schedule, error) {
+	return s.setScheduleEnabled(ctx, id, actor, enabled)
+}
+
+func (s *Store) setScheduleEnabled(ctx context.Context, id, actor uuid.UUID, enabled bool) (Schedule, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Schedule{}, err
+	}
+	defer tx.Rollback(ctx)
 	query := `UPDATE schedules SET enabled=$2,updated_at=clock_timestamp() WHERE id=$1 AND (NOT $2 OR next_run_at IS NOT NULL)`
 	args := []any{id, enabled}
 	if workspace, scoped := workspaceID(ctx); scoped {
 		query += ` AND workspace_id=$3`
 		args = append(args, workspace)
 	}
-	result, err := scanSchedule(s.Pool.QueryRow(ctx, query+` RETURNING id,name,workflow_version_id,inputs,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress`, args...))
+	result, err := scanSchedule(tx.QueryRow(ctx, query+` RETURNING id,name,workflow_version_id,inputs,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress`, args...))
+	if err == nil {
+		if actor != uuid.Nil {
+			action := "schedule.paused"
+			if enabled {
+				action = "schedule.enabled"
+			}
+			if err := insertAudit(ctx, tx, actor, action, "schedule", id.String(), map[string]any{"enabled": enabled}); err != nil {
+				return Schedule{}, err
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Schedule{}, err
+		}
+		return result, nil
+	}
 	if !errors.Is(err, pgx.ErrNoRows) || !enabled {
-		return result, err
+		return Schedule{}, err
 	}
 	var exists bool
 	query = `SELECT EXISTS(SELECT 1 FROM schedules WHERE id=$1)`
@@ -389,7 +708,7 @@ func (s *Store) SetScheduleEnabled(ctx context.Context, id uuid.UUID, enabled bo
 		query += ` AND workspace_id=$2`
 		args = append(args, workspace)
 	}
-	if err := s.Pool.QueryRow(ctx, query, args...).Scan(&exists); err != nil {
+	if err := tx.QueryRow(ctx, query, args...).Scan(&exists); err != nil {
 		return Schedule{}, err
 	}
 	if !exists {

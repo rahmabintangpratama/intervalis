@@ -3,7 +3,7 @@
   import ConfirmDialog from './ConfirmDialog.svelte';
   import {
     ApiError, type IntervalisApi, type ScheduleInput, type SchedulePreviewInput, type ScheduleRecord,
-    type ScheduledOccurrence, type WorkflowVersion
+    type ScheduledOccurrence, type ScheduleRevision, type WorkflowVersion
   } from './lib/api';
   import { timeLabel } from './lib/format';
   import Icon from './lib/Icon.svelte';
@@ -24,6 +24,9 @@
   let success = '';
   let schedules: ScheduleRecord[] = [];
   let occurrences: ScheduledOccurrence[] = [];
+  let revisions: ScheduleRevision[] = [];
+  let revisionError = '';
+  let editingSchedule = false;
   let publishedVersions: PublishedVersionOption[] = [];
   let formName = '';
   let workflowVersionId = '';
@@ -128,7 +131,17 @@
         await loadPublishedVersions();
       } else if (mode === 'detail') {
         const record = schedules.find((item) => item.id === resourceId);
+        editingSchedule = false;
         occurrences = record ? await api.listScheduleOccurrences(record.id) : [];
+        revisions = [];
+        revisionError = '';
+        if (record) {
+          try { revisions = await api.listScheduleRevisions(record.id); }
+          catch (value) {
+            revisionError = errorText(value);
+            if (value instanceof ApiError && value.status === 401) onConnect();
+          }
+        }
       } else {
         occurrences = [];
       }
@@ -219,7 +232,40 @@
     }
   }
 
-  async function createSchedule(event: SubmitEvent) {
+  async function beginEditSchedule(record: ScheduleRecord) {
+    error = '';
+    success = '';
+    try {
+      await loadPublishedVersions();
+      formName = record.name;
+      workflowVersionId = record.workflow_version_id;
+      workflowInputsText = JSON.stringify(record.inputs ?? {}, null, 2);
+      kind = record.kind as ScheduleInput['kind'];
+      cronExpression = record.cron_expression ?? '';
+      intervalSeconds = record.interval_seconds ?? 3600;
+      timezone = record.timezone;
+      startsAtLocal = localInputAt(new Date(record.starts_at), record.timezone);
+      onceAtLocal = localInputAt(new Date(record.once_at ?? record.starts_at), record.timezone);
+      misfirePolicy = record.misfire_policy as ScheduleInput['misfire_policy'];
+      misfireGraceSeconds = record.misfire_grace_seconds;
+      catchupLimit = record.catchup_limit;
+      overlapPolicy = record.overlap_policy as ScheduleInput['overlap_policy'];
+      maxConcurrent = record.max_concurrent;
+      editingSchedule = true;
+    } catch (value) {
+      error = errorText(value);
+      if (value instanceof ApiError && value.status === 401) onConnect();
+    }
+  }
+
+  function cancelEditSchedule() {
+    editingSchedule = false;
+    error = '';
+    previewItems = [];
+    previewInputKey = '';
+  }
+
+  async function submitSchedule(event: SubmitEvent) {
     event.preventDefault();
     error = '';
     success = '';
@@ -275,8 +321,17 @@
 
     saving = true;
     try {
-      const created = await api.createSchedule(input);
-      navigate('/schedules/' + encodeURIComponent(created.id));
+      if (editingSchedule && selectedSchedule) {
+        const updated = await api.updateSchedule(selectedSchedule.id, input);
+        schedules = schedules.map((item) => item.id === updated.id ? updated : item);
+        editingSchedule = false;
+        success = 'Schedule updated. Previously recorded occurrences and runs remain unchanged.';
+        try { revisions = await api.listScheduleRevisions(updated.id); revisionError = ''; }
+        catch (value) { revisionError = errorText(value); }
+      } else {
+        const created = await api.createSchedule(input);
+        navigate('/schedules/' + encodeURIComponent(created.id));
+      }
     } catch (value) {
       error = errorText(value);
       if (value instanceof ApiError && value.status === 401) onConnect();
@@ -432,7 +487,7 @@
 
 <section class="schedule-center">
   <div class="page-heading">
-    <div><p class="eyebrow">Recurring automation</p><h1>{mode === 'detail' && selectedSchedule ? selectedSchedule.name : title}</h1><p class="page-description">Attach a published workflow version to a durable schedule.</p></div>
+    <div><p class="eyebrow">Recurring automation</p><h1>{mode === 'detail' && selectedSchedule ? selectedSchedule.name : title}</h1><p class="page-description">{editingSchedule ? 'Update the schedule configuration and preview its future occurrences.' : 'Attach a published workflow version to a durable schedule.'}</p></div>
     {#if mode === 'list' && canOperate}<button class="button primary" onclick={() => navigate('/schedules/new')}>Create schedule</button>{/if}
   </div>
 
@@ -459,10 +514,10 @@
     {/if}
   {:else if mode === 'new' && !canOperate}
     <section class="schedule-empty"><h2>Operator access required</h2><p>Your account can inspect schedules but cannot create them.</p></section>
-  {:else if mode === 'new'}
-    <form class="schedule-form" onsubmit={createSchedule}>
+  {:else if mode === 'new' || (mode === 'detail' && editingSchedule)}
+    <form class="schedule-form" onsubmit={submitSchedule}>
       <section class="schedule-panel">
-        <div class="schedule-panel-heading"><div><h2>Schedule definition</h2><p>Schedules pin an immutable published workflow version and are enabled immediately after creation.</p></div></div>
+        <div class="schedule-panel-heading"><div><h2>Schedule definition</h2><p>{editingSchedule ? 'Changes affect future schedule generation. Recorded occurrences and workflow runs keep their original configuration.' : 'Schedules pin an immutable published workflow version and are enabled immediately after creation.'}</p></div></div>
         <div class="schedule-grid">
           <div class="schedule-field full"><label for="schedule-name">Name</label><input id="schedule-name" class="text-input" bind:value={formName} maxlength="120" required /></div>
           <div class="schedule-field full"><label for="workflow-version">Published workflow version</label><div class="schedule-select-wrap"><select id="workflow-version" class="text-input select-control" bind:value={workflowVersionId} required disabled={!publishedVersions.length}><option value="">Choose a published workflow version</option>{#each publishedVersions as version (version.id)}<option value={version.id}>{version.label}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !publishedVersions.length}<small>Publish a workflow version before creating a schedule. <a href="/workflows" onclick={(event) => { event.preventDefault(); navigate('/workflows'); }}>Open workflows</a></small>{/if}</div>
@@ -494,12 +549,12 @@
           <div class="schedule-field"><label for="overlap-policy">Overlap policy</label><div class="schedule-select-wrap"><select id="overlap-policy" class="text-input select-control" bind:value={overlapPolicy}><option value="forbid">Forbid overlap</option><option value="allow">Allow bounded overlap</option></select><Icon className="select-indicator" name="chevron-down" size="sm" /></div><small>{overlapPolicy === 'forbid' ? 'At most one queued or running occurrence is allowed; overlapping occurrences are skipped.' : 'Permit multiple active occurrences up to the configured concurrency limit.'}</small></div>
           {#if overlapPolicy === 'allow'}<div class="schedule-field"><label for="max-concurrent">Maximum concurrent occurrences</label><input id="max-concurrent" class="text-input" type="number" min="1" max="100" step="1" bind:value={maxConcurrent} required /><small>Aggregate overlap cap, from 1 to 100.</small></div>{/if}
         </div>
-        <p class="schedule-warning">Creation enables the schedule immediately. Review the start time and policies before submitting.</p>
+        <p class="schedule-warning">{editingSchedule ? 'Review the new cursor and policy values before saving. Existing occurrence identities are preserved.' : 'Creation enables the schedule immediately. Review the start time and policies before submitting.'}</p>
       </section>
-      <div class="schedule-actions"><button type="button" class="button quiet" onclick={() => navigate('/schedules')}>Cancel</button><button type="submit" class="button primary" disabled={saving || !publishedVersions.length}>{saving ? 'Creating…' : 'Create schedule'}</button></div>
+      <div class="schedule-actions">{#if editingSchedule}<button type="button" class="button quiet" onclick={cancelEditSchedule} disabled={saving}>Cancel</button>{:else}<button type="button" class="button quiet" onclick={() => navigate('/schedules')}>Cancel</button>{/if}<button type="submit" class="button primary" disabled={saving || !publishedVersions.length}>{saving ? (editingSchedule ? 'Saving…' : 'Creating…') : editingSchedule ? 'Save schedule' : 'Create schedule'}</button></div>
     </form>
   {:else if selectedSchedule}
-    <div class="schedule-detail-top"><div><p class="record-id mono">{selectedSchedule.id}</p><p class="schedule-detail-subtitle">Pinned workflow version <span class="mono">{selectedSchedule.workflow_version_id}</span></p></div><div class="schedule-actions inline-actions"><span class="state-text" class:success={selectedSchedule.enabled} class:muted={!selectedSchedule.enabled}><span class="state-dot"></span>{selectedSchedule.enabled ? 'Enabled' : 'Paused'}</span>{#if canOperate}<button class="button quiet" disabled={saving} onclick={() => toggleEnabled(selectedSchedule!)}>{saving ? 'Updating…' : selectedSchedule.enabled ? 'Pause schedule' : 'Enable schedule'}</button>{/if}<button class="button quiet" onclick={() => navigate('/schedules')}>All schedules</button></div></div>
+    <div class="schedule-detail-top"><div><p class="record-id mono">{selectedSchedule.id}</p><p class="schedule-detail-subtitle">Pinned workflow version <span class="mono">{selectedSchedule.workflow_version_id}</span></p></div><div class="schedule-actions inline-actions"><span class="state-text" class:success={selectedSchedule.enabled} class:muted={!selectedSchedule.enabled}><span class="state-dot"></span>{selectedSchedule.enabled ? 'Enabled' : 'Paused'}</span>{#if canOperate}<button class="button quiet" disabled={saving} onclick={() => void beginEditSchedule(selectedSchedule!)}>Edit schedule</button><button class="button quiet" disabled={saving} onclick={() => toggleEnabled(selectedSchedule!)}>{saving ? 'Updating…' : selectedSchedule.enabled ? 'Pause schedule' : 'Enable schedule'}</button>{/if}<button class="button quiet" onclick={() => navigate('/schedules')}>All schedules</button></div></div>
     <section class="schedule-summary">
       <div><span class="eyebrow">Trigger</span><strong>{selectedSchedule.kind === 'cron' ? 'Cron' : selectedSchedule.kind === 'interval' ? 'Fixed interval' : 'One-time'}</strong><span class="mono">{schedulePattern(selectedSchedule)}</span></div>
       <div><span class="eyebrow">Timezone</span><strong>{selectedSchedule.timezone}</strong><span>Start {dateInTimezone(selectedSchedule.starts_at, selectedSchedule.timezone)}</span></div>
@@ -508,6 +563,11 @@
     <section class="schedule-panel"><div class="schedule-panel-heading"><div><h2>Workflow inputs</h2><p>These non-secret values are pinned to every scheduled occurrence.</p></div></div><pre class="schedule-input-snapshot">{JSON.stringify(selectedSchedule.inputs ?? {}, null, 2)}</pre></section>
     <section class="schedule-panel schedule-policy-detail"><div class="schedule-panel-heading"><div><h2>Execution policy</h2><p>These policies determine how delayed and overlapping occurrences are handled.</p></div></div>
       <div class="schedule-policy-grid"><div><span class="eyebrow">Misfire</span><strong>{selectedSchedule.misfire_policy === 'catch_up' ? 'Catch up' : 'Skip'}</strong><span>{selectedSchedule.misfire_grace_seconds}s grace · {selectedSchedule.catchup_limit} catch-up limit</span></div><div><span class="eyebrow">Overlap</span><strong>{selectedSchedule.overlap_policy === 'forbid' ? 'Forbid' : 'Allow bounded overlap'}</strong><span>{selectedSchedule.overlap_policy === 'forbid' ? 'Maximum 1 active occurrence' : `${selectedSchedule.max_concurrent} active occurrences maximum`}</span></div></div>
+    </section>
+    <section class="schedule-panel revision-panel"><div class="schedule-panel-heading"><div><h2>Configuration history</h2><p>Saved changes record the actor and a non-secret configuration snapshot.</p></div><span class="eyebrow">{revisions.length} revisions</span></div>
+      {#if revisionError}<p class="preview-error" role="alert">Could not load revision history: {revisionError}</p>
+      {:else if !revisions.length}<p class="revision-empty">No revision history is available yet.</p>
+      {:else}<ol class="revision-list">{#each revisions as revision (revision.revision)}<li><div class="revision-heading"><strong>Revision {revision.revision}</strong><time datetime={revision.created_at}>Saved {dateInTimezone(revision.created_at, selectedSchedule.timezone)}</time></div><p>Changed by <span class="mono revision-actor" title={revision.actor_id ?? 'System migration'}>{revision.actor_id ?? 'System (migration)'}</span></p><details><summary>View saved configuration</summary><pre class="schedule-input-snapshot">{JSON.stringify(revision.config, null, 2)}</pre></details></li>{/each}</ol>{/if}
     </section>
     {#if canOperate}<section class="schedule-panel backfill-panel"><div class="schedule-panel-heading"><div><h2>Historical backfill</h2><p>Materialize nominal occurrences for an explicit past range. This does not move the live schedule cursor.</p></div></div><div class="schedule-grid"><div class="schedule-field"><label for="backfill-from">Start · your local time (inclusive)</label><input id="backfill-from" class="text-input" type="datetime-local" bind:value={backfillFromLocal} required /></div><div class="schedule-field"><label for="backfill-through">End · your local time (exclusive)</label><input id="backfill-through" class="text-input" type="datetime-local" bind:value={backfillThroughLocal} required /></div></div><p class="backfill-note">Range is [start, end), up to 31 days and 100 nominal occurrences per request. Existing occurrence identities are skipped. Current overlap limits apply.</p><div class="backfill-actions"><button class="button quiet" onclick={loadBackfillPreview} disabled={backfillPending || saving || backfillPreviewLoading}>{backfillPreviewLoading ? 'Calculating…' : 'Preview range'}</button><button class="button primary" onclick={askBackfill} disabled={backfillPending || saving || backfillPreviewLoading || !backfillPreview || backfillPreviewKey !== backfillInputKey || backfillPreview.overLimit}>{backfillPreview?.overLimit ? 'Narrow range to continue' : 'Review backfill'}</button></div>{#if backfillError}<p class="preview-error" role="alert">{backfillError}</p>{/if}{#if backfillPreviewError}<p class="preview-error" role="alert">{backfillPreviewError}</p>{/if}{#if backfillPreview && backfillPreviewKey === backfillInputKey}<section class="backfill-preview" aria-labelledby="backfill-preview-title" aria-live="polite"><div class="backfill-preview-heading"><h3 id="backfill-preview-title">Nominal occurrence preview</h3><span>{backfillPreview.overLimit ? 'More than 100' : backfillPreview.items.length} {backfillPreview.items.length === 1 ? 'occurrence' : 'occurrences'}</span></div><p>All listed times are inside the selected half-open range. Existing occurrence IDs and overlap limits are checked transactionally at submission; available capacity can still affect execution.</p>{#if backfillPreview.overLimit}<p class="preview-error">This range exceeds the 100-occurrence limit. Narrow it and preview again.</p>{/if}{#if !backfillPreview.items.length}<p class="backfill-empty">No nominal occurrences fall within this range.</p>{:else}<ol class="backfill-occurrence-list">{#each backfillPreview.items as item, index (`${item}-${index}`)}<li><span>Occurrence {index + 1}</span><time datetime={item}>{dateInTimezone(item, selectedSchedule.timezone)}</time></li>{/each}</ol>{/if}</section>{/if}</section>{/if}
     <section class="schedule-panel occurrence-panel"><div class="schedule-panel-heading"><div><h2>Occurrences</h2><p>Recent scheduled times and their materialized outcome.</p></div><span class="eyebrow">{occurrences.length} records</span></div>
@@ -588,6 +648,17 @@
   .schedule-summary strong, .schedule-policy-grid strong { overflow-wrap: anywhere; font-size: 12px; font-weight: 600; }
   .schedule-summary > div > span:last-child, .schedule-policy-grid > div > span:last-child { overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
   .schedule-policy-detail { margin-bottom: 14px; }
+  .revision-panel { margin-bottom: 14px; }
+  .revision-empty { margin: 0; color: var(--muted); font-size: 12px; }
+  .revision-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+  .revision-list > li { display: grid; min-width: 0; gap: 8px; border: 1px solid var(--line); border-radius: var(--control-radius); background: color-mix(in srgb, var(--ink) 1.5%, var(--surface)); padding: 12px; }
+  .revision-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 12px; }
+  .revision-heading time, .revision-list p { color: var(--muted); font-size: 11px; }
+  .revision-list p { min-width: 0; margin: 0; }
+  .revision-actor { overflow-wrap: anywhere; }
+  .revision-list details { min-width: 0; }
+  .revision-list summary { width: fit-content; color: var(--accent); cursor: pointer; font-size: 11px; }
+  .revision-list pre { margin-top: 8px; }
   .schedule-policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .schedule-policy-grid .eyebrow { margin: 0; }
   .backfill-panel { display: grid; justify-items: start; gap: 12px; }

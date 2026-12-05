@@ -109,6 +109,92 @@ func TestScheduleOccurrenceListIsWorkspaceScopedPostgres(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil || len(payload.Items) != 1 || payload.Items[0].ScheduleID != schedule.ID {
 		t.Fatalf("schedule occurrence response=%s err=%v", response.Body.String(), err)
 	}
+	requestRoute := func(method, path, workspace, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("X-Intervalis-Workspace-ID", workspace)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionToken})
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "https://intervalis.example")
+			req.Header.Set(csrfHeaderName, csrfToken)
+			req.AddCookie(&http.Cookie{Name: csrfCookieName, Value: csrfToken})
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		return recorder
+	}
+	createdAt := onceAt.Add(48 * time.Hour)
+	createInput := store.ScheduleInput{Name: "schedule-api-created", WorkflowVersionID: workflowVersion.ID, Kind: "once", Timezone: "UTC", StartsAt: createdAt, OnceAt: &createdAt, MisfirePolicy: "catch_up", MisfireGraceSeconds: 60, CatchupLimit: 3, OverlapPolicy: "forbid", MaxConcurrent: 1}
+	createBody, err := json.Marshal(createInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createResponse := requestRoute(http.MethodPost, "/api/v1/schedules", workspaceID.String(), string(createBody))
+	if createResponse.Code != http.StatusCreated {
+		t.Fatalf("schedule create returned %d: %s", createResponse.Code, createResponse.Body.String())
+	}
+	var createdSchedule store.Schedule
+	if err := json.Unmarshal(createResponse.Body.Bytes(), &createdSchedule); err != nil {
+		t.Fatal(err)
+	}
+	createdRevisions, err := st.ListScheduleRevisions(workspaceCtx, createdSchedule.ID, 10)
+	if err != nil || len(createdRevisions) != 1 || createdRevisions[0].ActorID == nil || *createdRevisions[0].ActorID != actorID {
+		t.Fatalf("created schedule revisions=%#v err=%v, want authenticated creator", createdRevisions, err)
+	}
+	var createdAuditActor uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT actor_user_id FROM intervalis_audit_events WHERE action='schedule.created' AND target_id=$1`, createdSchedule.ID.String()).Scan(&createdAuditActor); err != nil || createdAuditActor != actorID {
+		t.Fatalf("schedule creation audit actor=%s err=%v, want %s", createdAuditActor, err, actorID)
+	}
+	pauseResponse := requestRoute(http.MethodPost, "/api/v1/schedules/"+createdSchedule.ID.String()+"/enabled", workspaceID.String(), `{"enabled":false}`)
+	var pausedSchedule store.Schedule
+	if pauseResponse.Code != http.StatusOK || json.Unmarshal(pauseResponse.Body.Bytes(), &pausedSchedule) != nil || pausedSchedule.Enabled {
+		t.Fatalf("schedule pause returned %d: %s", pauseResponse.Code, pauseResponse.Body.String())
+	}
+	var pauseAuditActor uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT actor_user_id FROM intervalis_audit_events WHERE action='schedule.paused' AND target_id=$1`, createdSchedule.ID.String()).Scan(&pauseAuditActor); err != nil || pauseAuditActor != actorID {
+		t.Fatalf("schedule pause audit actor=%s err=%v, want %s", pauseAuditActor, err, actorID)
+	}
+	updatedAt := onceAt.Add(24 * time.Hour)
+	updateInput := store.ScheduleInput{
+		Name: "schedule-api-once-updated", WorkflowVersionID: workflowVersion.ID, Kind: "once",
+		Timezone: "UTC", StartsAt: updatedAt, OnceAt: &updatedAt, MisfirePolicy: "catch_up",
+		MisfireGraceSeconds: 60, CatchupLimit: 3, OverlapPolicy: "forbid", MaxConcurrent: 1,
+	}
+	updateBody, err := json.Marshal(updateInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedResponse := requestRoute(http.MethodPut, "/api/v1/schedules/"+schedule.ID.String(), workspaceID.String(), string(updateBody))
+	if updatedResponse.Code != http.StatusOK {
+		t.Fatalf("schedule update returned %d: %s", updatedResponse.Code, updatedResponse.Body.String())
+	}
+	var updatedSchedule store.Schedule
+	if err := json.Unmarshal(updatedResponse.Body.Bytes(), &updatedSchedule); err != nil || updatedSchedule.Name != updateInput.Name {
+		t.Fatalf("updated schedule=%s err=%v", updatedResponse.Body.String(), err)
+	}
+	revisionsResponse := requestRoute(http.MethodGet, "/api/v1/schedules/"+schedule.ID.String()+"/revisions", workspaceID.String(), "")
+	if revisionsResponse.Code != http.StatusOK {
+		t.Fatalf("schedule revisions returned %d: %s", revisionsResponse.Code, revisionsResponse.Body.String())
+	}
+	var revisionsPayload struct {
+		Items []store.ScheduleRevision `json:"items"`
+	}
+	if err := json.Unmarshal(revisionsResponse.Body.Bytes(), &revisionsPayload); err != nil || len(revisionsPayload.Items) < 2 {
+		t.Fatalf("schedule revisions=%s err=%v, want creation and edit revisions", revisionsResponse.Body.String(), err)
+	}
+	var revisionConfig struct {
+		Name string `json:"name"`
+	}
+	if revisionsPayload.Items[0].ActorID == nil || *revisionsPayload.Items[0].ActorID != actorID || json.Unmarshal(revisionsPayload.Items[0].Config, &revisionConfig) != nil || revisionConfig.Name != updateInput.Name {
+		t.Fatalf("latest revision=%#v, want current actor and updated configuration", revisionsPayload.Items[0])
+	}
+	if _, err := pool.Exec(ctx, `UPDATE schedules SET next_run_at=clock_timestamp()-interval '1 second' WHERE id=$1`, schedule.ID); err != nil {
+		t.Fatal(err)
+	}
+	dueResponse := requestRoute(http.MethodPut, "/api/v1/schedules/"+schedule.ID.String(), workspaceID.String(), string(updateBody))
+	if dueResponse.Code != http.StatusConflict || !strings.Contains(dueResponse.Body.String(), "due occurrence") {
+		t.Fatalf("editing a schedule with a due occurrence returned %d: %s", dueResponse.Code, dueResponse.Body.String())
+	}
 	otherWorkspace, err := st.CreateWorkspace(ctx, actorID, "Other schedule workspace")
 	if err != nil {
 		t.Fatal(err)
@@ -116,5 +202,13 @@ func TestScheduleOccurrenceListIsWorkspaceScopedPostgres(t *testing.T) {
 	denied := request(otherWorkspace.ID.String())
 	if denied.Code != http.StatusNotFound {
 		t.Fatalf("cross-workspace schedule occurrence request returned %d: %s", denied.Code, denied.Body.String())
+	}
+	deniedRevisions := requestRoute(http.MethodGet, "/api/v1/schedules/"+schedule.ID.String()+"/revisions", otherWorkspace.ID.String(), "")
+	if deniedRevisions.Code != http.StatusNotFound {
+		t.Fatalf("cross-workspace schedule revisions returned %d: %s", deniedRevisions.Code, deniedRevisions.Body.String())
+	}
+	deniedUpdate := requestRoute(http.MethodPut, "/api/v1/schedules/"+schedule.ID.String(), otherWorkspace.ID.String(), string(updateBody))
+	if deniedUpdate.Code != http.StatusNotFound {
+		t.Fatalf("cross-workspace schedule update returned %d: %s", deniedUpdate.Code, deniedUpdate.Body.String())
 	}
 }
