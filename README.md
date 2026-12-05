@@ -115,7 +115,7 @@ To restore an external-PostgreSQL bundle into a new Compose project, install `py
 
 `restore-compose-preflight.sh` is also available for a read-only validation of checksums, the PostgreSQL archive, and artifact archive member types. Replacement of an existing project, rollback of an interrupted restore, TLS certificate restoration, and restore testing on production-like infrastructure remain operational limitations. Never extract a bundle into live storage or replace an existing database manually.
 
-Run `deployments/test-restore-empty-guard.sh` to verify the restore database guard against a fresh disposable PostgreSQL 17 container plus synthetic schema, function, and extension objects. It applies 0.5 CPU/256 MiB limits and removes only the container it creates.
+Run `deployments/test-restore-empty-guard.sh` to verify the restore database guard against fresh disposable PostgreSQL 10 and 17 containers plus synthetic schema, function, and extension objects. It applies 0.5 CPU/256 MiB limits and removes only containers it creates.
 
 `INTERVALIS_ALLOWED_IMAGES` must use verified digest-pinned references by default. Mutable tags are rejected. Set `DEV_ALLOW_MUTABLE_IMAGES=true` only in disposable development; never carry that flag into an operational installation. The Runner uses the configured allowlist and does not accept image pull credentials from the browser.
 
