@@ -326,6 +326,213 @@ func TestScheduleOverlapPolicyAndOneTimeExhaustionPostgres(t *testing.T) {
 	}
 }
 
+func TestScheduledWorkflowInputsAndDependencyMappingsPostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("e", 64)
+	producerScript, err := st.CreateScript(ctx, ScriptInput{
+		Name: "scheduled-input-producer-" + integrationSuffix(), Runtime: "python", Image: image, Source: "print('producer')",
+		Parameters: json.RawMessage(`{"region":{"type":"string"},"required":["region"]}`),
+		Outputs:    json.RawMessage(`{"item":{"type":"string"},"required":["item"]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	producer, err := st.PublishScript(ctx, producerScript.ID, []string{image})
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumerScript, err := st.CreateScript(ctx, ScriptInput{
+		Name: "scheduled-input-consumer-" + integrationSuffix(), Runtime: "python", Image: image, Source: "print('consumer')",
+		Parameters: json.RawMessage(`{"item":{"type":"string"},"required":["item"]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := st.PublishScript(ctx, consumerScript.ID, []string{image})
+	if err != nil {
+		t.Fatal(err)
+	}
+	definition := workflow.Definition{Tasks: []workflow.Task{
+		{ID: "producer", Name: "Producer", ScriptVersionID: producer.ID.String(), Inputs: map[string]json.RawMessage{"region": json.RawMessage(`{"$ref":{"scope":"workflow","path":"region"}}`)}},
+		{ID: "consumer", Name: "Consumer", ScriptVersionID: consumer.ID.String(), DependsOn: []string{"producer"}, Inputs: map[string]json.RawMessage{"item": json.RawMessage(`{"$ref":{"scope":"task","task":"producer","path":"item"}}`)}},
+	}}
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "scheduled-input-workflow-" + integrationSuffix(), Definition: definition})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfv, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := json.RawMessage(`{"region":"west"}`)
+	now := time.Now().UTC().Truncate(time.Minute)
+	missingInputAt := now.Add(time.Minute)
+	if _, err := st.CreateSchedule(ctx, ScheduleInput{Name: "missing-input-" + integrationSuffix(), WorkflowVersionID: wfv.ID, Inputs: json.RawMessage(`{}`), Kind: "once", Timezone: "UTC", StartsAt: missingInputAt, OnceAt: &missingInputAt}); !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("schedule with a missing required workflow input returned %v, want ErrInvalidSchedule", err)
+	}
+	if _, err := st.CreateSchedule(ctx, ScheduleInput{Name: "invalid-input-" + integrationSuffix(), WorkflowVersionID: wfv.ID, Inputs: json.RawMessage(`[]`), Kind: "once", Timezone: "UTC", StartsAt: missingInputAt, OnceAt: &missingInputAt}); !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("schedule with a non-object input returned %v, want ErrInvalidSchedule", err)
+	}
+
+	occurrenceAt := now.Add(-time.Minute)
+	schedule, err := st.CreateSchedule(ctx, ScheduleInput{Name: "scheduled-input-" + integrationSuffix(), WorkflowVersionID: wfv.ID, Inputs: inputs, Kind: "once", Timezone: "UTC", StartsAt: occurrenceAt, OnceAt: &occurrenceAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, schedule.ID) })
+	if !jsonEqual(schedule.Inputs, inputs) {
+		t.Fatalf("schedule input snapshot=%s want %s", schedule.Inputs, inputs)
+	}
+	processed, err := st.TickSchedules(ctx, now, 10)
+	if err != nil || processed != 1 {
+		t.Fatalf("tick scheduled input workflow processed=%d err=%v, want one", processed, err)
+	}
+	occurrences, err := st.ListScheduledOccurrences(ctx, schedule.ID, 10)
+	if err != nil || len(occurrences) != 1 || occurrences[0].WorkflowRunID == nil {
+		t.Fatalf("scheduled occurrence=%#v err=%v", occurrences, err)
+	}
+	run, err := st.GetWorkflowRun(ctx, *occurrences[0].WorkflowRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !jsonEqual(run.InputSnapshot, inputs) {
+		t.Fatalf("scheduled run input snapshot=%s want %s", run.InputSnapshot, inputs)
+	}
+	if len(run.Tasks) != 2 || workflowTaskState(run.Tasks, "producer") != "queued" || workflowTaskState(run.Tasks, "consumer") != "waiting" {
+		t.Fatalf("scheduled workflow tasks have unexpected states: %#v", run.Tasks)
+	}
+	var rootInput, childMapping json.RawMessage
+	if err := st.Pool.QueryRow(ctx, `SELECT input_snapshot FROM workflow_task_runs WHERE workflow_run_id=$1 AND task_key='producer'`, run.ID).Scan(&rootInput); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Pool.QueryRow(ctx, `SELECT input_mapping FROM workflow_task_runs WHERE workflow_run_id=$1 AND task_key='consumer'`, run.ID).Scan(&childMapping); err != nil {
+		t.Fatal(err)
+	}
+	if !jsonEqual(rootInput, json.RawMessage(`{"region":"west"}`)) || !jsonEqual(childMapping, json.RawMessage(`{"item":{"$ref":{"scope":"task","task":"producer","path":"item"}}}`)) {
+		t.Fatalf("scheduled root input=%s child mapping=%s", rootInput, childMapping)
+	}
+	rootAttempt, err := st.Claim(ctx, "scheduled-dataflow-runner", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteWithOutputs(ctx, rootAttempt.ID, rootAttempt.RunnerID, rootAttempt.FencingToken, "succeeded", intPointer(0), "done", "", json.RawMessage(`{"item":"record-1"}`), 64*1024); err != nil {
+		t.Fatal(err)
+	}
+	run, err = st.GetWorkflowRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var childInput json.RawMessage
+	if err := st.Pool.QueryRow(ctx, `SELECT input_snapshot FROM workflow_task_runs WHERE workflow_run_id=$1 AND task_key='consumer'`, run.ID).Scan(&childInput); err != nil {
+		t.Fatal(err)
+	}
+	if workflowTaskState(run.Tasks, "consumer") != "queued" || !jsonEqual(childInput, json.RawMessage(`{"item":"record-1"}`)) {
+		t.Fatalf("scheduled dependency mapping did not resolve: state=%q input=%s", workflowTaskState(run.Tasks, "consumer"), childInput)
+	}
+
+	backfillAt := now.Add(-3 * time.Minute)
+	backfillSchedule, err := st.CreateSchedule(ctx, ScheduleInput{Name: "scheduled-backfill-input-" + integrationSuffix(), WorkflowVersionID: wfv.ID, Inputs: inputs, Kind: "once", Timezone: "UTC", StartsAt: backfillAt, OnceAt: &backfillAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, backfillSchedule.ID) })
+	var actor uuid.UUID
+	if err := st.Pool.QueryRow(ctx, `INSERT INTO intervalis_users(email,password_hash,role) VALUES($1,'test-hash','operator') RETURNING id`, "scheduled-backfill-"+integrationSuffix()+"@example.test").Scan(&actor); err != nil {
+		t.Fatal(err)
+	}
+	result, err := st.BackfillSchedule(ctx, backfillSchedule.ID, actor, backfillAt.Add(-time.Minute), backfillAt.Add(time.Minute), 10)
+	if err != nil || result.Queued != 1 {
+		t.Fatalf("backfill result=%#v err=%v", result, err)
+	}
+	backfillOccurrences, err := st.ListScheduledOccurrences(ctx, backfillSchedule.ID, 10)
+	if err != nil || len(backfillOccurrences) != 1 || backfillOccurrences[0].WorkflowRunID == nil {
+		t.Fatalf("backfill occurrences=%#v err=%v", backfillOccurrences, err)
+	}
+	backfillRun, err := st.GetWorkflowRun(ctx, *backfillOccurrences[0].WorkflowRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !jsonEqual(backfillRun.InputSnapshot, inputs) || workflowTaskState(backfillRun.Tasks, "producer") != "queued" {
+		t.Fatalf("backfill did not preserve schedule inputs/mapping: %#v", backfillRun)
+	}
+}
+
+func TestScheduledWorkflowPinsSecretVersionsPostgres(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	st, ctx := openWorkflowIntegrationStore(t)
+	var owner uuid.UUID
+	if err := st.Pool.QueryRow(ctx, `INSERT INTO intervalis_users(email,password_hash,role) VALUES($1,'test-hash','operator') RETURNING id`, "scheduled-secret-"+integrationSuffix()+"@example.test").Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := st.CreateWorkspace(ctx, owner, "Scheduled secret tests")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaceCtx := WithWorkspace(ctx, workspace)
+	connection, err := st.CreateWorkspaceConnection(workspaceCtx, owner, ConnectionInput{Name: "Scheduled source", Description: "Synthetic test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := []byte(strings.Repeat("s", 32))
+	st.SecretEncryptionKeyID = "schedule-test-key"
+	secret, err := st.PutWorkspaceSecret(workspaceCtx, owner, connection.ID, "API_TOKEN", "scheduled-secret-v1", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := "python:3.12-alpine@sha256:" + strings.Repeat("a", 64)
+	script, err := st.CreateScript(workspaceCtx, ScriptInput{Name: "scheduled-secret-script-" + integrationSuffix(), Runtime: "python", Image: image, Source: "print('scheduled secret')"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := st.PublishScript(workspaceCtx, script.ID, []string{image})
+	if err != nil {
+		t.Fatal(err)
+	}
+	definition := workflow.Definition{Tasks: []workflow.Task{{ID: "task", Name: "Task", ScriptVersionID: version.ID.String(), Secrets: map[string]workflow.SecretBinding{
+		"API_TOKEN": {ConnectionID: connection.ID.String(), SecretName: "API_TOKEN"},
+	}}}}
+	wf, err := st.CreateWorkflow(workspaceCtx, WorkflowInput{Name: "scheduled-secret-workflow-" + integrationSuffix(), Definition: definition})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfv, err := st.PublishWorkflow(workspaceCtx, wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	occurrenceAt := time.Now().UTC().Add(-time.Minute)
+	schedule, err := st.CreateSchedule(workspaceCtx, ScheduleInput{Name: "scheduled-secret-" + integrationSuffix(), WorkflowVersionID: wfv.ID, Kind: "once", Timezone: "UTC", StartsAt: occurrenceAt, OnceAt: &occurrenceAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupScheduledTestData(t, st, schedule.ID) })
+	if _, err := st.TickSchedules(workspaceCtx, time.Now().UTC(), 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PutWorkspaceSecret(workspaceCtx, owner, connection.ID, "API_TOKEN", "scheduled-secret-v2", key); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := st.ClaimSecure(workspaceCtx, "scheduled-secret-runner", time.Minute, key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempt.SecretValues["API_TOKEN"] != "scheduled-secret-v1" {
+		t.Fatalf("scheduled attempt resolved secret %q, want pinned v1", attempt.SecretValues["API_TOKEN"])
+	}
+	var rawRefs json.RawMessage
+	if err := st.Pool.QueryRow(workspaceCtx, `SELECT secret_refs FROM workflow_task_runs WHERE id=$1`, attempt.WorkflowTaskRunID).Scan(&rawRefs); err != nil {
+		t.Fatal(err)
+	}
+	var refs map[string]SecretReference
+	if err := json.Unmarshal(rawRefs, &refs); err != nil || refs["API_TOKEN"].SecretID != secret.ID || refs["API_TOKEN"].Version != 1 {
+		t.Fatalf("scheduled secret refs=%s err=%v, want version 1", rawRefs, err)
+	}
+}
+
 func TestScheduleCoalescesLargeBacklogAndRotatesSchedulesPostgres(t *testing.T) {
 	if os.Getenv("INTERVALIS_TEST_DATABASE_URL") == "" {
 		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")

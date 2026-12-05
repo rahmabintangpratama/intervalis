@@ -7,7 +7,7 @@
   import {
     ApiError, type IntervalisApi, type ScriptInput, type ScriptRecord, type ScriptVersion, type RuntimeProfileRecord,
     type WorkflowDefinition, type WorkflowRecord, type WorkflowTask, type WorkflowVersion,
-    type ValidationIssue, type WorkflowRunRecord, type WorkflowTaskRun
+    type ValidationIssue, type WorkflowRunRecord, type WorkflowTaskRun, type WorkflowTaskReconciliationInput
   } from './lib/api';
   import { timeLabel } from './lib/format';
 
@@ -33,6 +33,12 @@
   let scriptDetail: ScriptRecord | null = null;
   let workflowDetail: WorkflowRecord | null = null;
   let workflowRun: WorkflowRunRecord | null = null;
+  let canReconcile = false;
+  let reconciliationAccessError = '';
+  let reconciliationDecision: Record<string, 'succeeded' | 'failed'> = {};
+  let reconciliationReason: Record<string, WorkflowTaskReconciliationInput['reason_code']> = {};
+  let reconciliationOutputs: Record<string, string> = {};
+  let reconciliationErrors: Record<string, string> = {};
   let rerunWorkflowVersions: WorkflowVersion[] = [];
   let rerunVersionId = '';
   let workflowRunTimer: ReturnType<typeof setTimeout> | undefined;
@@ -164,6 +170,7 @@
     loading = true;
     error = '';
     success = '';
+    reconciliationAccessError = '';
     issues = [];
     validationIssues = [];
     const parts = path.split('/').filter(Boolean);
@@ -173,6 +180,14 @@
     try {
       if (kind === 'workflow-runs') {
         workflowRun = await api.getWorkflowRun(id);
+        try {
+          const currentUser = await api.getCurrentUser();
+          canReconcile = currentUser.role === 'admin' || currentUser.role === 'operator';
+        } catch (value) {
+          canReconcile = false;
+          if (value instanceof ApiError && value.status === 401) onConnect();
+          else reconciliationAccessError = 'Operator permissions could not be checked. Retry to refresh the run and verify access.';
+        }
         const rerunWorkflow = await api.getWorkflow(workflowRun.workflow_id);
         workflowDetail = rerunWorkflow;
         rerunWorkflowVersions = (rerunWorkflow.versions ?? []).filter((version) => !!version.published_at);
@@ -685,6 +700,61 @@
     });
   }
 
+  function askToRetryTask(taskRun: WorkflowTaskRun) {
+    if (!canOperate || !workflowRun || workflowRun.state !== 'failed' || !['failed', 'timed_out'].includes(taskRun.state)) return;
+    requestConfirmation({
+      title: 'Retry this workflow task?',
+      description: 'This creates a new attempt for the failed task using the original pinned script and workflow versions.',
+      resource: taskRun.task_name || taskRun.task_key,
+      consequence: 'The original inputs and resolved secret versions remain pinned. External side effects from the earlier attempt may repeat.',
+      confirmLabel: 'Queue retry'
+    }, async () => {
+      saving = true;
+      try {
+        await api.retryWorkflowTask(workflowRun!.id, taskRun.task_key);
+        workflowRun = await api.getWorkflowRun(workflowRun!.id);
+        success = 'Task retry queued with its original pinned versions.';
+        scheduleWorkflowRunPoll(workflowRun!.id);
+      } finally { saving = false; }
+    });
+  }
+
+  function reconcileTask(taskRun: WorkflowTaskRun) {
+    if (!canReconcile || !workflowRun || workflowRun.state !== 'unknown' || taskRun.state !== 'unknown') return;
+    const decision = reconciliationDecision[taskRun.task_key] ?? 'failed';
+    const reasonCode = reconciliationReason[taskRun.task_key] ?? 'external_state_verified';
+    let outputs: Record<string, unknown> | undefined;
+    if (decision === 'succeeded') {
+      try {
+        const value: unknown = JSON.parse(reconciliationOutputs[taskRun.task_key] ?? '{}');
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Outputs must be a JSON object.');
+        if (new TextEncoder().encode(JSON.stringify(value)).byteLength > 64 * 1024) throw new Error('Outputs must be 64 KiB or smaller.');
+        outputs = value as Record<string, unknown>;
+      } catch (value) {
+        reconciliationErrors = { ...reconciliationErrors, [taskRun.task_key]: value instanceof Error ? value.message : 'Enter a valid JSON object.' };
+        return;
+      }
+    }
+    reconciliationErrors = { ...reconciliationErrors, [taskRun.task_key]: '' };
+    requestConfirmation({
+      title: `Reconcile task as ${decision}?`,
+      description: 'Record an explicit operator decision for an outcome Core could not confirm.',
+      resource: taskRun.task_name || taskRun.task_key,
+      consequence: decision === 'succeeded'
+        ? 'Dependent tasks may become eligible and will use the outputs you provide. Confirm the external result before continuing.'
+        : 'Dependent tasks will remain blocked. This decision is audited and cannot be silently reversed.',
+      confirmLabel: 'Record reconciliation'
+    }, async () => {
+      saving = true;
+      try {
+        await api.reconcileWorkflowTask(workflowRun!.id, taskRun.task_key, { decision, reason_code: reasonCode, ...(outputs ? { outputs } : {}) });
+        workflowRun = await api.getWorkflowRun(workflowRun!.id);
+        success = 'Operator reconciliation recorded.';
+        scheduleWorkflowRunPoll(workflowRun!.id);
+      } finally { saving = false; }
+    });
+  }
+
   function askToCancelWorkflowRun() {
     if (!canOperate || !workflowRun || !['queued', 'running'].includes(workflowRun.state)) return;
     requestConfirmation({
@@ -703,7 +773,9 @@
   function scheduleWorkflowRunPoll(id: string) {
     if (workflowRunTimer) clearTimeout(workflowRunTimer);
     if (path !== '/workflow-runs/' + id) return;
-    if (!workflowRun || ['succeeded', 'failed', 'cancelled', 'unknown'].includes(workflowRun.state)) return;
+    if (!workflowRun) return;
+    const activeTaskRemains = workflowRun.tasks?.some((task) => ['queued', 'starting', 'running', 'cancel_requested'].includes(task.state)) ?? false;
+    if (['succeeded', 'failed', 'cancelled'].includes(workflowRun.state) || (workflowRun.state === 'unknown' && !activeTaskRemains)) return;
     workflowRunTimer = setTimeout(async () => {
       workflowRunTimer = undefined;
       if (path !== '/workflow-runs/' + id) return;
@@ -758,6 +830,7 @@
 
   {#if error}<div class="definition-alert error" role="alert"><div><strong>{mode === 'detail' ? 'Request was not completed' : 'Could not load this view'}</strong><p>{error}</p></div>{#if mode !== 'new'}<button class="button quiet compact" onclick={loadRoute}>Try again</button>{/if}</div>{/if}
   {#if success}<div class="definition-alert success" role="status">{success}</div>{/if}
+  {#if reconciliationAccessError}<div class="definition-alert warning" role="status"><div><strong>Operator permissions unavailable</strong><p>{reconciliationAccessError}</p></div><button class="button quiet compact" onclick={loadRoute}>Retry check</button></div>{/if}
 
   {#if loading}<div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading {resource}</span></div>
   {:else if resource === 'workflow-runs' && workflowRun}
@@ -774,7 +847,7 @@
       {:else}<ol class="task-list run-task-list">{#each workflowRun.tasks as taskRun (taskRun.id)}
         <li class="task-card"><div class="task-card-head">
           <div class="task-identity"><strong title={taskRun.task_name || taskRun.task_key}>{taskRun.task_name || taskRun.task_key}</strong></div>
-          <div class="task-run-actions"><span class="state-text" class:success={taskRun.state === 'succeeded'} class:danger={taskRun.state === 'failed'} class:running={['queued','starting','running','cancel_requested'].includes(taskRun.state)}><span class="state-dot"></span>{taskRun.state.replaceAll('_', ' ')}</span>{#if canOperate && taskRun.execution_attempt_id && ['queued','running'].includes(taskRun.state)}<button class="button quiet compact" onclick={() => askToCancelTask(taskRun)}>Cancel task</button>{/if}</div>
+          <div class="task-run-actions"><span class="state-text" class:success={taskRun.state === 'succeeded'} class:danger={taskRun.state === 'failed'} class:running={['queued','starting','running','cancel_requested'].includes(taskRun.state)}><span class="state-dot"></span>{taskRun.state.replaceAll('_', ' ')}</span>{#if canOperate && taskRun.execution_attempt_id && ['queued','running'].includes(taskRun.state)}<button class="button quiet compact" onclick={() => askToCancelTask(taskRun)}>Cancel task</button>{/if}{#if canOperate && workflowRun.state === 'failed' && ['failed','timed_out'].includes(taskRun.state)}<button class="button quiet compact" onclick={() => askToRetryTask(taskRun)}>Retry task</button>{/if}</div>
         </div>
           <div class="task-run-identifiers"><span class="run-id-line"><span class="eyebrow">Task key</span><IdentifierValue value={taskRun.task_key} label="task key" /></span><span class="run-id-line"><span class="eyebrow">Task run ID</span><IdentifierValue value={taskRun.id} label="task run ID" /></span><span class="run-id-line"><span class="eyebrow">Script version</span><IdentifierValue value={taskRun.script_version_id} label="script version ID" /></span>{#if taskRun.execution_attempt_id}<span class="run-id-line"><span class="eyebrow">Execution attempt ID</span><IdentifierValue value={taskRun.execution_attempt_id} label="execution attempt ID" /></span>{:else}<span class="run-attempt-pending">No attempt yet</span>{/if}</div>
           <dl class="task-run-meta"><div><dt>Depends on</dt><dd>{(taskRun.depends_on ?? []).join(', ') || 'None'}</dd></div><div><dt>Timeout</dt><dd>{taskRun.timeout_seconds}s</dd></div><div><dt>Started</dt><dd>{timeLabel(taskRun.started_at)}</dd></div><div><dt>Finished</dt><dd>{timeLabel(taskRun.finished_at)}</dd></div>{#if taskRun.exit_code !== undefined && taskRun.exit_code !== null}<div><dt>Exit code</dt><dd>{taskRun.exit_code}</dd></div>{/if}</dl>
@@ -782,6 +855,18 @@
           {#if taskRun.output_snapshot && Object.keys(taskRun.output_snapshot as Record<string, unknown>).length}<details class="task-logs"><summary><span>Structured outputs</span><Icon name="chevron-down" size="sm" /></summary><pre>{JSON.stringify(taskRun.output_snapshot, null, 2)}</pre></details>{/if}
           {#if taskRun.error}<div class="run-error compact-error"><h3>Task error</h3><pre>{taskRun.error}</pre></div>{/if}
           {#if taskRun.logs}<details class="task-logs"><summary><span>Task output</span><Icon name="chevron-down" size="sm" /></summary><pre>{taskRun.logs}</pre></details>{/if}
+          {#if canReconcile && workflowRun.state === 'unknown' && taskRun.state === 'unknown'}
+            <section class="task-reconciliation" aria-labelledby={'reconcile-title-' + taskRun.id}>
+              <div><h3 id={'reconcile-title-' + taskRun.id}>Operator reconciliation</h3><p>Confirm the external outcome before allowing dependent tasks to proceed. This decision is audited.</p></div>
+              <div class="reconciliation-fields">
+                <div class="field"><label for={'reconcile-decision-' + taskRun.id}>Confirmed outcome</label><div class="select-control-wrap"><select id={'reconcile-decision-' + taskRun.id} class="text-input select-control" value={reconciliationDecision[taskRun.task_key] ?? 'failed'} onchange={(event) => { const decision = event.currentTarget.value as 'succeeded' | 'failed'; reconciliationDecision = { ...reconciliationDecision, [taskRun.task_key]: decision }; if (decision === 'succeeded' && reconciliationReason[taskRun.task_key] !== 'external_state_verified') reconciliationReason = { ...reconciliationReason, [taskRun.task_key]: 'external_state_verified' }; reconciliationErrors = { ...reconciliationErrors, [taskRun.task_key]: '' }; }}><option value="failed">Failed</option><option value="succeeded">Succeeded</option></select><Icon className="select-indicator" name="chevron-down" size="sm" /></div></div>
+                <div class="field"><label for={'reconcile-reason-' + taskRun.id}>Evidence code</label><div class="select-control-wrap"><select id={'reconcile-reason-' + taskRun.id} class="text-input select-control" value={reconciliationReason[taskRun.task_key] ?? 'external_state_verified'} onchange={(event) => { reconciliationReason = { ...reconciliationReason, [taskRun.task_key]: event.currentTarget.value as WorkflowTaskReconciliationInput['reason_code'] }; }}><option value="external_state_verified">External state verified</option>{#if (reconciliationDecision[taskRun.task_key] ?? 'failed') === 'failed'}<option value="no_external_effects">No external effects occurred</option><option value="compensation_completed">Compensation completed</option>{/if}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div></div>
+                {#if (reconciliationDecision[taskRun.task_key] ?? 'failed') === 'succeeded'}<div class="field full"><label for={'reconcile-outputs-' + taskRun.id}>Confirmed outputs (JSON object)</label><textarea id={'reconcile-outputs-' + taskRun.id} class="code-editor json-editor" value={reconciliationOutputs[taskRun.task_key] ?? '{}'} spellcheck="false" oninput={(event) => { reconciliationOutputs = { ...reconciliationOutputs, [taskRun.task_key]: event.currentTarget.value }; reconciliationErrors = { ...reconciliationErrors, [taskRun.task_key]: '' }; }}></textarea><small>Provide the task outputs that downstream mappings should receive. Core validates these against the pinned script version.</small></div>{/if}
+              </div>
+              {#if reconciliationErrors[taskRun.task_key]}<p class="reconciliation-error" role="alert">{reconciliationErrors[taskRun.task_key]}</p>{/if}
+              <div class="reconciliation-submit"><button class="button quiet" onclick={() => reconcileTask(taskRun)} disabled={saving}>Review and reconcile</button></div>
+            </section>
+          {/if}
           {#if taskRun.execution_attempt_id}<AttemptArtifacts api={api} attemptID={taskRun.execution_attempt_id} refreshWhileActive={['queued', 'starting', 'running', 'cancel_requested'].includes(taskRun.state)} onConnect={onConnect} />{/if}
         </li>
       {/each}</ol>{/if}
@@ -912,6 +997,15 @@
 {/if}
 
 <style>
+  .task-reconciliation { display: grid; gap: 12px; min-width: 0; margin-top: 14px; border: 1px solid var(--line); border-left: 3px solid var(--warning, #b97820); border-radius: var(--control-radius); background: color-mix(in srgb, var(--surface) 88%, var(--warning, #b97820)); padding: 14px; }
+  .task-reconciliation h3 { margin: 0; font-size: 13px; }
+  .task-reconciliation p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+  .reconciliation-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .reconciliation-fields .field { min-width: 0; }
+  .reconciliation-fields .field.full { grid-column: 1 / -1; }
+  .reconciliation-error { color: var(--danger) !important; }
+  .reconciliation-submit { display: flex; justify-content: flex-end; }
+  @media (max-width: 560px) { .reconciliation-fields { grid-template-columns: minmax(0, 1fr); } .reconciliation-fields .field.full { grid-column: auto; } .reconciliation-submit .button { width: 100%; min-height: 44px; } }
   .rerun-controls { display: flex; align-items: end; gap: 12px; max-width: 680px; }
   .rerun-controls .field { flex: 1; min-width: 0; }
   .rerun-panel .field-hint { margin: 12px 0 0; }

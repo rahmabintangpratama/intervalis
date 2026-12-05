@@ -4,6 +4,10 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added operator reconciliation controls for unknown workflow tasks and workspace-editor retry actions with explicit consequences. Reconciled successes now keep polling while dependent tasks execute, and transient role-check failures remain visible.
+- Added bounded schedule-level JSON inputs. Scheduled and backfilled runs snapshot inputs, resolve root and dependency mappings, and pin scoped secret versions when each run is materialized.
+- Made artifact support checks compatible with BusyBox tar in Alpine task images and refreshed artifact lists when a task detail switches to a different attempt.
+- Fixed newly created workflow-run responses to include their owning workflow ID.
 - Added a script-editor “Save and test draft” action that runs the current source and runtime image as an ad-hoc execution before publication; the UI discloses that declared workflow parameter schemas are not applied.
 - Added owner-authorized workspace renaming with transactional audit events and a workspace settings page; non-members cannot discover or rename a workspace. Added an administrator-only read-only view of conservative resource guardrails and per-Runner telemetry. Resource limits remain deployment-managed.
 - Added bounded server-side workspace audit search across action, actor, target, and event details, while retaining workspace-scoped authorization.

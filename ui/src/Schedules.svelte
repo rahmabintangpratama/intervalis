@@ -27,6 +27,7 @@
   let publishedVersions: PublishedVersionOption[] = [];
   let formName = '';
   let workflowVersionId = '';
+  let workflowInputsText = '{}';
   let kind: ScheduleInput['kind'] = 'cron';
   let cronExpression = '0 * * * *';
   let intervalSeconds = 3600;
@@ -92,6 +93,7 @@
     const zone = timezone;
     formName = '';
     workflowVersionId = '';
+    workflowInputsText = '{}';
     kind = 'cron';
     cronExpression = '0 * * * *';
     intervalSeconds = 3600;
@@ -222,6 +224,16 @@
     error = '';
     success = '';
     if (!workflowVersionId) { error = 'Select a published workflow version.'; return; }
+    let workflowInputs: Record<string, unknown>;
+    try {
+      const value: unknown = JSON.parse(workflowInputsText);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Workflow inputs must be a JSON object.');
+      if (new TextEncoder().encode(JSON.stringify(value)).byteLength > 32 * 1024) throw new Error('Workflow inputs must be 32 KiB or smaller.');
+      workflowInputs = value as Record<string, unknown>;
+    } catch (value) {
+      error = errorText(value);
+      return;
+    }
     if (!validTimezone(timezone.trim())) { error = 'Enter a valid IANA timezone, such as Europe/Paris or America/Chicago.'; return; }
     if (kind === 'cron' && !cronExpression.trim()) { error = 'Enter a five-field cron expression.'; return; }
     if (kind === 'interval' && (!Number.isInteger(intervalSeconds) || intervalSeconds < 1 || intervalSeconds > 31_536_000)) {
@@ -251,7 +263,7 @@
     }
 
     const input: ScheduleInput = {
-      name: formName.trim(), workflow_version_id: workflowVersionId, kind,
+      name: formName.trim(), workflow_version_id: workflowVersionId, kind, inputs: workflowInputs,
       timezone: timezone.trim(), starts_at: startsAt,
       misfire_policy: misfirePolicy, misfire_grace_seconds: misfireGraceSeconds,
       catchup_limit: catchupLimit, overlap_policy: overlapPolicy,
@@ -454,6 +466,7 @@
         <div class="schedule-grid">
           <div class="schedule-field full"><label for="schedule-name">Name</label><input id="schedule-name" class="text-input" bind:value={formName} maxlength="120" required /></div>
           <div class="schedule-field full"><label for="workflow-version">Published workflow version</label><div class="schedule-select-wrap"><select id="workflow-version" class="text-input select-control" bind:value={workflowVersionId} required disabled={!publishedVersions.length}><option value="">Choose a published workflow version</option>{#each publishedVersions as version (version.id)}<option value={version.id}>{version.label}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !publishedVersions.length}<small>Publish a workflow version before creating a schedule. <a href="/workflows" onclick={(event) => { event.preventDefault(); navigate('/workflows'); }}>Open workflows</a></small>{/if}</div>
+          <div class="schedule-field full"><label for="schedule-inputs">Workflow inputs (JSON object)</label><textarea id="schedule-inputs" class="code-editor json-editor" bind:value={workflowInputsText} spellcheck="false" aria-describedby="schedule-inputs-help"></textarea><small id="schedule-inputs-help">These values are pinned to each occurrence and feed workflow input mappings. Core validates required mappings and task parameter types. Maximum 32 KiB.</small></div>
           <div class="schedule-field"><label for="schedule-kind">Trigger type</label><div class="schedule-select-wrap"><select id="schedule-kind" class="text-input select-control" bind:value={kind}><option value="cron">Cron</option><option value="interval">Fixed interval</option><option value="once">One-time</option></select><Icon className="select-indicator" name="chevron-down" size="sm" /></div></div>
           <div class="schedule-field"><label for="schedule-timezone">Timezone</label><input id="schedule-timezone" class="text-input" bind:value={timezone} placeholder="America/Chicago" required /><small>Use an IANA timezone. Times are entered as wall-clock values in this zone. Repeated clock times use the earlier instant; nonexistent times are rejected.</small></div>
           {#if kind === 'cron'}
@@ -492,6 +505,7 @@
       <div><span class="eyebrow">Timezone</span><strong>{selectedSchedule.timezone}</strong><span>Start {dateInTimezone(selectedSchedule.starts_at, selectedSchedule.timezone)}</span></div>
       <div><span class="eyebrow">Next occurrence</span><strong>{dateInTimezone(selectedSchedule.next_run_at, selectedSchedule.timezone)}</strong><span>{selectedSchedule.next_run_at ? 'Occurrence cursor' : 'No future occurrence'}</span></div>
     </section>
+    <section class="schedule-panel"><div class="schedule-panel-heading"><div><h2>Workflow inputs</h2><p>These non-secret values are pinned to every scheduled occurrence.</p></div></div><pre class="schedule-input-snapshot">{JSON.stringify(selectedSchedule.inputs ?? {}, null, 2)}</pre></section>
     <section class="schedule-panel schedule-policy-detail"><div class="schedule-panel-heading"><div><h2>Execution policy</h2><p>These policies determine how delayed and overlapping occurrences are handled.</p></div></div>
       <div class="schedule-policy-grid"><div><span class="eyebrow">Misfire</span><strong>{selectedSchedule.misfire_policy === 'catch_up' ? 'Catch up' : 'Skip'}</strong><span>{selectedSchedule.misfire_grace_seconds}s grace · {selectedSchedule.catchup_limit} catch-up limit</span></div><div><span class="eyebrow">Overlap</span><strong>{selectedSchedule.overlap_policy === 'forbid' ? 'Forbid' : 'Allow bounded overlap'}</strong><span>{selectedSchedule.overlap_policy === 'forbid' ? 'Maximum 1 active occurrence' : `${selectedSchedule.max_concurrent} active occurrences maximum`}</span></div></div>
     </section>
@@ -522,6 +536,7 @@
   .schedule-center { width: 100%; min-width: 0; }
   .schedule-center .page-heading { margin-bottom: 22px; }
   .schedule-form { display: grid; max-width: 1120px; gap: 14px; }
+  .schedule-input-snapshot { margin: 0; max-width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--canvas); padding: 12px; color: var(--ink); font: 12px/1.55 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
   .schedule-panel { min-width: 0; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 17px; }
   .schedule-panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 17px; }
   .schedule-panel-heading h2 { margin: 0; font-size: 14px; font-weight: 600; }

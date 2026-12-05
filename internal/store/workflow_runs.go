@@ -151,6 +151,7 @@ func (s *Store) startWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 	}
 
 	var result WorkflowRun
+	result.WorkflowID = workflowID
 	result.WorkflowVersionID = workflowVersionID
 	result.State = "queued"
 	result.InputSnapshot = append(json.RawMessage(nil), inputSnapshot...)

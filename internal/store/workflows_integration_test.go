@@ -493,6 +493,9 @@ func TestWorkflowStructuredInputsAndDependencyOutputsPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start mapped workflow: %v", err)
 	}
+	if run.WorkflowID != workflowRecord.ID {
+		t.Fatalf("started workflow run returned workflow ID %s, want %s", run.WorkflowID, workflowRecord.ID)
+	}
 	if compactJSON(run.Tasks[0].InputSnapshot) != `{"region":"us-east"}` {
 		t.Fatalf("root inputs = %s", run.Tasks[0].InputSnapshot)
 	}

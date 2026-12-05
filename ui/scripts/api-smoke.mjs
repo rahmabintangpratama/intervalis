@@ -16,6 +16,12 @@ globalThis.fetch = async (url, init = {}) => {
   if (String(url).endsWith('/workflow-runs/run-31')) {
     return Response.json({ id: 'run-31', state: 'running', tasks: [{ id: 'task-1', state: 'running' }] });
   }
+  if (String(url).endsWith('/workflow-runs/run-31/tasks/task-1/retry')) {
+    return Response.json({ attempt_id: 'attempt-2', state: 'queued', pinned_version_preserved: true }, { status: 202 });
+  }
+  if (String(url).endsWith('/workflow-runs/run-31/tasks/task-1/reconcile')) {
+    return Response.json({ workflow_run_id: 'run-31', task_key: 'task-1', decision: JSON.parse(init.body).decision });
+  }
   if (String(url).endsWith('/workflows/workflow-8/publish')) {
     return Response.json({ error: 'workflow validation failed', issues: [{ task_id: 'task-1', field: 'script_version_id', message: 'Version is not published' }] }, { status: 422 });
   }
@@ -34,22 +40,35 @@ globalThis.fetch = async (url, init = {}) => {
   throw new Error(`Unexpected request: ${url}`);
 };
 
-const api = new IntervalisApi('', '/api/v1');
-api.setToken(' operator-secret ');
+const api = new IntervalisApi('/api/v1');
+api.setSelectedWorkspace('workspace-9');
 
 const created = await api.startWorkflowRun('version-17');
 assert.equal(created.id, 'run-31');
 assert.equal(requests[0].url, '/api/v1/workflow-versions/version-17/runs');
 assert.equal(requests[0].init.method, 'POST');
-assert.equal(requests[0].init.headers.get('Authorization'), 'Bearer operator-secret');
+assert.equal(requests[0].init.headers.get('X-Intervalis-Workspace-ID'), 'workspace-9');
 assert.equal(requests[0].init.headers.get('Content-Type'), 'application/json');
-assert.equal(requests[0].init.credentials, 'same-origin');
+assert.equal(requests[0].init.credentials, 'include');
 assert.equal(requests[0].init.body, JSON.stringify({ input: {} }));
 
 const detail = await api.getWorkflowRun('run-31');
 assert.equal(detail.state, 'running');
 assert.equal(requests[1].url, '/api/v1/workflow-runs/run-31');
 assert.equal(requests[1].init.method, undefined);
+
+const retry = await api.retryWorkflowTask('run-31', 'task-1');
+assert.equal(retry.pinned_version_preserved, true);
+assert.equal(requests.at(-1).url, '/api/v1/workflow-runs/run-31/tasks/task-1/retry');
+assert.equal(requests.at(-1).init.body, '{}');
+
+const reconciliation = await api.reconcileWorkflowTask('run-31', 'task-1', {
+  decision: 'succeeded', reason_code: 'external_state_verified', outputs: { count: 3 }
+});
+assert.equal(reconciliation.decision, 'succeeded');
+assert.deepEqual(JSON.parse(requests.at(-1).init.body), {
+  decision: 'succeeded', reason_code: 'external_state_verified', outputs: { count: 3 }
+});
 
 await assert.rejects(api.publishWorkflow('workflow-8'), (error) => {
   assert.ok(error instanceof ApiError);
@@ -60,25 +79,25 @@ await assert.rejects(api.publishWorkflow('workflow-8'), (error) => {
 
 const schedules = await api.listSchedules();
 assert.equal(schedules[0].id, 'schedule-3');
-assert.equal(requests[3].url, '/api/v1/schedules');
+assert.equal(requests[5].url, '/api/v1/schedules');
 
 const scheduleInput = {
   name: 'Daily export', workflow_version_id: 'workflow-version-4', kind: 'cron',
   cron_expression: '0 9 * * 1-5', timezone: 'Europe/Paris', starts_at: '2026-12-05T08:55:00.000Z',
   misfire_policy: 'catch_up', misfire_grace_seconds: 60, catchup_limit: 3,
-  overlap_policy: 'forbid', max_concurrent: 1
+  overlap_policy: 'forbid', max_concurrent: 1, inputs: { region: 'us-east' }
 };
 await api.createSchedule(scheduleInput);
-assert.equal(requests[4].init.method, 'POST');
-assert.deepEqual(JSON.parse(requests[4].init.body), scheduleInput);
+assert.equal(requests[6].init.method, 'POST');
+assert.deepEqual(JSON.parse(requests[6].init.body), scheduleInput);
 
 const occurrences = await api.listScheduleOccurrences('schedule-3');
 assert.equal(occurrences[0].state, 'queued');
-assert.equal(requests[5].url, '/api/v1/schedules/schedule-3/occurrences');
+assert.equal(requests[7].url, '/api/v1/schedules/schedule-3/occurrences');
 
 const updatedSchedule = await api.setScheduleEnabled('schedule-3', false);
 assert.equal(updatedSchedule.enabled, false);
-assert.equal(requests[6].init.method, 'POST');
-assert.equal(requests[6].init.body, JSON.stringify({ enabled: false }));
+assert.equal(requests[8].init.method, 'POST');
+assert.equal(requests[8].init.body, JSON.stringify({ enabled: false }));
 
-console.log('API adapter smoke passed: workflow runs, schedule create/list/occurrences/enabled routes, auth header, and validation issue handling.');
+console.log('API adapter smoke passed: workspace-scoped workflow/recovery/schedule routes and validation issue handling.');

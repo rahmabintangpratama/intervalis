@@ -138,10 +138,17 @@ export interface WorkflowRunRecord {
   created_at: string; started_at?: string | null; finished_at?: string | null;
   error?: string; tasks?: WorkflowTaskRun[];
 }
+export interface WorkflowTaskRetryResult { attempt_id: string; state: string; pinned_version_preserved: boolean }
+export interface WorkflowTaskReconciliationInput {
+  decision: 'succeeded' | 'failed';
+  reason_code: 'external_state_verified' | 'no_external_effects' | 'compensation_completed';
+  outputs?: Record<string, unknown>;
+}
 export interface ValidationIssue { task_id?: string; field: string; message: string }
 
 export interface ScheduleRecord {
   id: string; name: string; workflow_version_id: string; kind: 'cron' | 'interval' | 'once' | string;
+  inputs?: Record<string, unknown>;
   cron_expression?: string; interval_seconds?: number | null; timezone: string; starts_at: string;
   once_at?: string | null; misfire_policy: 'catch_up' | 'skip' | string; misfire_grace_seconds: number;
   catchup_limit: number; overlap_policy: 'forbid' | 'allow' | string; max_concurrent: number;
@@ -149,6 +156,7 @@ export interface ScheduleRecord {
 }
 export interface ScheduleInput {
   name: string; workflow_version_id: string; kind: 'cron' | 'interval' | 'once';
+  inputs?: Record<string, unknown>;
   cron_expression?: string; interval_seconds?: number; timezone: string; starts_at: string;
   once_at?: string; misfire_policy: 'catch_up' | 'skip'; misfire_grace_seconds: number;
   catchup_limit: number; overlap_policy: 'forbid' | 'allow'; max_concurrent: number;
@@ -538,6 +546,16 @@ export class IntervalisApi {
   rerunWorkflowRun(id: string, workflowVersionId: string): Promise<WorkflowRunRecord> {
     return this.request('/workflow-runs/' + encodeURIComponent(id) + '/rerun', {
       method: 'POST', body: JSON.stringify({ workflow_version_id: workflowVersionId })
+    });
+  }
+  retryWorkflowTask(workflowRunID: string, taskKey: string): Promise<WorkflowTaskRetryResult> {
+    return this.request(`/workflow-runs/${encodeURIComponent(workflowRunID)}/tasks/${encodeURIComponent(taskKey)}/retry`, {
+      method: 'POST', body: '{}'
+    });
+  }
+  reconcileWorkflowTask(workflowRunID: string, taskKey: string, input: WorkflowTaskReconciliationInput): Promise<{ workflow_run_id: string; task_key: string; decision: string }> {
+    return this.request(`/workflow-runs/${encodeURIComponent(workflowRunID)}/tasks/${encodeURIComponent(taskKey)}/reconcile`, {
+      method: 'POST', body: JSON.stringify(input)
     });
   }
   cancelWorkflowRun(id: string): Promise<{ id: string; state: string }> {
