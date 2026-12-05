@@ -5,7 +5,7 @@
   import Icon from './lib/Icon.svelte';
   import AttemptArtifacts from './AttemptArtifacts.svelte';
   import {
-    ApiError, type IntervalisApi, type ScriptInput, type ScriptRecord, type ScriptVersion,
+    ApiError, type IntervalisApi, type ScriptInput, type ScriptRecord, type ScriptVersion, type RuntimeProfileRecord,
     type WorkflowDefinition, type WorkflowRecord, type WorkflowTask, type WorkflowVersion,
     type ValidationIssue, type WorkflowRunRecord, type WorkflowTaskRun
   } from './lib/api';
@@ -19,6 +19,8 @@
   export let canOperate = true;
 
   type VersionOption = { id: string; label: string; runtime: string; image: string };
+  type DAGNode = { task: WorkflowTask; level: number; row: number; x: number; y: number };
+  type DAGEdge = { from: string; to: string; x1: number; y1: number; x2: number; y2: number };
   let routeKey = '';
   let initialized = false;
   let loading = false;
@@ -38,12 +40,14 @@
   let selectedWorkflowVersionId = '';
   let scriptVersions: VersionOption[] = [];
   let allowedImages: string[] = [];
+  let runtimeProfiles: RuntimeProfileRecord[] = [];
   let form: ScriptInput = emptyScript();
   let paramsText = '{}';
   let outputsText = '{}';
   let workflowName = '';
   let workflowDescription = '';
   let tasks: WorkflowTask[] = [];
+  let dagSource = '';
   let taskInputsText: Record<string, string> = {};
   let taskSecretsText: Record<string, string> = {};
   let workflowRunInputText = '{}';
@@ -68,6 +72,8 @@
   $: isNew = segments[1] === 'new';
   $: mode = isNew ? 'new' : resourceId ? 'detail' : 'list';
   $: activeScriptVersion = scriptDetail?.versions?.find((version) => version.id === selectedScriptVersionId) ?? scriptDetail?.versions?.[0] ?? null;
+  $: pinnedProfile = runtimeProfiles.find((profile) => profile.versions.some((version) => version.id === form.runtime_profile_version_id));
+  $: pinnedProfileInactive = !!pinnedProfile && !pinnedProfile.active;
   $: activeWorkflowVersion = workflowDetail?.versions?.find((version) => version.id === selectedWorkflowVersionId) ?? workflowDetail?.versions?.[0] ?? null;
   $: scriptDraft = scriptDetail?.versions?.find((version) => !version.published_at) ?? null;
   $: workflowDraft = workflowDetail?.versions?.find((version) => !version.published_at) ?? null;
@@ -78,6 +84,7 @@
   $: if (scriptDirty) success = '';
   $: if (workflowDirty) { success = ''; validationIssues = []; issues = []; }
   $: workflowHasMappedInputs = !!activeWorkflowVersion?.definition.tasks.some((task) => Object.keys(task.inputs ?? {}).length > 0);
+  $: dagLayout = buildDAGLayout(tasks);
   $: title = resource === 'scripts' ? (mode === 'list' ? 'Scripts' : mode === 'new' ? 'New script' : scriptDetail?.name ?? 'Script') : resource === 'workflow-runs' ? 'Workflow run' : (mode === 'list' ? 'Workflows' : mode === 'new' ? 'New workflow' : workflowDetail?.name ?? 'Workflow');
 
   onMount(() => {
@@ -102,6 +109,54 @@
 
   function taskCountLabel(count: number): string {
     return `${count} ${count === 1 ? 'task' : 'tasks'}`;
+  }
+
+  function buildDAGLayout(items: WorkflowTask[]): { nodes: DAGNode[]; edges: DAGEdge[]; width: number; height: number; valid: boolean } {
+    const ids = new Set(items.map((task) => task.id));
+    const level = new Map<string, number>();
+    const resolved = new Set<string>();
+    for (let pass = 0; pass < items.length; pass++) {
+      let changed = false;
+      for (const task of items) {
+        const dependencies = task.depends_on ?? [];
+        if (!dependencies.every((dependency) => ids.has(dependency) && resolved.has(dependency))) continue;
+        const nextLevel = dependencies.length ? Math.max(...dependencies.map((dependency) => (level.get(dependency) ?? 0) + 1)) : 0;
+        if (!resolved.has(task.id) || level.get(task.id) !== nextLevel) changed = true;
+        level.set(task.id, nextLevel);
+        resolved.add(task.id);
+      }
+      if (!changed) break;
+    }
+    const valid = resolved.size === items.length && items.every((task) => (task.depends_on ?? []).every((dependency) => ids.has(dependency)));
+    const rows = new Map<number, number>();
+    const nodes = items.map((task) => {
+      const column = level.get(task.id) ?? 0;
+      const row = rows.get(column) ?? 0;
+      rows.set(column, row + 1);
+      return { task, level: column, row, x: 16 + column * 230, y: 18 + row * 82 };
+    });
+    const byID = new Map(nodes.map((node) => [node.task.id, node]));
+    const edges = items.flatMap((task) => (task.depends_on ?? []).flatMap((dependency) => {
+      const from = byID.get(dependency);
+      const to = byID.get(task.id);
+      return from && to ? [{ from: dependency, to: task.id, x1: from.x + 184, y1: from.y + 27, x2: to.x, y2: to.y + 27 }] : [];
+    }));
+    const columns = Math.max(1, ...nodes.map((node) => node.level + 1));
+    const height = Math.max(104, (Math.max(1, ...rows.values()) * 82) + 18);
+    return { nodes, edges, width: columns * 230 + 4, height, valid };
+  }
+
+  function toggleDAGEdge(taskID: string) {
+    if (!canOperate || workflowReadOnly) return;
+    if (!dagSource) { dagSource = taskID; return; }
+    const prerequisite = dagSource;
+    dagSource = '';
+    if (prerequisite === taskID) return;
+    const taskIndex = tasks.findIndex((task) => task.id === taskID);
+    if (taskIndex < 0) return;
+    const current = tasks[taskIndex].depends_on ?? [];
+    const next = current.includes(prerequisite) ? current.filter((id) => id !== prerequisite) : [...current, prerequisite];
+    updateTask(taskIndex, { depends_on: next });
   }
 
   async function loadRoute() {
@@ -132,9 +187,20 @@
           outputsText = '{}';
           const result = await api.listRuntimeImages();
           allowedImages = result.items;
-          form.image = allowedImages[0] ?? '';
+          runtimeProfiles = await api.listRuntimeProfiles();
+          const profile = runtimeProfiles.find((item) => item.active);
+          const version = profile?.current_version;
+          if (version) {
+            form.runtime_profile_version_id = version.id;
+            form.runtime = version.runtime;
+            form.image = version.image;
+          } else {
+            form.image = allowedImages[0] ?? '';
+          }
         } else {
-          scriptDetail = await api.getScript(id);
+          const result = await Promise.all([api.getScript(id), api.listRuntimeProfiles()]);
+          scriptDetail = result[0];
+          runtimeProfiles = result[1];
           const current = scriptDetail.versions?.find((version) => !version.published_at) ?? scriptDetail.versions?.[0];
           if (current) {
             selectedScriptVersionId = current.id;
@@ -187,6 +253,7 @@
       description: record.description,
       runtime: version.runtime,
       image: version.image,
+      runtime_profile_version_id: version.runtime_profile_version_id,
       source: version.source,
       parameters: version.parameters ?? {},
       outputs: version.outputs ?? {}
@@ -228,6 +295,12 @@
       parameters: parseJSONObject(paramsText, 'Parameters'),
       outputs: parseJSONObject(outputsText, 'Outputs')
     };
+  }
+
+  function selectRuntimeProfileVersion(versionID: string) {
+    const profileVersion = runtimeProfiles.flatMap((profile) => profile.versions).find((version) => version.id === versionID);
+    if (!profileVersion) return;
+    form = { ...form, runtime_profile_version_id: profileVersion.id, runtime: profileVersion.runtime, image: profileVersion.image };
   }
 
   async function createScript(event: SubmitEvent) {
@@ -701,13 +774,17 @@
       <section class="definition-panel"><div class="definition-panel-heading"><div><h2>Script definition</h2><p>Source and runtime settings are saved together as a draft.</p></div></div>
         <div class="form-grid"><div class="field full"><label for="script-name">Name</label><input id="script-name" class="text-input" bind:value={form.name} maxlength="120" required /></div>
         <div class="field full"><label for="script-description">Description</label><textarea id="script-description" class="text-input text-area" bind:value={form.description} rows="2"></textarea></div>
-        <div class="field"><label for="script-runtime">Runtime</label><input id="script-runtime" class="text-input" bind:value={form.runtime} placeholder="python" required /></div>
-        <div class="field"><label for="script-image">Approved image</label><div class="select-control-wrap"><select id="script-image" class="text-input select-control" bind:value={form.image} required disabled={!allowedImages.length}>{#each allowedImages as allowed}<option value={allowed}>{allowed}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !allowedImages.length}<small>Sign in and configure an approved runtime image before creating a script.</small>{/if}</div>
+        {#if runtimeProfiles.some((profile) => profile.active)}
+          <div class="field full"><label for="script-runtime-profile">Runtime profile version</label><div class="select-control-wrap"><select id="script-runtime-profile" class="text-input select-control" value={form.runtime_profile_version_id ?? ''} onchange={(event) => selectRuntimeProfileVersion(event.currentTarget.value)} required>{#each runtimeProfiles.filter((profile) => profile.active) as profile (profile.id)}{#each profile.versions as version (version.id)}<option value={version.id}>{profile.name} · v{version.version} · {version.runtime}</option>{/each}{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div><small>Published scripts pin the selected immutable version and its digest-pinned image.</small></div>
+        {:else}
+          <div class="field"><label for="script-runtime">Runtime</label><input id="script-runtime" class="text-input" bind:value={form.runtime} placeholder="python" required /></div>
+          <div class="field"><label for="script-image">Approved image</label><div class="select-control-wrap"><select id="script-image" class="text-input select-control" bind:value={form.image} required disabled={!allowedImages.length}>{#each allowedImages as allowed}<option value={allowed}>{allowed}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !allowedImages.length}<small>Sign in and configure an approved runtime image before creating a script.</small>{/if}</div>
+        {/if}
         <div class="field full"><label for="script-source-new">Source</label><textarea id="script-source-new" class="code-editor definition-code" bind:value={form.source} spellcheck="false" required></textarea></div>
         <div class="field"><label for="script-parameters-new">Parameters schema (JSON)</label><textarea id="script-parameters-new" class="code-editor json-editor" bind:value={paramsText} spellcheck="false"></textarea></div>
         <div class="field"><label for="script-outputs-new">Outputs schema (JSON)</label><textarea id="script-outputs-new" class="code-editor json-editor" bind:value={outputsText} spellcheck="false"></textarea></div></div>
       </section>
-      <div class="definition-actions"><button type="button" class="button quiet" onclick={() => navigate('/scripts')}>Cancel</button><button type="submit" class="button primary" disabled={saving || !allowedImages.length}>{saving ? 'Creating…' : 'Create draft'}</button></div>
+      <div class="definition-actions"><button type="button" class="button quiet" onclick={() => navigate('/scripts')}>Cancel</button><button type="submit" class="button primary" disabled={saving || (!allowedImages.length && !runtimeProfiles.some((profile) => profile.active))}>{saving ? 'Creating…' : 'Create draft'}</button></div>
     </form>
   {:else if resource === 'scripts' && mode === 'detail' && scriptDetail}
     <div class="definition-detail-heading"><div><p class="record-id mono">{scriptDetail.id}</p><p class="detail-subtitle">{scriptDetail.description || 'No description'}</p></div><div class="definition-actions">
@@ -719,8 +796,10 @@
       <section class="definition-panel"><div class="definition-panel-heading"><div><h2>{scriptReadOnly ? 'Published source' : 'Draft source'}</h2><p>Published versions are immutable. Create a new draft to make changes.</p></div></div>
         <div class="form-grid"><div class="field full"><label for="script-name-detail">Name</label><input id="script-name-detail" class="text-input" bind:value={form.name} readonly={scriptReadOnly || !canOperate} /></div>
         <div class="field full"><label for="script-description-detail">Description</label><textarea id="script-description-detail" class="text-input text-area" bind:value={form.description} rows="2" readonly={scriptReadOnly || !canOperate}></textarea></div>
-        <div class="field"><label for="script-runtime-detail">Runtime</label><input id="script-runtime-detail" class="text-input" bind:value={form.runtime} readonly={scriptReadOnly || !canOperate} /></div>
-        <div class="field"><label for="script-image-detail">OCI image</label><input id="script-image-detail" class="text-input mono" bind:value={form.image} readonly={scriptReadOnly || !canOperate} /></div>
+        {#if !scriptReadOnly && (runtimeProfiles.some((profile) => profile.active) || pinnedProfileInactive)}
+          <div class="field full"><label for="script-runtime-profile-detail">Runtime profile version</label><div class="select-control-wrap"><select id="script-runtime-profile-detail" class="text-input select-control" value={form.runtime_profile_version_id ?? ''} onchange={(event) => selectRuntimeProfileVersion(event.currentTarget.value)}>{#if pinnedProfileInactive}<option value={form.runtime_profile_version_id ?? ''} disabled>{pinnedProfile?.name} · pinned inactive version</option>{/if}{#each runtimeProfiles.filter((profile) => profile.active) as profile (profile.id)}{#each profile.versions as version (version.id)}<option value={version.id}>{profile.name} · v{version.version} · {version.runtime}</option>{/each}{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if pinnedProfileInactive}<small>This draft can retain its pinned version, but cannot be published while the profile is inactive. Select an active version to migrate it, or reactivate the profile in administration.</small>{/if}</div>
+        {:else}<div class="field"><label for="script-runtime-detail">Runtime</label><input id="script-runtime-detail" class="text-input" bind:value={form.runtime} readonly={scriptReadOnly || !canOperate} /></div>{/if}
+        <div class="field"><label for="script-image-detail">OCI image</label><input id="script-image-detail" class="text-input mono" bind:value={form.image} readonly /></div>
         <div class="field full"><label for="script-source-detail">Source</label><textarea id="script-source-detail" class="code-editor definition-code" bind:value={form.source} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
         <div class="field"><label for="script-parameters-detail">Parameters schema (JSON)</label><textarea id="script-parameters-detail" class="code-editor json-editor" bind:value={paramsText} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
         <div class="field"><label for="script-outputs-detail">Outputs schema (JSON)</label><textarea id="script-outputs-detail" class="code-editor json-editor" bind:value={outputsText} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
@@ -756,6 +835,19 @@
     {#if activeWorkflowVersion}
       <section class="definition-panel graph-panel"><div class="definition-panel-heading"><div><h2>{workflowReadOnly ? 'Published graph' : 'Workflow graph'}</h2><p>Each dependency connects a prerequisite task to the task that waits for it.</p></div>{#if canOperate && !workflowReadOnly}<button class="button quiet compact" onclick={addTask} disabled={tasks.length >= 100}>Add task</button>{/if}</div>
         {#if tasks.length === 0}<div class="graph-empty">No tasks in this version.{#if canOperate && !workflowReadOnly}<span> Add a task to begin.</span>{/if}</div>{:else}
+          <div class="dag-preview-shell"><div class="dag-preview-heading"><div><strong>Dependency map</strong><p>{#if canOperate && !workflowReadOnly}Select a prerequisite node, then a dependent node to toggle an edge. The dependency checkboxes below provide the structured editing alternative.{:else}Read-only view of task dependencies. The structured task list below contains the accessible details.{/if}</p></div><span class="dag-status" class:invalid={!dagLayout.valid}>{dagLayout.valid ? `${tasks.length} tasks · ${dagLayout.edges.length} dependencies` : 'Resolve missing or cyclic dependencies'}</span></div>
+            {#if canOperate && !workflowReadOnly && dagSource}<p class="dag-selection" role="status">Choose the task that depends on <strong>{tasks.find((task) => task.id === dagSource)?.name ?? dagSource}</strong>. Select the same node again to clear.</p>{/if}
+            <div class="dag-scroll"><svg class="dag-svg" width={dagLayout.width} height={dagLayout.height} viewBox={`0 0 ${dagLayout.width} ${dagLayout.height}`} role="group" aria-label="Workflow dependency map">
+              <defs><marker id="workflow-edge-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="var(--muted)" /></marker></defs>
+              {#each dagLayout.edges as edge (`${edge.from}-${edge.to}`)}<line class="dag-edge" x1={edge.x1} y1={edge.y1} x2={edge.x2 - 6} y2={edge.y2} marker-end="url(#workflow-edge-arrow)" />{/each}
+              {#each dagLayout.nodes as node (node.task.id)}
+                <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                <g class:dag-selected={dagSource === node.task.id} class:dag-interactive={canOperate && !workflowReadOnly} class="dag-node" role={canOperate && !workflowReadOnly ? 'button' : 'img'} tabindex={canOperate && !workflowReadOnly ? 0 : undefined} aria-pressed={canOperate && !workflowReadOnly ? dagSource === node.task.id : undefined} aria-label={`${node.task.name || node.task.id}, ${node.task.depends_on?.length ?? 0} dependencies`} transform={`translate(${node.x} ${node.y})`} onclick={canOperate && !workflowReadOnly ? () => toggleDAGEdge(node.task.id) : undefined} onkeydown={canOperate && !workflowReadOnly ? (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleDAGEdge(node.task.id); } } : undefined}>
+                  <title>{node.task.name || node.task.id} · {node.task.id}</title><rect x="0" y="0" width="184" height="54" rx="7" /><text class="dag-node-title" x="11" y="22">{(node.task.name || 'Unnamed task').slice(0, 22)}{(node.task.name || 'Unnamed task').length > 22 ? '…' : ''}</text><text class="dag-node-id" x="11" y="40">{node.task.id.slice(0, 18)}{node.task.id.length > 18 ? '…' : ''}</text>
+                </g>
+              {/each}
+            </svg></div>
+          </div>
           <ol class="task-list">{#each tasks as task, index (task.id)}
               <li class="task-card"><div class="task-card-head"><span class="task-index">{String(index + 1).padStart(2, '0')}</span><div class="task-identity"><strong>{task.name || 'Unnamed task'}</strong><code>{task.id}</code></div>{#if canOperate && !workflowReadOnly}<button class="button quiet compact remove-task" aria-label={'Remove task ' + task.id} onclick={() => removeTask(index)}>Remove</button>{/if}</div>
               <div class="task-fields"><div class="field"><label for={'task-name-' + index}>Task name</label><input id={'task-name-' + index} class="text-input" value={task.name} readonly={workflowReadOnly || !canOperate} oninput={(event) => updateTask(index, { name: event.currentTarget.value })} /></div>
@@ -846,6 +938,23 @@
   .draft-tag { color: var(--warning); }
   .hash-value { overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
   .graph-panel { padding-bottom: 20px; }
+  .dag-preview-shell { min-width: 0; margin: 0 0 14px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 12px; }
+  .dag-preview-heading { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
+  .dag-preview-heading strong { font-size: 12px; }
+  .dag-preview-heading p { max-width: 650px; margin: 4px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; }
+  .dag-status { flex: 0 0 auto; color: var(--muted); font-size: 10px; }
+  .dag-status.invalid { color: var(--warning); }
+  .dag-selection { margin: 10px 0 0; color: var(--accent); font-size: 11px; }
+  .dag-scroll { overflow-x: auto; margin-top: 12px; padding: 2px 2px 6px; }
+  .dag-svg { display: block; max-width: none; overflow: visible; }
+  .dag-edge { stroke: var(--line-strong); stroke-width: 1.5; }
+  .dag-node { outline: none; }
+  .dag-node.dag-interactive { cursor: pointer; }
+  .dag-node rect { fill: var(--surface-raised); stroke: var(--line-strong); stroke-width: 1; }
+  .dag-node:hover rect, .dag-node:focus rect { stroke: var(--accent); stroke-width: 2; }
+  .dag-node.dag-selected rect { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2; }
+  .dag-node-title { fill: var(--ink); font-size: 12px; font-weight: 600; }
+  .dag-node-id { fill: var(--muted); font-family: var(--code); font-size: 9px; }
   .task-list { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
   .task-card { position: relative; min-width: 0; border: 1px solid var(--line); border-radius: var(--control-radius); background: color-mix(in srgb, var(--ink) 1.5%, var(--surface)); padding: 13px; }
   .task-card::before { position: absolute; top: -13px; left: 21px; width: 1px; height: 12px; background: var(--line-strong); content: ''; }

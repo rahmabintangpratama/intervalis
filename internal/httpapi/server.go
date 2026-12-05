@@ -33,6 +33,13 @@ func currentUser(r *http.Request) (store.AuthUser, bool) {
 	return user, ok
 }
 
+type runnerIdentityContextKey struct{}
+
+func currentRunnerID(r *http.Request) (string, bool) {
+	id, ok := r.Context().Value(runnerIdentityContextKey{}).(string)
+	return id, ok && id != ""
+}
+
 type createRequest struct {
 	Image          string `json:"image"`
 	Script         string `json:"script"`
@@ -77,6 +84,8 @@ func (s *Server) Handler() http.Handler {
 	RegisterScheduleRoutes(mux, s)
 	RegisterSecretRoutes(mux, s)
 	RegisterArtifactRoutes(mux, s)
+	RegisterRetentionRoutes(mux, s)
+	RegisterRunnerAdminRoutes(mux, s)
 	mux.Handle("GET /api/v1/system/resources", s.public(http.HandlerFunc(s.getResourceStatus)))
 	mux.Handle("POST /internal/v1/claim", s.runner(http.HandlerFunc(s.claim)))
 	mux.Handle("GET /internal/v1/status", s.runner(http.HandlerFunc(s.runnerStatus)))
@@ -222,16 +231,39 @@ func (s *Server) adminOnly(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
-func (s *Server) runner(next http.Handler) http.Handler { return bearer(s.Config.RunnerToken, next) }
-func bearer(token string, next http.Handler) http.Handler {
+func (s *Server) runner(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if len(got) != len(token) || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+		authorization := r.Header.Get("Authorization")
+		got, hasPrefix := strings.CutPrefix(authorization, "Bearer ")
+		if !hasPrefix || got == "" || len(got) > 256 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		next.ServeHTTP(w, r)
+		var runnerID string
+		bootstrapToken := s.Config.RunnerToken
+		if bootstrapToken != "" && len(got) == len(bootstrapToken) && subtle.ConstantTimeCompare([]byte(got), []byte(bootstrapToken)) == 1 {
+			runnerID = s.Config.RunnerID
+		} else {
+			if s.Store == nil {
+				writeError(w, http.StatusServiceUnavailable, "runner registry is unavailable")
+				return
+			}
+			ctx, cancel := httpTimeout(r, 3*time.Second)
+			defer cancel()
+			id, err := s.Store.AuthenticateRunner(ctx, auth.HashToken(got))
+			if errors.Is(err, store.ErrRunnerNotFound) {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusServiceUnavailable, "could not authenticate runner")
+				return
+			}
+			runnerID = id
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), runnerIdentityContextKey{}, runnerID)))
 	})
 }
 
@@ -352,7 +384,12 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := httpTimeout(r, 5*time.Second)
 	defer cancel()
-	a, err := s.Store.ClaimSecure(ctx, s.Config.RunnerID, s.Config.LeaseDuration, s.Config.SecretEncryptionKey, r.TLS != nil)
+	runnerID, ok := currentRunnerID(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "runner identity is unavailable")
+		return
+	}
+	a, err := s.Store.ClaimSecure(ctx, runnerID, s.Config.LeaseDuration, s.Config.SecretEncryptionKey, r.TLS != nil)
 	if store.IsNoRows(err) {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -400,7 +437,8 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON request")
 		return
 	}
-	if req.RunnerID != s.Config.RunnerID {
+	runnerID, ok := currentRunnerID(r)
+	if !ok || req.RunnerID != runnerID {
 		writeError(w, http.StatusForbidden, "runner identity mismatch")
 		return
 	}
@@ -464,7 +502,8 @@ func (s *Server) ownership(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON request")
 		return
 	}
-	if req.RunnerID != s.Config.RunnerID {
+	runnerID, ok := currentRunnerID(r)
+	if !ok || req.RunnerID != runnerID {
 		writeError(w, http.StatusForbidden, "runner identity mismatch")
 		return
 	}
@@ -492,7 +531,8 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON request")
 		return
 	}
-	if req.RunnerID != s.Config.RunnerID {
+	runnerID, ok := currentRunnerID(r)
+	if !ok || req.RunnerID != runnerID {
 		writeError(w, http.StatusForbidden, "runner identity mismatch")
 		return
 	}

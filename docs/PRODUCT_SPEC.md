@@ -44,6 +44,8 @@ Attempt artifact metadata and authenticated downloads are integrated in ad-hoc r
 
 Structured task data uses script-version parameter and output property schemas. Workflow runs accept a bounded JSON object; task mappings support JSON literals, workflow input references, and declared object paths from tasks listed in `depends_on`. Runner delivers task inputs through a bounded stdin envelope into temporary task storage, captures bounded structured output, and Core validates and stores output snapshots before advancing dependencies. Missing or invalid dependency data fails the dependent task without rolling back a successful producer. Artifact files use a separate bounded attempt-scoped channel; secret values and advanced schema constructs remain outside this data contract.
 
+Workflow drafts and published versions include an SVG dependency map. Draft authors can add or remove an edge by selecting a prerequisite and dependent node, with keyboard support; the structured dependency checkboxes remain available as an accessible editing alternative. Runtime profile administration exposes immutable allowlisted Python/Node versions, Runner enrollment and token controls, and audited retention targets with a read-only candidate preview. Automatic retention cleanup remains unimplemented.
+
 ## Release gates
 
 - Integrated path: publish script → publish workflow → manual run → durable claim → isolated OCI execution → logs/results persisted → cleanup → inspect in UI.

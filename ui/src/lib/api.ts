@@ -51,6 +51,28 @@ export interface WorkspaceSecretRecord {
 }
 export interface ManagedUser { id: string; email: string; role: 'admin' | 'operator' | 'viewer'; is_active: boolean; created_at: string; updated_at: string }
 export interface AuditEvent { id: string; workspace_id?: string; actor_user_id?: string; actor_email?: string; action: string; target_type: string; target_id: string; details: Record<string, unknown>; created_at: string }
+export interface RetentionPolicy { execution_history_days: number; artifact_days: number; updated_by?: string; updated_at: string }
+export interface RetentionPreview {
+  as_of: string; execution_history_before: string; artifact_before: string;
+  terminal_attempts: number; terminal_workflow_runs: number; terminal_workflow_tasks: number;
+  scheduled_occurrences: number; artifacts: number; artifact_bytes: number;
+}
+export interface RunnerResourceStatus {
+  runner_id: string; profile: string; telemetry: string; wait_reason: string;
+  effective_memory_free_bytes: number; effective_cpu_cores: number; updated_at: string;
+}
+export interface RegisteredRunner {
+  id: string; name: string; enabled: boolean; created_at: string; updated_at: string;
+  last_seen_at?: string; revoked_at?: string; resource_status?: RunnerResourceStatus; status_stale: boolean;
+}
+export interface RunnerRegistry { items: RegisteredRunner[]; bootstrap_runner_id: string }
+export interface RuntimeProfileVersion {
+  id: string; profile_id: string; version: number; runtime: 'python' | 'node'; image: string; created_at: string;
+}
+export interface RuntimeProfileRecord {
+  id: string; name: string; active: boolean; current_version: RuntimeProfileVersion;
+  versions: RuntimeProfileVersion[]; created_at: string; updated_at: string;
+}
 export interface ResourceStatus {
   execution_enabled: boolean;
   available: boolean;
@@ -66,6 +88,7 @@ export interface ResourceStatus {
 
 export interface ScriptVersion {
   id: string; script_id: string; version: number; runtime: string; image: string;
+  runtime_profile_version_id?: string;
   source: string; source_sha256: string; parameters: unknown; outputs: unknown;
   created_at: string; published_at?: string | null;
 }
@@ -75,6 +98,7 @@ export interface ScriptRecord {
 }
 export interface ScriptInput {
   name: string; description: string; runtime: string; image: string; source: string;
+  runtime_profile_version_id?: string;
   parameters: unknown; outputs: unknown;
 }
 export interface WorkflowTask {
@@ -314,6 +338,52 @@ export class IntervalisApi {
   async listAuditEvents(limit = 50): Promise<AuditEvent[]> {
     const payload = await this.request<{ items?: AuditEvent[] }>('/audit-events?limit=' + limit);
     return payload.items ?? [];
+  }
+
+  getRetentionPolicy(): Promise<RetentionPolicy> {
+    return this.request('/system/retention');
+  }
+
+  updateRetentionPolicy(input: { execution_history_days: number; artifact_days: number }): Promise<RetentionPolicy> {
+    return this.request('/system/retention', { method: 'PUT', body: JSON.stringify(input) });
+  }
+
+  previewRetention(): Promise<RetentionPreview> {
+    return this.request('/system/retention/preview', { method: 'POST', body: '{}' });
+  }
+
+  async listRunners(): Promise<RunnerRegistry> {
+    return this.request('/system/runners');
+  }
+
+  createRunner(input: { id: string; name: string }): Promise<{ runner: RegisteredRunner; token: string }> {
+    return this.request('/system/runners', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  revokeRunner(id: string): Promise<RegisteredRunner> {
+    return this.request(`/system/runners/${encodeURIComponent(id)}/revoke`, { method: 'POST', body: '{}' });
+  }
+
+  rotateRunnerToken(id: string): Promise<{ runner: RegisteredRunner; token: string }> {
+    return this.request(`/system/runners/${encodeURIComponent(id)}/rotate-token`, { method: 'POST', body: '{}' });
+  }
+
+  async listRuntimeProfiles(): Promise<RuntimeProfileRecord[]> {
+    const payload = await this.request<{ items?: RuntimeProfileRecord[] }>('/runtime-profiles');
+    return payload.items ?? [];
+  }
+
+  createRuntimeProfile(input: { name: string; runtime: 'python' | 'node'; image: string }): Promise<RuntimeProfileRecord> {
+    return this.request('/runtime-profiles', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  async createRuntimeProfileVersion(id: string, input: { runtime: 'python' | 'node'; image: string }): Promise<RuntimeProfileVersion> {
+    const payload = await this.request<{ version: RuntimeProfileVersion }>(`/runtime-profiles/${encodeURIComponent(id)}/versions`, { method: 'POST', body: JSON.stringify(input) });
+    return payload.version;
+  }
+
+  updateRuntimeProfile(id: string, input: { name?: string; active?: boolean }): Promise<RuntimeProfileRecord> {
+    return this.request(`/runtime-profiles/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) });
   }
 
   async listWorkspaceAuditEvents(limit = 100): Promise<AuditEvent[]> {

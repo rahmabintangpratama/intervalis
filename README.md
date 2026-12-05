@@ -24,7 +24,7 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. This reposi
 - Cancel queued ad-hoc runs, individual workflow task attempts, or entire workflow runs; running attempts remain pending until Runner confirms container termination and persists the result.
 - Serve the compiled frontend from Core with no persistent Node.js process.
 
-Execution uses one aggregate slot by default and represents uncertain outcomes as `unknown` instead of automatically replaying them. Workflow cancellation prevents queued or dependent tasks from starting and remains pending until active Runner acknowledgements arrive. Workspace scope is applied to public resource APIs, and workspace membership and audit access are checked server-side. Disposable Go/PostgreSQL/API tests verify membership, cross-workspace denial, and audit scoping. Browser verification covers workspace creation, audit details, and backfill preview; rendered member-management and artifact acceptance remain outstanding. Operators can retry failed or timed-out workflow task attempts with pinned versions, reconcile unknown outcomes with audited evidence codes, and rerun a terminal workflow using its original inputs with an explicitly selected published version. Reruns retain lineage and audit history, and the UI warns that external effects may repeat. Historical backfill is bounded, previews nominal occurrences, and respects overlap policy; calendar exceptions remain incomplete. Secret-backed execution requires the configured direct TLS listener. Artifact persistence/download and task UI are implemented; Go/PostgreSQL/API and Python/Node OCI wrapper tests pass. Full Runner-to-Core-to-PostgreSQL OCI acceptance, retention administration, backup/restore, multi-runner registration, and broader operational verification remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
+Execution uses one aggregate slot by default and represents uncertain outcomes as `unknown` instead of automatically replaying them. Workflow cancellation prevents queued or dependent tasks from starting and remains pending until active Runner acknowledgements arrive. Workspace scope is applied to public resource APIs, and workspace membership and audit access are checked server-side. Disposable Go/PostgreSQL/API tests verify membership, cross-workspace denial, and audit scoping. Browser verification covers workspace creation, audit details, backfill preview, Runner administration, runtime profile administration, and a rendered workflow dependency map at mobile width; the latest viewport renderer could not resize beyond mobile. Operators can retry failed or timed-out workflow task attempts with pinned versions, reconcile unknown outcomes with audited evidence codes, and rerun a terminal workflow using its original inputs with an explicitly selected published version. Reruns retain lineage and audit history, and the UI warns that external effects may repeat. Historical backfill is bounded, previews nominal occurrences, and respects overlap policy; calendar exceptions remain incomplete. Secret-backed execution requires the configured direct TLS listener. Artifact persistence/download and task UI are implemented; Go/PostgreSQL/API and Python/Node OCI wrapper tests pass. Retention target management and preview are implemented but automatic pruning is not. Standalone Compose backup/empty-stack restore and multi-Runner registration are implemented; external PostgreSQL backup, in-place restore, notifications, key rotation, shared-host performance acceptance, and broader operational verification remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
 
 Scripts receive task inputs as UTF-8 JSON at the file path in `INTERVALIS_INPUT_FILE`, inside the bounded temporary filesystem. Scripts that produce structured output write a JSON object to `INTERVALIS_OUTPUT_FILE`; Core limits it to 64 KiB and validates it against the published script output schema. Task mappings accept JSON literals or references such as `{"$ref":{"scope":"workflow","path":"region"}}` and `{"$ref":{"scope":"task","task":"extract","path":"result.count"}}`. Task references require the producer in `depends_on`, and paths traverse object keys only. Runner delivers inputs through authenticated claim data and an in-memory stdin envelope; values are not passed in Docker arguments or environment variables.
 
@@ -64,6 +64,32 @@ docker compose -f compose.yaml -f deployments/compose.tls.yaml up --build -d
 ```
 
 Set `INTERVALIS_TLS_CERT_HOST_PATH`, `INTERVALIS_TLS_KEY_HOST_PATH`, and `INTERVALIS_TLS_CA_HOST_PATH` in `.env`. The certificate must include `core` and the browser-facing hostname in its subject alternative names. Set `INTERVALIS_ALLOWED_ORIGINS` to the HTTPS browser origin and keep `INTERVALIS_COOKIE_SECURE=true`. The private key is mounted only into Core. A reverse proxy may serve the browser, but Runner must connect directly to Core over TLS; TLS termination followed by plain HTTP to Core is not sufficient for secret delivery.
+
+### Compose backup and restore validation
+
+For the bundled `postgres` service, create a consistent backup bundle in an existing protected directory:
+
+```sh
+mkdir -m 700 -p /var/backups/intervalis
+deployments/backup-compose.sh /var/backups/intervalis
+```
+
+The helper stops Runner and Core while it copies the `intervalis` database and artifact volume, then restarts only services that were running before the backup. It also saves the Core secret-encryption key in the bundle when configured. The bundle is plaintext and contains sensitive workflow data and credentials; protect the destination with encrypted storage and restricted access. Keep TLS private keys and other environment configuration backed up separately. The helper supports only the bundled PostgreSQL service; external PostgreSQL deployments need a separately coordinated database dump.
+
+To restore into a new empty standalone Compose project, first configure its `.env` with the same Core secret key from the bundle (when present), set `INTERVALIS_EXECUTION_ENABLED=false`, and prepare only the database plus stopped application containers:
+
+```sh
+export COMPOSE_PROJECT_NAME=intervalis-restore
+docker compose up -d postgres
+docker compose build core runner
+docker compose create core runner
+deployments/restore-compose-empty.sh --into-empty-stack /var/backups/intervalis/intervalis-YYYYMMDDTHHMMSSZ
+docker compose up -d core runner
+```
+
+For TLS deployments, set `COMPOSE_FILE=compose.yaml:deployments/compose.tls.yaml` and configure the target certificate paths before the `build`, `create`, and restore commands. The restore command requires a newly initialized empty database and artifact volume, stopped Core/Runner, the matching Core key, and execution disabled. It never drops or overwrites an existing database or volume. If a restore step fails, keep the target services stopped and discard that new target before retrying. It verifies restored artifact names, hashes, and sizes against PostgreSQL metadata before returning. Start Core/Runner with execution disabled, verify health and inspect restored data, then enable work explicitly.
+
+`restore-compose-preflight.sh` is also available for a read-only validation of checksums, the PostgreSQL archive, and artifact archive member types. External PostgreSQL deployments, replacement of an existing project, rollback of an interrupted restore, TLS certificate restoration, and restore testing on production-like infrastructure remain operational limitations. Never extract a bundle into live storage or replace an existing database manually.
 
 `INTERVALIS_ALLOWED_IMAGES` must use verified digest-pinned references by default. Mutable tags are rejected. Set `DEV_ALLOW_MUTABLE_IMAGES=true` only in disposable development; never carry that flag into an operational installation. The Runner uses the configured allowlist and does not accept image pull credentials from the browser.
 
@@ -118,10 +144,10 @@ Run the frontend dev server with `cd ui && npm run dev`. It proxies API paths to
 
 ## Operational limitations
 
-- This is an early single-runner execution slice with Python and Node.js interpreters. Core's fixed V1 aggregate cap is one active task.
+- Core and Runner support registered multi-Runner identities with authenticated telemetry. Core's fixed V1 aggregate admission cap remains one active task. Python and Node.js interpreters are supported through administrator-managed immutable runtime profiles.
 - Compose limits on Core and Runner do not constrain task containers created by the Docker daemon; Runner applies separate OCI limits and host admission checks.
 - Do not enable task execution on a constrained shared production host until native Ubuntu measurements, host pressure admission, aggregate cgroup limits, and the co-located application latency acceptance gate have passed. No representative shared-host performance measurement has been performed in this implementation workspace.
-- PostgreSQL claim/lease/fencing, workflow structured-data progression, retries, unknown-outcome reconciliation, workspace authorization, encrypted secret storage/delivery, and artifact authorization/storage paths have disposable integration coverage. Browser checks exercised workspace creation/audit detail and Connections create/secret-write flows on Core plus PostgreSQL. Rendered member-management and artifact browser acceptance, actual OCI artifact transfer, retention, backup/restore, broader security, and performance requirements remain incomplete.
+- PostgreSQL claim/lease/fencing, workflow structured-data progression, retries, unknown-outcome reconciliation, workspace authorization, encrypted secret storage/delivery, artifact authorization/storage, retention preview, Runner identity binding, and runtime profile selection have disposable integration coverage. Browser checks exercised workspace creation/audit details, Connections, real artifact download, retention preview, Runner administration, and runtime profile administration on Core plus PostgreSQL. Member-management rendering, complete Runner-to-Core OCI artifact acceptance, automatic retention deletion, external PostgreSQL backup, broader security, and performance requirements remain incomplete.
 
 ## Documentation
 

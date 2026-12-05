@@ -1,0 +1,96 @@
+#!/bin/sh
+set -eu
+
+fail() { echo "restore-compose-empty: $*" >&2; exit 1; }
+[ "$#" -eq 2 ] && [ "$1" = "--into-empty-stack" ] || {
+  echo "Usage: $0 --into-empty-stack BACKUP_BUNDLE_DIRECTORY" >&2
+  echo "The target must be an empty standalone Compose database and artifact volume." >&2
+  exit 2
+}
+command -v docker >/dev/null 2>&1 || fail "docker is required"
+command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required"
+
+bundle=$(CDPATH= cd "$2" 2>/dev/null && pwd -P) || fail "backup bundle does not exist"
+case "$bundle" in *,*) fail "backup path must not contain commas (Docker mount syntax uses commas)" ;; esac
+"$(dirname "$0")/restore-compose-preflight.sh" "$bundle"
+
+postgres_id=$(docker compose ps -q postgres 2>/dev/null || true)
+core_id=$(docker compose ps -aq core 2>/dev/null || true)
+runner_id=$(docker compose ps -aq runner 2>/dev/null || true)
+[ -n "$postgres_id" ] || fail "start only the bundled postgres service in the target Compose project first"
+[ -n "$core_id" ] || fail "create Core and Runner containers first so the target artifact volume exists"
+[ "$(docker inspect --format '{{.State.Running}}' "$postgres_id")" = true ] || fail "target PostgreSQL must be running"
+[ "$(docker inspect --format '{{.State.Running}}' "$core_id")" = false ] || fail "target Core must be stopped"
+if [ -n "$runner_id" ]; then
+  [ "$(docker inspect --format '{{.State.Running}}' "$runner_id")" = false ] || fail "target Runner must be stopped"
+fi
+
+execution_enabled=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$core_id" | sed -n 's/^INTERVALIS_EXECUTION_ENABLED=//p')
+[ "$execution_enabled" = false ] || fail "configure INTERVALIS_EXECUTION_ENABLED=false before creating the target Core container"
+
+artifact_volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/intervalis/artifacts"}}{{.Name}}{{end}}{{end}}' "$core_id")
+[ -n "$artifact_volume" ] || fail "target Core has no persistent artifact volume"
+postgres_image=$(docker inspect --format '{{.Image}}' "$postgres_id")
+core_image=$(docker inspect --format '{{.Image}}' "$core_id")
+core_uid=$(docker run --rm --network none --entrypoint id "$core_image" -u intervalis 2>/dev/null) || fail "could not resolve the intervalis UID from the target Core image"
+core_gid=$(docker run --rm --network none --entrypoint id "$core_image" -g intervalis 2>/dev/null) || fail "could not resolve the intervalis GID from the target Core image"
+case "$core_uid:$core_gid" in *[!0-9:]*) fail "target Core identity is not numeric" ;; esac
+
+expected_key=$(mktemp "${TMPDIR:-/tmp}/intervalis-key-expected.XXXXXX")
+target_key=$(mktemp "${TMPDIR:-/tmp}/intervalis-key-target.XXXXXX")
+expected_artifacts=$(mktemp "${TMPDIR:-/tmp}/intervalis-artifacts-expected.XXXXXX")
+actual_artifacts=$(mktemp "${TMPDIR:-/tmp}/intervalis-artifacts-actual.XXXXXX")
+umask 077
+cleanup() { rm -f "$expected_key" "$target_key" "$expected_artifacts" "$actual_artifacts"; }
+trap cleanup EXIT HUP INT TERM
+
+# The key is intentionally never displayed. Restore only proceeds when the
+# stopped Core container already has the exact key from this backup bundle.
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$core_id" \
+  | sed -n 's/^INTERVALIS_SECRET_KEY=//p' > "$target_key"
+cp "$bundle/core-secret-key" "$expected_key"
+cmp -s "$expected_key" "$target_key" || fail "configure the backed-up INTERVALIS_SECRET_KEY in the target Core environment before creating its container"
+
+# Refuse a non-empty database. This path only populates a fresh target; it does
+# not drop or clean any database objects.
+table_count=$(docker compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d intervalis -Atc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname !~ '\''^pg_'\'' AND n.nspname <> '\''information_schema'\'' AND c.relkind IN ('\''r'\'', '\''p'\'', '\''v'\'', '\''m'\'', '\''S'\'', '\''f'\'')"')
+case "$table_count" in ''|*[!0-9]*) fail "could not verify target database emptiness" ;; esac
+[ "$table_count" -eq 0 ] || fail "target database is not empty; restore into a newly initialized Compose project"
+
+# The target artifact volume must also be empty. It is mounted read-only here.
+docker run --rm --network none --entrypoint sh \
+  --mount "type=volume,source=$artifact_volume,target=/data,readonly" \
+  "$postgres_image" -eu -c '[ -z "$(find /data -mindepth 1 -print -quit)" ]' \
+  || fail "target artifact volume is not empty"
+
+# Restore both stores while Core and Runner remain stopped. No DROP/CLEAN
+# operation is used; failures leave this newly created target incomplete but
+# never overwrite a pre-existing target database or artifact volume.
+docker run --rm --network none --entrypoint tar \
+  --mount "type=volume,source=$artifact_volume,target=/data" \
+  --mount "type=bind,source=$bundle,target=/bundle,readonly" \
+  "$postgres_image" -xzf /bundle/artifacts.tar.gz -C /data -o --no-same-permissions
+docker run --rm --network none --entrypoint sh \
+  --mount "type=volume,source=$artifact_volume,target=/data" \
+  "$postgres_image" -eu -c "chown $core_uid:$core_gid /data; chmod 0700 /data; for path in /data/*; do [ -f \"\$path\" ] || continue; chown $core_uid:$core_gid \"\$path\"; chmod 0600 \"\$path\"; done"
+
+cat "$bundle/database.dump" | docker compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore --exit-on-error --no-owner --role=intervalis -h 127.0.0.1 -U postgres -d intervalis'
+
+docker compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d intervalis -AtF " " -c "SELECT id::text,sha256,size_bytes FROM execution_artifacts ORDER BY id"' > "$expected_artifacts"
+LC_ALL=C sort "$expected_artifacts" -o "$expected_artifacts"
+docker run --rm --network none --entrypoint sh \
+  --mount "type=volume,source=$artifact_volume,target=/data,readonly" \
+  "$postgres_image" -eu -c '
+    for path in /data/*; do
+      [ -f "$path" ] || continue
+      name=${path##*/}
+      hash=$(sha256sum "$path"); hash=${hash%% *}
+      size=$(wc -c < "$path"); set -- $size; size=$1
+      printf "%s %s %s\n" "$name" "$hash" "$size"
+    done
+  ' > "$actual_artifacts"
+LC_ALL=C sort "$actual_artifacts" -o "$actual_artifacts"
+cmp -s "$expected_artifacts" "$actual_artifacts" || fail "restored artifact files do not match PostgreSQL metadata; leave Core stopped and discard this incomplete target"
+
+echo "Restored database and artifact files into the empty target. Core and Runner remain stopped."
+echo "Review the target configuration, then start Core and Runner with execution still disabled and verify application health before enabling work."

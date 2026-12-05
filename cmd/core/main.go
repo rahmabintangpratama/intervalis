@@ -48,6 +48,7 @@ func main() {
 	}()
 	logger.Info("core listening", "address", cfg.ListenAddr)
 	go runScheduler(stop, st, logger)
+	go runArtifactCleanup(stop, st, cfg.ArtifactDir, logger)
 	var serveErr error
 	if cfg.CoreTLSCertFile != "" {
 		logger.Info("core TLS listener enabled")
@@ -58,6 +59,33 @@ func main() {
 	if err := serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("http server failed", "error", err)
 		os.Exit(1)
+	}
+}
+
+func runArtifactCleanup(ctx context.Context, st *store.Store, root string, logger *slog.Logger) {
+	const grace = 24 * time.Hour
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	run := func() {
+		cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		removed, err := httpapi.CleanupArtifactOrphans(cleanupCtx, st, root, time.Now().UTC(), grace)
+		if err != nil {
+			logger.Warn("artifact orphan cleanup failed", "error", err)
+			return
+		}
+		if removed > 0 {
+			logger.Info("unreferenced artifact files removed", "count", removed)
+		}
+	}
+	run()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
 	}
 }
 

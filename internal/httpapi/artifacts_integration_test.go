@@ -82,9 +82,20 @@ func TestAttemptArtifactUploadDownloadAndWorkspaceDenialPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	srv := &Server{Store: st, Config: config.Config{RunnerToken: "artifact-token", ArtifactDir: root, AllowedOrigins: []string{"https://intervalis.example"}}}
+	srv := &Server{Store: st, Config: config.Config{RunnerToken: "artifact-token", RunnerID: "artifact-runner", ArtifactDir: root, AllowedOrigins: []string{"https://intervalis.example"}}}
 	handler := srv.Handler()
 	content := []byte("synthetic artifact payload")
+	spoofed := httptest.NewRequest(http.MethodPost, "/internal/v1/attempts/"+attempt.ID.String()+"/artifacts", strings.NewReader(string(content)))
+	spoofed.Header.Set("Authorization", "Bearer artifact-token")
+	spoofed.Header.Set("X-Intervalis-Runner-ID", claimed.RunnerID+"-spoofed")
+	spoofed.Header.Set("X-Intervalis-Fencing-Token", strconv.FormatInt(claimed.FencingToken, 10))
+	spoofed.Header.Set("X-Intervalis-Filename", "report.txt")
+	spoofed.Header.Set("Content-Type", "text/plain")
+	spoofedResponse := httptest.NewRecorder()
+	handler.ServeHTTP(spoofedResponse, spoofed)
+	if spoofedResponse.Code != http.StatusForbidden {
+		t.Fatalf("spoofed runner id upload returned %d: %s", spoofedResponse.Code, spoofedResponse.Body.String())
+	}
 	upload := httptest.NewRequest(http.MethodPost, "/internal/v1/attempts/"+attempt.ID.String()+"/artifacts", strings.NewReader(string(content)))
 	upload.Header.Set("Authorization", "Bearer artifact-token")
 	upload.Header.Set("X-Intervalis-Runner-ID", claimed.RunnerID)

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -16,6 +17,7 @@ import (
 // RegisterWorkflowRoutes registers script/version and workflow/version endpoints on the
 // public API mux. The caller must wrap every route with the public authentication middleware.
 func RegisterWorkflowRoutes(mux *http.ServeMux, s *Server) {
+	RegisterRuntimeProfileRoutes(mux, s)
 	mux.Handle("POST /api/v1/scripts", s.workspaceEditor(http.HandlerFunc(s.createScript)))
 	mux.Handle("GET /api/v1/scripts", s.workspaceSelected(http.HandlerFunc(s.listScripts)))
 	mux.Handle("GET /api/v1/scripts/{id}", s.workspaceSelected(http.HandlerFunc(s.getScript)))
@@ -37,18 +39,43 @@ func (s *Server) createScript(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON request")
 		return
 	}
-	if !allowedImage(s.Config.AllowedImages, input.Image) {
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	if input.RuntimeProfileVersionID != "" {
+		profile, err := s.Store.RuntimeProfileVersionForSelection(ctx, input.RuntimeProfileVersionID)
+		if err != nil {
+			writeRuntimeProfileError(w, err, "could not validate runtime profile")
+			return
+		}
+		if !allowedImage(s.Config.AllowedImages, profile.Image) {
+			writeError(w, http.StatusBadRequest, "image is not in the administrator allowlist")
+			return
+		}
+		input.Runtime = profile.Runtime
+		input.Image = profile.Image
+	} else if !allowedImage(s.Config.AllowedImages, input.Image) {
 		writeError(w, http.StatusBadRequest, "image is not in the administrator allowlist")
 		return
 	}
-	ctx, cancel := httpTimeout(r, 5*time.Second)
-	defer cancel()
 	result, err := s.Store.CreateScript(ctx, input)
 	if err != nil {
 		writeStoreError(w, err, "could not create script")
 		return
 	}
 	writeJSON(w, http.StatusCreated, result)
+}
+
+func existingDraftHasProfile(ctx context.Context, st *store.Store, scriptID uuid.UUID, profileVersionID string) bool {
+	script, err := st.GetScript(ctx, scriptID)
+	if err != nil {
+		return false
+	}
+	for _, version := range script.Versions {
+		if version.PublishedAt == nil && version.RuntimeProfileVersionID == profileVersionID {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) listScripts(w http.ResponseWriter, r *http.Request) {
@@ -109,12 +136,32 @@ func (s *Server) updateScriptDraft(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON request")
 		return
 	}
-	if !allowedImage(s.Config.AllowedImages, input.Image) {
+	ctx, cancel := httpTimeout(r, 5*time.Second)
+	defer cancel()
+	if input.RuntimeProfileVersionID != "" {
+		profile, err := s.Store.RuntimeProfileVersionForSelection(ctx, input.RuntimeProfileVersionID)
+		if errors.Is(err, store.ErrInactiveRuntimeProfile) {
+			// Allow source edits to retain an exact version already pinned by
+			// this draft. New selections still require an active profile, and
+			// PublishScript independently rejects inactive profile versions.
+			if existingDraftHasProfile(ctx, s.Store, id, input.RuntimeProfileVersionID) {
+				profile, err = s.Store.RuntimeProfileVersionForExistingDraft(ctx, input.RuntimeProfileVersionID)
+			}
+		}
+		if err != nil {
+			writeRuntimeProfileError(w, err, "could not validate runtime profile")
+			return
+		}
+		if !allowedImage(s.Config.AllowedImages, profile.Image) {
+			writeError(w, http.StatusBadRequest, "image is not in the administrator allowlist")
+			return
+		}
+		input.Runtime = profile.Runtime
+		input.Image = profile.Image
+	} else if !allowedImage(s.Config.AllowedImages, input.Image) {
 		writeError(w, http.StatusBadRequest, "image is not in the administrator allowlist")
 		return
 	}
-	ctx, cancel := httpTimeout(r, 5*time.Second)
-	defer cancel()
 	result, err := s.Store.UpdateScriptDraft(ctx, id, input)
 	if err != nil {
 		writeStoreError(w, err, "could not update script draft")
@@ -252,6 +299,10 @@ func definitionID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 }
 
 func writeStoreError(w http.ResponseWriter, err error, generic string) {
+	if errors.Is(err, store.ErrInactiveRuntimeProfile) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "definition or draft not found")
 		return

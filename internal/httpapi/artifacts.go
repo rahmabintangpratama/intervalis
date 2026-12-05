@@ -39,6 +39,11 @@ func (s *Server) uploadAttemptArtifact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "runner identity and fencing token are required")
 		return
 	}
+	authenticatedRunnerID, ok := currentRunnerID(r)
+	if !ok || runnerID != authenticatedRunnerID {
+		writeError(w, http.StatusForbidden, "runner identity mismatch")
+		return
+	}
 	if fencingToken < 0 {
 		writeError(w, http.StatusBadRequest, "fencing token is invalid")
 		return

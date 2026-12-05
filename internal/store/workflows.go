@@ -16,17 +16,18 @@ import (
 )
 
 type ScriptVersion struct {
-	ID           uuid.UUID       `json:"id"`
-	ScriptID     uuid.UUID       `json:"script_id"`
-	Version      int             `json:"version"`
-	Runtime      string          `json:"runtime"`
-	Image        string          `json:"image"`
-	Source       string          `json:"source"`
-	SourceSHA256 string          `json:"source_sha256"`
-	Parameters   json.RawMessage `json:"parameters"`
-	Outputs      json.RawMessage `json:"outputs"`
-	CreatedAt    time.Time       `json:"created_at"`
-	PublishedAt  *time.Time      `json:"published_at,omitempty"`
+	ID                      uuid.UUID       `json:"id"`
+	ScriptID                uuid.UUID       `json:"script_id"`
+	Version                 int             `json:"version"`
+	Runtime                 string          `json:"runtime"`
+	Image                   string          `json:"image"`
+	RuntimeProfileVersionID string          `json:"runtime_profile_version_id,omitempty"`
+	Source                  string          `json:"source"`
+	SourceSHA256            string          `json:"source_sha256"`
+	Parameters              json.RawMessage `json:"parameters"`
+	Outputs                 json.RawMessage `json:"outputs"`
+	CreatedAt               time.Time       `json:"created_at"`
+	PublishedAt             *time.Time      `json:"published_at,omitempty"`
 }
 
 type Script struct {
@@ -39,13 +40,14 @@ type Script struct {
 }
 
 type ScriptInput struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	Runtime     string          `json:"runtime"`
-	Image       string          `json:"image"`
-	Source      string          `json:"source"`
-	Parameters  json.RawMessage `json:"parameters"`
-	Outputs     json.RawMessage `json:"outputs"`
+	Name                    string          `json:"name"`
+	Description             string          `json:"description"`
+	Runtime                 string          `json:"runtime"`
+	Image                   string          `json:"image"`
+	RuntimeProfileVersionID string          `json:"runtime_profile_version_id,omitempty"`
+	Source                  string          `json:"source"`
+	Parameters              json.RawMessage `json:"parameters"`
+	Outputs                 json.RawMessage `json:"outputs"`
 }
 
 type WorkflowVersion struct {
@@ -86,6 +88,13 @@ func (s *Store) CreateScript(ctx context.Context, input ScriptInput) (Script, er
 		return Script{}, err
 	}
 	defer tx.Rollback(ctx)
+	input, err = s.resolveScriptRuntimeProfile(ctx, tx, input, false)
+	if err != nil {
+		return Script{}, err
+	}
+	if err = validateScriptInput(input, true); err != nil {
+		return Script{}, err
+	}
 	var script Script
 	workspace, err := resolveWorkspaceID(ctx, tx)
 	if err != nil {
@@ -143,7 +152,7 @@ func (s *Store) GetScript(ctx context.Context, id uuid.UUID) (Script, error) {
 	if err != nil {
 		return Script{}, err
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT id,script_id,version,runtime,image,source,source_sha256,parameters,outputs,created_at,published_at
+	rows, err := s.Pool.Query(ctx, `SELECT id,script_id,version,runtime,image,COALESCE(runtime_profile_version_id::text,''),source,source_sha256,parameters,outputs,created_at,published_at
 		FROM script_versions WHERE script_id=$1 ORDER BY version DESC`, id)
 	if err != nil {
 		return Script{}, err
@@ -152,7 +161,7 @@ func (s *Store) GetScript(ctx context.Context, id uuid.UUID) (Script, error) {
 	script.Versions = make([]ScriptVersion, 0)
 	for rows.Next() {
 		var v ScriptVersion
-		if err := rows.Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.RuntimeProfileVersionID, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt); err != nil {
 			return Script{}, err
 		}
 		script.Versions = append(script.Versions, v)
@@ -176,7 +185,7 @@ func (s *Store) CreateScriptDraft(ctx context.Context, scriptID uuid.UUID) (Scri
 		}
 	}
 	var base ScriptVersion
-	err = tx.QueryRow(ctx, `SELECT runtime,image,source,parameters,outputs FROM script_versions WHERE script_id=$1 ORDER BY version DESC LIMIT 1 FOR UPDATE`, scriptID).Scan(&base.Runtime, &base.Image, &base.Source, &base.Parameters, &base.Outputs)
+	err = tx.QueryRow(ctx, `SELECT runtime,image,COALESCE(runtime_profile_version_id::text,''),source,parameters,outputs FROM script_versions WHERE script_id=$1 ORDER BY version DESC LIMIT 1 FOR UPDATE`, scriptID).Scan(&base.Runtime, &base.Image, &base.RuntimeProfileVersionID, &base.Source, &base.Parameters, &base.Outputs)
 	if err != nil {
 		return ScriptVersion{}, err
 	}
@@ -185,7 +194,7 @@ func (s *Store) CreateScriptDraft(ctx context.Context, scriptID uuid.UUID) (Scri
 	if err != nil {
 		return ScriptVersion{}, err
 	}
-	input := ScriptInput{Runtime: base.Runtime, Image: base.Image, Source: base.Source, Parameters: base.Parameters, Outputs: base.Outputs}
+	input := ScriptInput{Runtime: base.Runtime, Image: base.Image, RuntimeProfileVersionID: base.RuntimeProfileVersionID, Source: base.Source, Parameters: base.Parameters, Outputs: base.Outputs}
 	created, err := insertScriptVersion(ctx, tx, scriptID, version, input)
 	if err != nil {
 		return ScriptVersion{}, err
@@ -214,15 +223,36 @@ func (s *Store) UpdateScriptDraft(ctx context.Context, scriptID uuid.UUID, input
 		return ScriptVersion{}, err
 	}
 	defer tx.Rollback(ctx)
+	allowInactiveProfile := false
+	if profileID, parseErr := uuid.Parse(strings.TrimSpace(input.RuntimeProfileVersionID)); parseErr == nil {
+		var existingProfileID uuid.UUID
+		query := `SELECT runtime_profile_version_id FROM script_versions WHERE script_id=$1 AND published_at IS NULL`
+		args := []any{scriptID}
+		if workspace, scoped := workspaceID(ctx); scoped {
+			query += ` AND EXISTS(SELECT 1 FROM script_definitions d WHERE d.id=script_versions.script_id AND d.workspace_id=$2)`
+			args = append(args, workspace)
+		}
+		query += ` FOR UPDATE`
+		if queryErr := tx.QueryRow(ctx, query, args...).Scan(&existingProfileID); queryErr == nil && existingProfileID == profileID {
+			allowInactiveProfile = true
+		}
+	}
+	input, err = s.resolveScriptRuntimeProfile(ctx, tx, input, allowInactiveProfile)
+	if err != nil {
+		return ScriptVersion{}, err
+	}
+	if err = validateScriptInput(input, false); err != nil {
+		return ScriptVersion{}, err
+	}
 	var v ScriptVersion
-	query := `UPDATE script_versions SET runtime=$2,image=$3,source=$4,source_sha256=$5,parameters=$6,outputs=$7 WHERE script_id=$1 AND published_at IS NULL`
-	args := []any{scriptID, input.Runtime, input.Image, input.Source, sourceHash(input.Source), input.Parameters, input.Outputs}
+	query := `UPDATE script_versions SET runtime=$2,image=$3,source=$4,source_sha256=$5,parameters=$6,outputs=$7,runtime_profile_version_id=$8 WHERE script_id=$1 AND published_at IS NULL`
+	args := []any{scriptID, input.Runtime, input.Image, input.Source, sourceHash(input.Source), input.Parameters, input.Outputs, nullableRuntimeProfileID(input.RuntimeProfileVersionID)}
 	if workspace, scoped := workspaceID(ctx); scoped {
-		query += ` AND EXISTS(SELECT 1 FROM script_definitions d WHERE d.id=script_versions.script_id AND d.workspace_id=$8)`
+		query += ` AND EXISTS(SELECT 1 FROM script_definitions d WHERE d.id=script_versions.script_id AND d.workspace_id=$9)`
 		args = append(args, workspace)
 	}
-	err = tx.QueryRow(ctx, query+` RETURNING id,script_id,version,runtime,image,source,source_sha256,parameters,outputs,created_at,published_at`, args...).
-		Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt)
+	err = tx.QueryRow(ctx, query+` RETURNING id,script_id,version,runtime,image,COALESCE(runtime_profile_version_id::text,''),source,source_sha256,parameters,outputs,created_at,published_at`, args...).
+		Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.RuntimeProfileVersionID, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt)
 	if err != nil {
 		return ScriptVersion{}, err
 	}
@@ -249,13 +279,13 @@ func (s *Store) PublishScript(ctx context.Context, scriptID uuid.UUID, allowedIm
 	}
 	defer tx.Rollback(ctx)
 	var v ScriptVersion
-	query := `SELECT id,script_id,version,runtime,image,source,source_sha256,parameters,outputs,created_at,published_at FROM script_versions WHERE script_id=$1 AND published_at IS NULL`
+	query := `SELECT id,script_id,version,runtime,image,COALESCE(runtime_profile_version_id::text,''),source,source_sha256,parameters,outputs,created_at,published_at FROM script_versions WHERE script_id=$1 AND published_at IS NULL`
 	args := []any{scriptID}
 	if workspace, scoped := workspaceID(ctx); scoped {
 		query += ` AND EXISTS(SELECT 1 FROM script_definitions d WHERE d.id=script_versions.script_id AND d.workspace_id=$2)`
 		args = append(args, workspace)
 	}
-	err = tx.QueryRow(ctx, query+` FOR UPDATE`, args...).Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt)
+	err = tx.QueryRow(ctx, query+` FOR UPDATE`, args...).Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.RuntimeProfileVersionID, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt)
 	if err != nil {
 		return ScriptVersion{}, err
 	}
@@ -271,6 +301,19 @@ func (s *Store) PublishScript(ctx context.Context, scriptID uuid.UUID, allowedIm
 	}
 	if !allowed {
 		return ScriptVersion{}, errors.New("image is not in the administrator allowlist")
+	}
+	if v.RuntimeProfileVersionID != "" {
+		profileVersionID, parseErr := uuid.Parse(v.RuntimeProfileVersionID)
+		if parseErr != nil {
+			return ScriptVersion{}, ErrInvalidRuntimeProfile
+		}
+		var active bool
+		if err = tx.QueryRow(ctx, `SELECT p.active FROM runtime_profile_versions v JOIN runtime_profiles p ON p.id=v.profile_id WHERE v.id=$1 FOR SHARE OF p`, profileVersionID).Scan(&active); err != nil {
+			return ScriptVersion{}, err
+		}
+		if !active {
+			return ScriptVersion{}, ErrInactiveRuntimeProfile
+		}
 	}
 	err = tx.QueryRow(ctx, `UPDATE script_versions SET published_at=clock_timestamp() WHERE id=$1 RETURNING published_at`, v.ID).Scan(&v.PublishedAt)
 	if err != nil {
@@ -583,10 +626,10 @@ func validateWorkflowBindingsTx(ctx context.Context, tx pgx.Tx, definition workf
 
 func insertScriptVersion(ctx context.Context, tx pgx.Tx, scriptID uuid.UUID, version int, input ScriptInput) (ScriptVersion, error) {
 	var v ScriptVersion
-	err := tx.QueryRow(ctx, `INSERT INTO script_versions(workspace_id,script_id,version,runtime,image,source,source_sha256,parameters,outputs)
-		SELECT d.workspace_id,d.id,$2,$3,$4,$5,$6,$7,$8 FROM script_definitions d WHERE d.id=$1
-		RETURNING id,script_id,version,runtime,image,source,source_sha256,parameters,outputs,created_at,published_at`, scriptID, version, input.Runtime, input.Image, input.Source, sourceHash(input.Source), input.Parameters, input.Outputs).
-		Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt)
+	err := tx.QueryRow(ctx, `INSERT INTO script_versions(workspace_id,script_id,version,runtime,image,source,source_sha256,parameters,outputs,runtime_profile_version_id)
+		SELECT d.workspace_id,d.id,$2,$3,$4,$5,$6,$7,$8,$9 FROM script_definitions d WHERE d.id=$1
+		RETURNING id,script_id,version,runtime,image,COALESCE(runtime_profile_version_id::text,''),source,source_sha256,parameters,outputs,created_at,published_at`, scriptID, version, input.Runtime, input.Image, input.Source, sourceHash(input.Source), input.Parameters, input.Outputs, nullableRuntimeProfileID(input.RuntimeProfileVersionID)).
+		Scan(&v.ID, &v.ScriptID, &v.Version, &v.Runtime, &v.Image, &v.RuntimeProfileVersionID, &v.Source, &v.SourceSHA256, &v.Parameters, &v.Outputs, &v.CreatedAt, &v.PublishedAt)
 	return v, err
 }
 
@@ -625,13 +668,14 @@ func validateScriptInput(v ScriptInput, includeMetadata bool) error {
 	if includeMetadata && (strings.TrimSpace(v.Name) == "" || len(strings.TrimSpace(v.Name)) > 120) {
 		return errors.New("name must be between 1 and 120 characters")
 	}
-	if strings.TrimSpace(v.Runtime) == "" || len(strings.TrimSpace(v.Runtime)) > 80 {
+	profileSelected := strings.TrimSpace(v.RuntimeProfileVersionID) != ""
+	if !profileSelected && (strings.TrimSpace(v.Runtime) == "" || len(strings.TrimSpace(v.Runtime)) > 80) {
 		return errors.New("runtime must be between 1 and 80 characters")
 	}
-	if v.Runtime != "python" && v.Runtime != "node" {
+	if !profileSelected && v.Runtime != "python" && v.Runtime != "node" {
 		return errors.New("runtime must be python or node")
 	}
-	if strings.TrimSpace(v.Image) == "" || len(strings.TrimSpace(v.Image)) > 512 {
+	if !profileSelected && (strings.TrimSpace(v.Image) == "" || len(strings.TrimSpace(v.Image)) > 512) {
 		return errors.New("image must be between 1 and 512 characters")
 	}
 	if len(v.Source) == 0 || len(v.Source) > 128*1024 {
