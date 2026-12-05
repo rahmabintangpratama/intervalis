@@ -46,8 +46,33 @@ actual_artifacts=$(mktemp "${TMPDIR:-/tmp}/intervalis-artifacts-actual.XXXXXX")
 artifact_stage=$(mktemp -d "${TMPDIR:-/tmp}/intervalis-restore-artifacts.XXXXXX")
 umask 077
 chmod 700 "$artifact_stage"
-cleanup() { rm -f "$expected_key" "$target_key" "$expected_key_id" "$expected_artifacts" "$actual_artifacts"; rm -rf "$artifact_stage"; }
-trap cleanup EXIT HUP INT TERM
+rollback_artifacts=false
+database_restored=false
+cleanup() {
+  result=$?
+  trap - EXIT HUP INT TERM
+  if [ "$rollback_artifacts" = true ] && [ "$database_restored" = false ]; then
+    docker run --rm --network none --entrypoint sh \
+      --mount "type=volume,source=$artifact_volume,target=/data" \
+      --mount "type=bind,source=$artifact_stage/files,target=/source,readonly" \
+      "$postgres_image" -eu -c '
+        for source in /source/*; do
+          [ -f "$source" ] || continue
+          name=${source##*/}
+          target="/data/$name"
+          [ -f "$target" ] || continue
+          source_hash=$(sha256sum "$source"); source_hash=${source_hash%% *}
+          target_hash=$(sha256sum "$target"); target_hash=${target_hash%% *}
+          if [ "$source_hash" = "$target_hash" ]; then rm -f "$target"; fi
+        done
+      ' >/dev/null 2>&1 || echo "restore-compose-empty: artifact rollback could not be confirmed; keep Core stopped and discard this target" >&2
+  fi
+  rm -f "$expected_key" "$target_key" "$expected_key_id" "$expected_artifacts" "$actual_artifacts"
+  rm -rf "$artifact_stage"
+  exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
 
 # The key is intentionally never displayed. Restore only proceeds when the
 # stopped Core container already has the exact key from this backup bundle.
@@ -81,15 +106,16 @@ docker run --rm --network none --entrypoint sh \
 python3 "$script_dir/restore_artifacts.py" extract "$bundle/artifacts.tar.gz" "$artifact_stage/files" \
   || fail "artifact archive could not be extracted within the configured limits"
 
-# Restore both stores while Core and Runner remain stopped. No DROP/CLEAN
-# operation is used; failures leave this newly created target incomplete but
-# never overwrite a pre-existing target database or artifact volume.
+# Copy artifacts first. If the following transactional database restore fails,
+# the exit handler removes only files matching the validated staged bundle.
+rollback_artifacts=true
 docker run --rm --network none --entrypoint sh \
   --mount "type=volume,source=$artifact_volume,target=/data" \
   --mount "type=bind,source=$artifact_stage/files,target=/source" \
-  "$postgres_image" -eu -c "chown $core_uid:$core_gid /data; chmod 0700 /data; for path in /source/*; do [ -f \"\$path\" ] || continue; name=\${path##*/}; mv \"\$path\" \"/data/\$name\"; chown $core_uid:$core_gid \"/data/\$name\"; chmod 0600 \"/data/\$name\"; done"
+  "$postgres_image" -eu -c "chown $core_uid:$core_gid /data; chmod 0700 /data; for path in /source/*; do [ -f \"\$path\" ] || continue; name=\${path##*/}; cp \"\$path\" \"/data/\$name\"; chown $core_uid:$core_gid \"/data/\$name\"; chmod 0600 \"/data/\$name\"; done"
 
 cat "$bundle/database.dump" | docker compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore --exit-on-error --single-transaction --no-owner --no-acl --role=intervalis -h 127.0.0.1 -U postgres -d intervalis'
+database_restored=true
 
 docker compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d intervalis -AtF " " -c "SELECT id::text,sha256,size_bytes FROM execution_artifacts ORDER BY id"' > "$expected_artifacts"
 LC_ALL=C sort "$expected_artifacts" -o "$expected_artifacts"
@@ -106,6 +132,7 @@ docker run --rm --network none --entrypoint sh \
   ' > "$actual_artifacts"
 LC_ALL=C sort "$actual_artifacts" -o "$actual_artifacts"
 cmp -s "$expected_artifacts" "$actual_artifacts" || fail "restored artifact files do not match PostgreSQL metadata; leave Core stopped and discard this incomplete target"
+rollback_artifacts=false
 
 echo "Restored database and artifact files into the empty target. Core and Runner remain stopped."
 echo "Review the target configuration, then start Core and Runner with execution still disabled and verify application health before enabling work."

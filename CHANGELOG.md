@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Made empty-target restores copy validated artifacts before the transactional database import and remove hash-matching copied files on handled pre-commit failures; forced interruption and post-commit recovery remain documented limitations.
 - Added a guarded Compose upgrade helper that builds before maintenance, takes a matching consistent bundled or external PostgreSQL backup, applies Core migrations, waits for Core health, and only then recreates Runner; failures leave application services stopped with the backup preserved.
 - Made backup and restore helpers launch local service images by their configured Compose reference, and use a stable Alpine archive tool for external-PostgreSQL backups; this works around local multi-platform image-ID differences while retaining target image behavior.
 - Core snapshots enforced OCI memory, CPU, PID, and tmpfs limits on each attempt claim. The Runner applies those exact values, and authorized ad-hoc/workflow run details expose them; actual peak CPU/memory usage is not collected.

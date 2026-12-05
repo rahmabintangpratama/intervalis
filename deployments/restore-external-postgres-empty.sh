@@ -79,13 +79,32 @@ docker run --rm --network none --entrypoint sh \
 stage=$(mktemp -d "${TMPDIR:-/tmp}/intervalis-external-restore.XXXXXX") || fail "could not create private restore staging directory"
 umask 077
 chmod 700 "$stage"
+rollback_artifacts=false
+database_restored=false
 cleanup() {
   result=$?
   trap - EXIT HUP INT TERM
+  if [ "$rollback_artifacts" = true ] && [ "$database_restored" = false ]; then
+    docker run --rm --network none --entrypoint sh \
+      --mount "type=volume,source=$artifact_volume,target=/data" \
+      --mount "type=bind,source=$stage/artifacts,target=/source,readonly" \
+      "$core_image" -eu -c '
+        for source in /source/*; do
+          [ -f "$source" ] || continue
+          name=${source##*/}
+          target="/data/$name"
+          [ -f "$target" ] || continue
+          source_hash=$(sha256sum "$source"); source_hash=${source_hash%% *}
+          target_hash=$(sha256sum "$target"); target_hash=${target_hash%% *}
+          if [ "$source_hash" = "$target_hash" ]; then rm -f "$target"; fi
+        done
+      ' >/dev/null 2>&1 || echo "restore-external-postgres-empty: artifact rollback could not be confirmed; keep Core stopped and discard this target" >&2
+  fi
   rm -rf "$stage"
   exit "$result"
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
 
 export INTERVALIS_CORE_DATABASE_URL="$core_database_url"
 python3 - "$stage/pg_service.conf" "$stage/pgpass" <<'PY'
@@ -193,15 +212,19 @@ case "$target_server_version" in ''|*[!0-9]*) fail "target PostgreSQL returned a
 target_server_major=$((target_server_version / 10000))
 [ "$target_server_major" -ge "$source_server_major" ] || fail "target PostgreSQL major version is older than the backup source"
 
-# pg_restore runs as one transaction and creates objects owned by the supplied
-# database role. It does not drop, recreate, or overwrite any target database.
-pg_restore --exit-on-error --single-transaction --no-owner --no-acl --dbname='service=intervalis-restore' "$bundle/database.dump" || fail "database restore failed; the PostgreSQL transaction was rolled back"
-
+# Copy artifacts first. If the transactional database restore fails, the exit
+# handler removes only files matching the validated staged bundle.
+rollback_artifacts=true
 docker run --rm --network none --entrypoint sh \
   --mount "type=volume,source=$artifact_volume,target=/data" \
   --mount "type=bind,source=$stage/artifacts,target=/source,readonly" \
   "$core_image" -eu -c "chown $core_uid:$core_gid /data; chmod 0700 /data; for path in /source/*; do [ -f \"\$path\" ] || continue; name=\${path##*/}; cp \"\$path\" \"/data/\$name\"; chown $core_uid:$core_gid \"/data/\$name\"; chmod 0600 \"/data/\$name\"; done" \
-  || fail "artifact restore failed; leave Core stopped and discard this new target"
+  || fail "artifact restore failed; keep Core stopped and discard this target if rollback cannot be confirmed"
+
+# pg_restore runs as one transaction and creates objects owned by the supplied
+# database role. It does not drop, recreate, or overwrite any target database.
+pg_restore --exit-on-error --single-transaction --no-owner --no-acl --dbname='service=intervalis-restore' "$bundle/database.dump" || fail "database restore failed; the PostgreSQL transaction was rolled back"
+database_restored=true
 
 psql -X -AtF ' ' -c 'SELECT id::text,sha256,size_bytes FROM execution_artifacts ORDER BY id' > "$stage/expected-artifacts" 2>/dev/null || fail "could not read restored artifact metadata"
 LC_ALL=C sort "$stage/expected-artifacts" -o "$stage/expected-artifacts"
@@ -218,6 +241,7 @@ docker run --rm --network none --entrypoint sh \
   ' > "$stage/actual-artifacts" || fail "could not verify restored artifact files"
 LC_ALL=C sort "$stage/actual-artifacts" -o "$stage/actual-artifacts"
 cmp -s "$stage/expected-artifacts" "$stage/actual-artifacts" || fail "restored artifact files do not match PostgreSQL metadata; leave Core stopped and discard this new target"
+rollback_artifacts=false
 
 rm -f "$stage/pg_service.conf" "$stage/pgpass"
 unset PGSERVICEFILE PGPASSFILE PGSERVICE
