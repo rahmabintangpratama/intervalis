@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,8 +22,10 @@ import (
 )
 
 type Server struct {
-	Store  *store.Store
-	Config config.Config
+	Store            *store.Store
+	Config           config.Config
+	resourceStatusMu sync.RWMutex
+	resourceStatus   *runnerResourceStatus
 }
 
 type createRequest struct {
@@ -58,8 +61,10 @@ func (s *Server) Handler() http.Handler {
 	RegisterWorkflowRoutes(mux, s)
 	RegisterWorkflowRunRoutes(mux, s)
 	RegisterScheduleRoutes(mux, s)
+	mux.Handle("GET /api/v1/system/resources", s.public(http.HandlerFunc(s.getResourceStatus)))
 	mux.Handle("POST /internal/v1/claim", s.runner(http.HandlerFunc(s.claim)))
 	mux.Handle("GET /internal/v1/status", s.runner(http.HandlerFunc(s.runnerStatus)))
+	mux.Handle("POST /internal/v1/resource-status", s.runner(http.HandlerFunc(s.reportResourceStatus)))
 	mux.Handle("POST /internal/v1/attempts/{id}/heartbeat", s.runner(http.HandlerFunc(s.heartbeat)))
 	mux.Handle("POST /internal/v1/attempts/{id}/ownership", s.runner(http.HandlerFunc(s.ownership)))
 	mux.Handle("POST /internal/v1/attempts/{id}/complete", s.runner(http.HandlerFunc(s.complete)))

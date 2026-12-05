@@ -37,6 +37,18 @@ export interface RunPage {
 
 export interface AuthStatus { setup_required: boolean }
 export interface SessionUser { id: string; email: string; role: 'admin' | string }
+export interface ResourceStatus {
+  execution_enabled: boolean;
+  available: boolean;
+  stale?: boolean;
+  runner_id?: string;
+  profile?: 'development' | 'dedicated' | 'shared' | string;
+  telemetry: 'healthy' | 'degraded' | 'unavailable' | 'invalid' | 'stale' | string;
+  wait_reason?: string;
+  effective_memory_free_bytes?: number;
+  effective_cpu_cores?: number;
+  updated_at?: string;
+}
 
 export interface ScriptVersion {
   id: string; script_id: string; version: number; runtime: string; image: string;
@@ -89,6 +101,15 @@ export interface ScheduleInput {
   cron_expression?: string; interval_seconds?: number; timezone: string; starts_at: string;
   once_at?: string; misfire_policy: 'catch_up' | 'skip'; misfire_grace_seconds: number;
   catchup_limit: number; overlap_policy: 'forbid' | 'allow'; max_concurrent: number;
+}
+export interface SchedulePreviewInput {
+  kind: 'cron' | 'interval' | 'once';
+  cron_expression?: string;
+  interval_seconds?: number;
+  timezone: string;
+  starts_at: string;
+  once_at?: string;
+  count?: number;
 }
 export interface ScheduledOccurrence {
   id: string; schedule_id: string; occurrence_at: string; state: string;
@@ -158,6 +179,10 @@ export class IntervalisApi {
   async getCurrentUser(): Promise<SessionUser> {
     const payload = await this.request<{ user: SessionUser }>('/auth/me');
     return payload.user;
+  }
+
+  getResourceStatus(): Promise<ResourceStatus> {
+    return this.request('/system/resources');
   }
 
   async setup(email: string, password: string, setupToken: string): Promise<void> {
@@ -254,6 +279,12 @@ export class IntervalisApi {
   }
   createSchedule(input: ScheduleInput): Promise<ScheduleRecord> {
     return this.request('/schedules', { method: 'POST', body: JSON.stringify(input) });
+  }
+  async previewSchedule(input: SchedulePreviewInput): Promise<string[]> {
+    const payload = await this.request<{ items?: string[] }>('/schedules/preview', {
+      method: 'POST', body: JSON.stringify(input)
+    });
+    return payload.items ?? [];
   }
   async listScheduleOccurrences(id: string): Promise<ScheduledOccurrence[]> {
     const payload = await this.request<{ items?: ScheduledOccurrence[] }>('/schedules/' + encodeURIComponent(id) + '/occurrences');

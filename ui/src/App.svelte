@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ApiError, IntervalisApi, type RunRecord, type SessionUser } from './lib/api';
+  import { ApiError, IntervalisApi, type ResourceStatus, type RunRecord, type SessionUser } from './lib/api';
   import { elapsed, logText, stateLabel, timeLabel } from './lib/format';
   import Definitions from './Definitions.svelte';
   import Schedules from './Schedules.svelte';
@@ -20,6 +20,8 @@
   let authSaving = false;
   let isDark = false;
   let runs: RunRecord[] = [];
+  let resourceStatus: ResourceStatus | null = null;
+  let resourceStatusError = '';
   let nextRunCursor: string | null = null;
   let loadingMore = false;
   let allowedImages: string[] = [];
@@ -138,11 +140,27 @@
       const page = await api.listRuns();
       runs = page.items;
       nextRunCursor = page.nextCursor;
+      void refreshResourceStatus();
     }
     catch (error) {
       listError = errorMessage(error);
       if (error instanceof ApiError && error.status === 401) expireSession();
     } finally { loading = false; }
+  }
+
+  async function refreshResourceStatus() {
+    resourceStatusError = '';
+    try { resourceStatus = await api.getResourceStatus(); }
+    catch (error) {
+      resourceStatusError = errorMessage(error);
+      if (error instanceof ApiError && error.status === 401) expireSession();
+    }
+  }
+
+  function resourceBytes(value?: number) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 'Unavailable';
+    if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GiB`;
+    return `${Math.round(value / 1024 ** 2)} MiB`;
   }
 
   async function loadMoreRuns() {
@@ -361,6 +379,24 @@
           <div><p class="eyebrow">Execution control</p><h1>Runs</h1><p class="page-description">Inspect submitted task executions and their current state.</p></div>
           <div class="heading-actions"><button class="button quiet" onclick={refreshRuns} disabled={loading}>Refresh</button><button class="button primary" onclick={() => navigate('/runs/new')}>New execution</button></div>
         </div>
+        <section class="resource-status" aria-labelledby="resource-status-title">
+          <div class="resource-status-heading"><div><h2 id="resource-status-title">Runner capacity</h2><p>Resource admission for queued task attempts.</p></div><button class="button quiet compact" onclick={refreshResourceStatus}>Refresh status</button></div>
+          {#if resourceStatusError}<p class="resource-status-message error-text" role="alert">{resourceStatusError}</p>
+          {:else if !resourceStatus}<p class="resource-status-message">Waiting for a Runner resource report.</p>
+          {:else if !resourceStatus.available}<p class="resource-status-message">{resourceStatus.execution_enabled ? 'Runner has not reported capacity yet.' : 'Execution is disabled in Core; no task will be admitted.'}</p>
+          {:else}
+            <div class="resource-status-values">
+              <div><span>Profile</span><strong>{resourceStatus.profile}</strong></div>
+              <div><span>Telemetry</span><strong class:warning-text={resourceStatus.telemetry !== 'healthy'}>{resourceStatus.stale ? 'stale' : resourceStatus.telemetry}</strong></div>
+              <div><span>Memory available to tasks</span><strong>{resourceBytes(resourceStatus.effective_memory_free_bytes)}</strong></div>
+              <div><span>CPU capacity</span><strong>{typeof resourceStatus.effective_cpu_cores === 'number' ? `${resourceStatus.effective_cpu_cores.toFixed(2)} cores` : 'Unavailable'}</strong></div>
+              <div class="resource-wait"><span>Admission</span><strong>{!resourceStatus.execution_enabled ? 'Execution disabled' : resourceStatus.stale ? 'Runner report stale' : resourceStatus.wait_reason ? resourceStatus.wait_reason.replaceAll('_', ' ') : 'Capacity available for admission'}</strong></div>
+            </div>
+            {#if !resourceStatus.execution_enabled}<p class="resource-status-message warning-text">Core execution is disabled. The Runner report is informational; queued tasks will not start.</p>
+            {:else if resourceStatus.stale || resourceStatus.telemetry !== 'healthy'}<p class="resource-status-message warning-text">Telemetry is {resourceStatus.stale ? 'stale' : resourceStatus.telemetry}; admission remains governed by the Runner policy.</p>{/if}
+            {#if resourceStatus.updated_at}<p class="resource-status-updated">Updated {timeLabel(resourceStatus.updated_at)}</p>{/if}
+          {/if}
+        </section>
         {#if listError}
           <section class="feedback error-panel" role="alert"><Icon className="feedback-icon" name="alert-triangle" size="sm" /><div><h2>Runs could not be loaded</h2><p>{listError}</p><p class="hint">Core API: <code>GET /api/v1/runs</code></p></div><button class="button quiet" onclick={refreshRuns}>Try again</button></section>
         {:else if loading}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -78,6 +80,47 @@ func TestRuntimeEntrypointsAreExplicitlyAllowlisted(t *testing.T) {
 	}
 	if entrypoint, err := runtimeEntrypoint("node;rm -rf /"); err == nil || entrypoint != "" {
 		t.Fatalf("unrecognized runtime produced entrypoint %q, error %v", entrypoint, err)
+	}
+}
+
+func TestAdmissionReportIsSentOnChangeAndPeriodically(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/v1/resource-status" {
+			t.Errorf("unexpected report request: %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer token" {
+			t.Errorf("missing Runner authorization")
+		}
+		var payload struct {
+			Profile    string `json:"profile"`
+			Telemetry  string `json:"telemetry"`
+			WaitReason string `json:"wait_reason"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode report: %v", err)
+		}
+		if payload.Profile != "development" || payload.Telemetry != "degraded" || payload.WaitReason != "host_memory_pressure" {
+			t.Errorf("unexpected report payload: %+v", payload)
+		}
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	r := &runner{
+		cfg:    config.Config{RunnerAddr: srv.URL, RunnerID: "runner-test", RunnerToken: "token", ResourceProfile: "development"},
+		client: srv.Client(), logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	decision := resource.Decision{Telemetry: resource.TelemetryDegraded, EffectiveMemoryFreeBytes: 256 * resource.MiB, EffectiveCPUCores: 2}
+	r.reportAdmission(context.Background(), decision, resource.WaitMemoryPressure)
+	r.reportAdmission(context.Background(), decision, resource.WaitMemoryPressure)
+	if requests.Load() != 1 {
+		t.Fatalf("unchanged report sent %d times, want 1", requests.Load())
+	}
+	r.lastReportAt = time.Now().Add(-31 * time.Second)
+	r.reportAdmission(context.Background(), decision, resource.WaitMemoryPressure)
+	if requests.Load() != 2 {
+		t.Fatalf("periodic refresh was not sent, requests=%d", requests.Load())
 	}
 }
 
@@ -258,6 +301,38 @@ func TestTaskReservationsFailClosedWhenLimitIsUnknown(t *testing.T) {
 	}
 }
 
+func TestRuntimeAdmissionRequiresEnforcedLimitsAndMatchingDaemonCapacity(t *testing.T) {
+	valid := `{"OSType":"linux","CgroupVersion":"2","NCPU":4,"MemTotal":4294967296,"MemoryLimit":true,"SwapLimit":true,"CpuCfsQuota":true,"PidsLimit":true}`
+	for name, output := range map[string]string{
+		"supported":             valid,
+		"missing memory limit":  strings.Replace(valid, `"MemoryLimit":true`, `"MemoryLimit":false`, 1),
+		"missing swap limit":    strings.Replace(valid, `"SwapLimit":true`, `"SwapLimit":false`, 1),
+		"missing CPU quota":     strings.Replace(valid, `"CpuCfsQuota":true`, `"CpuCfsQuota":false`, 1),
+		"missing PID limit":     strings.Replace(valid, `"PidsLimit":true`, `"PidsLimit":false`, 1),
+		"different VM capacity": strings.Replace(valid, `"NCPU":4`, `"NCPU":8`, 1),
+		"different VM memory":   strings.Replace(valid, `"MemTotal":4294967296`, `"MemTotal":8589934592`, 1),
+		"wrong OS":              strings.Replace(valid, `"OSType":"linux"`, `"OSType":"windows"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			docker := filepath.Join(dir, "docker")
+			script := fmt.Sprintf("#!/bin/sh\n[ \"$1\" = info ] || exit 1\nprintf '%%s\\n' %q\n", output)
+			if err := os.WriteFile(docker, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			r := &runner{}
+			err := r.verifyRuntime(context.Background(), admissionTestSnapshot())
+			if name == "supported" && err != nil {
+				t.Fatalf("expected verified limits: %v", err)
+			}
+			if name != "supported" && err == nil {
+				t.Fatal("unverified runtime was accepted")
+			}
+		})
+	}
+}
+
 func admissionTestSnapshot() resource.Snapshot {
-	return resource.Snapshot{HostMemoryTotalBytes: 4 * 1024 * resource.MiB, HostMemoryAvailableBytes: 3 * 1024 * resource.MiB, EffectiveMemoryFreeBytes: 3 * 1024 * resource.MiB, HostCPUCores: 4, EffectiveCPUCores: 4, HostLoadPerCPU: 0.1, HostPressure: resource.PressureSet{Memory: resource.Pressure{Available: true}, CPU: resource.Pressure{Available: true}, IO: resource.Pressure{Available: true}}}
+	return resource.Snapshot{ObservedAt: time.Now(), HostMemoryTotalBytes: 4 * 1024 * resource.MiB, HostMemoryAvailableBytes: 3 * 1024 * resource.MiB, EffectiveMemoryFreeBytes: 3 * 1024 * resource.MiB, HostCPUCores: 4, EffectiveCPUCores: 4, HostLoadPerCPU: 0.1, HostPressure: resource.PressureSet{Memory: resource.Pressure{Available: true}, CPU: resource.Pressure{Available: true}, IO: resource.Pressure{Available: true}}}
 }

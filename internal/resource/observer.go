@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Paths allows tests to provide a synthetic procfs/cgroup v2 tree. Production
@@ -28,6 +29,8 @@ func DefaultPaths() Paths {
 // Snapshot contains observations only. It does not treat swap as available
 // task memory and does not confuse cgroup capacity with current reservations.
 type Snapshot struct {
+	ObservedAt time.Time
+
 	HostMemoryTotalBytes     int64
 	HostMemoryAvailableBytes int64
 	CgroupMemoryCurrentBytes int64
@@ -55,6 +58,7 @@ type PressureSet struct {
 
 type Pressure struct {
 	Available bool
+	Invalid   bool
 	Some      PressureAverage
 	Full      PressureAverage
 }
@@ -120,6 +124,7 @@ func Observe(paths Paths) (Snapshot, error) {
 		s.EffectiveCPUCores = math.Min(s.EffectiveCPUCores, s.CgroupCPUQuota)
 	}
 	s.CgroupPressure = readPressureSet(cgroupDir)
+	s.ObservedAt = time.Now()
 	return s, nil
 }
 
@@ -191,6 +196,7 @@ func ObserveHost(paths Paths) (Snapshot, error) {
 	}
 	s.HostLoadPerCPU = s.HostLoadAverage1 / s.HostCPUCores
 	s.HostPressure = readPressureSet(filepath.Join(paths.ProcRoot, "pressure"))
+	s.ObservedAt = time.Now()
 	return s, nil
 }
 
@@ -404,13 +410,17 @@ func readPressureSet(dir string) PressureSet {
 
 func parsePressureFile(content string) Pressure {
 	var p Pressure
-	if avg, err := parsePressureAverage(content, "some"); err == nil {
-		p.Some = avg
-		p.Available = true
+	avg, err := parsePressureAverage(content, "some")
+	if err != nil {
+		p.Invalid = true
+		return p
 	}
+	p.Some = avg
+	p.Available = true
 	if avg, err := parsePressureAverage(content, "full"); err == nil {
 		p.Full = avg
-		p.Available = true
+	} else if strings.Contains(content, "full") {
+		p.Invalid = true
 	}
 	return p
 }

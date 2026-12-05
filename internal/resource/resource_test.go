@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestObserveReadsHostAndCgroupV2Capacity(t *testing.T) {
@@ -158,6 +159,64 @@ func TestDefaultPolicyFailsClosedWhenHostIOPressureIsMissing(t *testing.T) {
 	}
 }
 
+func TestProfilePressureFallbackIsExplicitAndSharedRemainsStrict(t *testing.T) {
+	dev, err := PolicyForProfile("development", false)
+	if err != nil || !dev.RequireHostMemoryPressure || !dev.RequireHostCPUPressure || !dev.RequireHostIOPressure {
+		t.Fatalf("development must default to strict pressure policy: policy=%+v err=%v", dev, err)
+	}
+	dev, err = PolicyForProfile("development", true)
+	if err != nil || dev.RequireHostMemoryPressure || dev.RequireHostCPUPressure || dev.RequireHostIOPressure {
+		t.Fatalf("explicit development fallback not applied: policy=%+v err=%v", dev, err)
+	}
+	dedicated, err := PolicyForProfile("dedicated", true)
+	if err != nil || dedicated.RequireHostMemoryPressure || dedicated.RequireHostCPUPressure || dedicated.RequireHostIOPressure {
+		t.Fatalf("explicit dedicated fallback not applied: policy=%+v err=%v", dedicated, err)
+	}
+	if _, err := PolicyForProfile("shared", true); err == nil {
+		t.Fatal("shared profile must reject pressure fallback")
+	}
+	shared, err := PolicyForProfile("shared", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := testSnapshot()
+	snapshot.HostPressure = PressureSet{}
+	if got := Decide(snapshot, shared.DefaultRequest(), Reservations{}, shared); got.Admitted || got.Reason != WaitPressureMetricsMissing {
+		t.Fatalf("shared profile must fail closed without PSI: %+v", got)
+	}
+	if got := Decide(snapshot, dev.DefaultRequest(), Reservations{}, dev); !got.Admitted || got.Telemetry != TelemetryDegraded {
+		t.Fatalf("explicit fallback should admit with verified non-PSI metrics and expose degradation: %+v", got)
+	}
+}
+
+func TestMalformedPressureNeverUsesFallback(t *testing.T) {
+	policy, err := PolicyForProfile("development", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := testSnapshot()
+	snapshot.HostPressure.Memory = Pressure{Invalid: true}
+	decision := Decide(snapshot, policy.DefaultRequest(), Reservations{}, policy)
+	if decision.Admitted || decision.Reason != WaitMetricsUnavailable || decision.Telemetry != TelemetryInvalid {
+		t.Fatalf("malformed PSI must fail closed under fallback: %+v", decision)
+	}
+
+	parsed := parsePressureFile("some avg10=NaN avg60=0 avg300=0 total=1\n")
+	if parsed.Available || !parsed.Invalid {
+		t.Fatalf("malformed PSI file was not distinguished from absence: %+v", parsed)
+	}
+}
+
+func TestDecideRejectsStaleSnapshot(t *testing.T) {
+	policy := testPolicy()
+	snapshot := testSnapshot()
+	snapshot.ObservedAt = time.Now().Add(-MaxSnapshotAge - time.Second)
+	decision := Decide(snapshot, policy.DefaultRequest(), Reservations{}, policy)
+	if decision.Admitted || decision.Reason != WaitTelemetryStale || decision.Telemetry != TelemetryStale {
+		t.Fatalf("stale resource snapshot must fail closed: %+v", decision)
+	}
+}
+
 func testPolicy() Policy {
 	p := Policy{
 		MemoryHeadroomBytes:       512 * MiB,
@@ -181,6 +240,7 @@ func testPolicy() Policy {
 
 func testSnapshot() Snapshot {
 	s := Snapshot{
+		ObservedAt:               time.Now(),
 		HostMemoryTotalBytes:     8 * 1024 * MiB,
 		HostMemoryAvailableBytes: 4 * 1024 * MiB,
 		CgroupMemoryCurrentBytes: 4 * 1024 * MiB,

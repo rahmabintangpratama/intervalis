@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
-    ApiError, type IntervalisApi, type ScheduleInput, type ScheduleRecord,
+    ApiError, type IntervalisApi, type ScheduleInput, type SchedulePreviewInput, type ScheduleRecord,
     type ScheduledOccurrence, type WorkflowVersion
   } from './lib/api';
   import { timeLabel } from './lib/format';
@@ -36,6 +36,10 @@
   let catchupLimit = 3;
   let overlapPolicy: ScheduleInput['overlap_policy'] = 'forbid';
   let maxConcurrent = 1;
+  let previewLoading = false;
+  let previewError = '';
+  let previewItems: string[] = [];
+  let previewInputKey = '';
 
   $: segments = path.split('/').filter(Boolean);
   $: resourceId = segments[1] && segments[1] !== 'new' ? segments[1] : '';
@@ -43,6 +47,12 @@
   $: mode = isNew ? 'new' : resourceId ? 'detail' : 'list';
   $: selectedSchedule = schedules.find((item) => item.id === resourceId) ?? null;
   $: title = mode === 'new' ? 'New schedule' : mode === 'detail' ? 'Schedule details' : 'Schedules';
+  $: schedulePreviewKey = JSON.stringify([kind, cronExpression, intervalSeconds, timezone, startsAtLocal, onceAtLocal]);
+  $: if (previewInputKey && previewInputKey !== schedulePreviewKey) {
+    previewInputKey = '';
+    previewItems = [];
+    previewError = '';
+  }
 
   onMount(() => {
     initialized = true;
@@ -161,6 +171,33 @@
     return item.once_at ? `Once · ${dateInTimezone(item.once_at, item.timezone)}` : 'One-time';
   }
 
+  async function previewOccurrences() {
+    previewError = '';
+    previewItems = [];
+    const inputKey = schedulePreviewKey;
+    previewInputKey = inputKey;
+    if (!validTimezone(timezone.trim())) {
+      previewError = 'Enter a valid IANA timezone before previewing.';
+      return;
+    }
+    try {
+      const startAt = localTimeToIso(kind === 'once' ? onceAtLocal : startsAtLocal, timezone.trim());
+      const input: SchedulePreviewInput = {
+        kind, timezone: timezone.trim(), starts_at: startAt, count: 5
+      };
+      if (kind === 'cron') input.cron_expression = cronExpression.trim();
+      if (kind === 'interval') input.interval_seconds = Number(intervalSeconds);
+      if (kind === 'once') input.once_at = startAt;
+      previewLoading = true;
+      const items = await api.previewSchedule(input);
+      if (inputKey === schedulePreviewKey) previewItems = items;
+    } catch (value) {
+      if (inputKey === schedulePreviewKey) previewError = errorText(value);
+    } finally {
+      previewLoading = false;
+    }
+  }
+
   async function createSchedule(event: SubmitEvent) {
     event.preventDefault();
     error = '';
@@ -277,6 +314,11 @@
           {/if}
         </div>
       </section>
+      <section class="schedule-panel preview-panel" aria-labelledby="schedule-preview-title">
+        <div class="schedule-panel-heading"><div><h2 id="schedule-preview-title">Upcoming occurrences</h2><p>Preview nominal schedule times. Misfire, overlap, and runner capacity can affect actual execution.</p></div><button type="button" class="button quiet compact" onclick={previewOccurrences} disabled={previewLoading}>{previewLoading ? 'Calculating…' : 'Preview times'}</button></div>
+        {#if previewError}<p class="preview-error" role="alert">{previewError}</p>{/if}
+        {#if previewItems.length}<ol class="preview-list" aria-live="polite">{#each previewItems as item, index (`${item}-${index}`)}<li><span>Occurrence {index + 1}</span><time datetime={item}>{dateInTimezone(item, timezone)}</time></li>{/each}</ol>{/if}
+      </section>
       <section class="schedule-panel">
         <div class="schedule-panel-heading"><div><h2>Misfire and overlap policy</h2><p>The scheduler advances its occurrence cursor independently of the workflow result.</p></div></div>
         <div class="schedule-grid">
@@ -317,6 +359,12 @@
   .schedule-panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 17px; }
   .schedule-panel-heading h2 { margin: 0; font-size: 14px; font-weight: 600; }
   .schedule-panel-heading p { margin: 4px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+  .preview-panel .schedule-panel-heading { align-items: center; }
+  .preview-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+  .preview-list li { display: flex; min-width: 0; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 9px 0; font-size: 12px; }
+  .preview-list li span { color: var(--muted); }
+  .preview-list time { text-align: right; }
+  .preview-error { margin: 0; color: var(--danger); font-size: 12px; }
   .schedule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px 17px; }
   .schedule-field { display: grid; min-width: 0; align-content: start; gap: 7px; }
   .schedule-field.full { grid-column: 1 / -1; }
@@ -383,6 +431,7 @@
     .schedule-center .page-heading { gap: 12px; }
     .schedule-center .page-heading > .button { width: 100%; }
     .schedule-panel { padding: 13px; }
+    .preview-panel .schedule-panel-heading { align-items: flex-start; flex-direction: column; }
     .schedule-actions { width: 100%; }
     .schedule-actions .button { min-height: 44px; flex: 1; }
     .schedule-row { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px; }

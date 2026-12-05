@@ -23,6 +23,7 @@ This is the target behavior. Repository initialization and early implementation 
 ### Schedules and runs
 
 - Support cron, fixed interval, one-time, and manual triggers; timezone and scheduled occurrence identity are explicit.
+- Let users preview upcoming nominal schedule occurrences before creating a schedule; clearly state that misfire, overlap, and available capacity can affect execution.
 - Separate scheduled time/data interval from actual start time. DST and timezone behavior must be tested.
 - Catchup, misfire, overlap/concurrency, retry delay, and backfill bounds are explicit policies. Preview backfill as half-open intervals before submission.
 - Schedule generation is independent of prior run success. Unique schedule occurrence identity prevents duplicate enqueue from repeated scheduler passes.
@@ -31,6 +32,7 @@ This is the target behavior. Repository initialization and early implementation 
 ### Operations and administration
 
 - Surface waiting reasons: dependency, not-yet-eligible, retry delay, concurrency, resource capacity/pressure, and runner unavailable.
+- Show the most recent authenticated Runner resource profile, telemetry freshness/state, effective CPU and memory capacity, and current admission waiting reason; missing and stale reports must remain visibly unavailable.
 - Record attempt owner, lease/heartbeat, fencing generation, exit result, start/end, effective limits, and measured resources where available.
 - Represent unknown outcomes and reconciliation explicitly. Do not silently label a possibly executed task as never started.
 - Logs, structured outputs, artifacts, runner health/capacity, audit events, and retention are discoverable and access-controlled.

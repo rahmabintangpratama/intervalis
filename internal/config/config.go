@@ -5,25 +5,29 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/intervalis/intervalis/internal/resource"
 )
 
 type Config struct {
-	DatabaseURL         string
-	ListenAddr          string
-	UIDir               string
-	RunnerAddr          string
-	RunnerToken         string
-	RunnerID            string
-	SetupToken          string
-	AllowedOrigins      []string
-	SessionCookieSecure bool
-	AllowedImages       []string
-	AllowMutableImages  bool
-	PollInterval        time.Duration
-	LeaseDuration       time.Duration
-	MaxLogBytes         int
-	DBMaxConns          int32
-	ExecutionEnabled    bool
+	DatabaseURL           string
+	ListenAddr            string
+	UIDir                 string
+	RunnerAddr            string
+	RunnerToken           string
+	RunnerID              string
+	SetupToken            string
+	AllowedOrigins        []string
+	SessionCookieSecure   bool
+	AllowedImages         []string
+	AllowMutableImages    bool
+	PollInterval          time.Duration
+	LeaseDuration         time.Duration
+	MaxLogBytes           int
+	DBMaxConns            int32
+	ExecutionEnabled      bool
+	ResourceProfile       string
+	AllowPressureFallback bool
 }
 
 func LoadCore() (Config, error) {
@@ -63,11 +67,34 @@ func LoadCore() (Config, error) {
 }
 
 func LoadRunner() (Config, error) {
-	c := Config{RunnerAddr: env("CORE_URL", "http://core:8080"), RunnerToken: os.Getenv("INTERVALIS_RUNNER_TOKEN"), RunnerID: env("RUNNER_ID", "runner-1"), PollInterval: 2 * time.Second, LeaseDuration: 30 * time.Second, MaxLogBytes: 64 * 1024}
+	profile := env("INTERVALIS_RESOURCE_PROFILE", "shared")
+	fallback, err := parseBoolEnv("INTERVALIS_ALLOW_PRESSURE_FALLBACK", false)
+	if err != nil {
+		return Config{}, err
+	}
+	if _, err := resource.PolicyForProfile(profile, fallback); err != nil {
+		return Config{}, fmt.Errorf("invalid resource policy: %w", err)
+	}
+	c := Config{RunnerAddr: env("CORE_URL", "http://core:8080"), RunnerToken: os.Getenv("INTERVALIS_RUNNER_TOKEN"), RunnerID: env("RUNNER_ID", "runner-1"), PollInterval: 2 * time.Second, LeaseDuration: 30 * time.Second, MaxLogBytes: 64 * 1024, ResourceProfile: profile, AllowPressureFallback: fallback}
 	if c.RunnerToken == "" {
 		return c, fmt.Errorf("INTERVALIS_RUNNER_TOKEN is required")
 	}
 	return c, nil
+}
+
+func parseBoolEnv(name string, fallback bool) (bool, error) {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
+	if v == "" {
+		return fallback, nil
+	}
+	switch v {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s must be true or false", name)
+	}
 }
 
 func env(k, fallback string) string {

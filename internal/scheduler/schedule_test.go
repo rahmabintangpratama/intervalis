@@ -77,6 +77,23 @@ func TestIntervalCursorAndOneTime(t *testing.T) {
 	}
 }
 
+func TestPreviewOccurrencesIsBoundedAndReturnsNominalInstants(t *testing.T) {
+	spec := baseSpec()
+	got, err := PreviewOccurrences(spec, 3)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("preview = %v, %v", got, err)
+	}
+	if !got[0].Before(got[1]) || !got[1].Before(got[2]) {
+		t.Fatalf("preview instants are not increasing: %v", got)
+	}
+	if _, err := PreviewOccurrences(spec, 21); err == nil {
+		t.Fatal("preview accepted more than 20 occurrences")
+	}
+	if _, err := PreviewOccurrences(spec, 0); err == nil {
+		t.Fatal("preview accepted a zero count")
+	}
+}
+
 func TestValidationRejectsBadTimezoneAndCron(t *testing.T) {
 	spec := baseSpec()
 	spec.Timezone = "Mars/Olympus"

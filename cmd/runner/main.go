@@ -25,12 +25,34 @@ import (
 )
 
 type runner struct {
-	cfg           config.Config
-	client        *http.Client
-	logger        *slog.Logger
-	waitReason    string
-	lastReconcile time.Time
+	cfg                    config.Config
+	client                 *http.Client
+	logger                 *slog.Logger
+	waitReason             string
+	lastTelemetry          resource.TelemetryState
+	lastWaitReason         resource.WaitReason
+	lastReportAt           time.Time
+	lastReportedTelemetry  resource.TelemetryState
+	lastReportedWaitReason resource.WaitReason
+	lastReconcile          time.Time
+	runtimeCheckedAt       time.Time
+	runtimeCheckErr        error
+	runtimeInfo            dockerRuntimeInfo
 }
+
+type dockerRuntimeInfo struct {
+	OSType        string `json:"OSType"`
+	CgroupVersion string `json:"CgroupVersion"`
+	NCPU          int    `json:"NCPU"`
+	MemTotal      int64  `json:"MemTotal"`
+	MemoryLimit   bool   `json:"MemoryLimit"`
+	SwapLimit     bool   `json:"SwapLimit"`
+	CPUCfsQuota   bool   `json:"CpuCfsQuota"`
+	PidsLimit     bool   `json:"PidsLimit"`
+}
+
+const runtimeCheckInterval = 30 * time.Second
+
 type completion struct {
 	RunnerID     string `json:"runner_id"`
 	FencingToken int64  `json:"fencing_token"`
@@ -114,10 +136,21 @@ func (r *runner) poll(ctx context.Context) error {
 	}
 	decision, err := r.admissionDecision(ctx)
 	if err != nil {
-		r.wait(ctx, string(resource.WaitMetricsUnavailable))
+		reason := decision.Reason
+		if reason == "" {
+			reason = resource.WaitMetricsUnavailable
+		}
+		if decision.Telemetry == "" {
+			decision.Telemetry = resource.TelemetryUnavailable
+		}
+		r.logAdmission(decision, reason)
+		r.reportAdmission(ctx, decision, reason)
+		r.wait(ctx, string(reason))
 		r.logger.Warn("resource admission unavailable", "error", err)
 		return nil
 	}
+	r.logAdmission(decision, decision.Reason)
+	r.reportAdmission(ctx, decision, decision.Reason)
 	if !decision.Admitted {
 		r.wait(ctx, string(decision.Reason))
 		return nil
@@ -153,6 +186,66 @@ func (r *runner) poll(ctx context.Context) error {
 	return nil
 }
 
+func (r *runner) reportAdmission(ctx context.Context, decision resource.Decision, reason resource.WaitReason) {
+	if r.lastReportedTelemetry == decision.Telemetry && r.lastReportedWaitReason == reason && time.Since(r.lastReportAt) < 30*time.Second {
+		return
+	}
+	report := struct {
+		RunnerID                 string  `json:"runner_id"`
+		Profile                  string  `json:"profile"`
+		Telemetry                string  `json:"telemetry"`
+		WaitReason               string  `json:"wait_reason"`
+		EffectiveMemoryFreeBytes int64   `json:"effective_memory_free_bytes"`
+		EffectiveCPUCores        float64 `json:"effective_cpu_cores"`
+	}{
+		RunnerID: r.cfg.RunnerID, Profile: r.cfg.ResourceProfile, Telemetry: string(decision.Telemetry),
+		WaitReason: string(reason), EffectiveMemoryFreeBytes: decision.EffectiveMemoryFreeBytes,
+		EffectiveCPUCores: decision.EffectiveCPUCores,
+	}
+	body, err := json.Marshal(report)
+	if err != nil {
+		r.logger.Warn("could not encode resource status", "error", err)
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(r.cfg.RunnerAddr, "/")+"/internal/v1/resource-status", bytes.NewReader(body))
+	if err != nil {
+		r.logger.Warn("could not create resource status request", "error", err)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+r.cfg.RunnerToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := r.client.Do(req)
+	if err != nil {
+		r.logger.Warn("could not report resource status", "error", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		r.logger.Warn("resource status report rejected", "status", resp.StatusCode)
+		return
+	}
+	r.lastReportAt = time.Now()
+	r.lastReportedTelemetry = decision.Telemetry
+	r.lastReportedWaitReason = reason
+}
+
+// logAdmission emits operator-facing capacity and telemetry state only when
+// the admission state changes, keeping idle Runner logs bounded.
+func (r *runner) logAdmission(decision resource.Decision, reason resource.WaitReason) {
+	if r.lastTelemetry == decision.Telemetry && r.lastWaitReason == reason {
+		return
+	}
+	r.lastTelemetry = decision.Telemetry
+	r.lastWaitReason = reason
+	r.logger.Info("resource admission state",
+		"profile", r.cfg.ResourceProfile,
+		"telemetry", decision.Telemetry,
+		"wait_reason", reason,
+		"effective_memory_free_bytes", decision.EffectiveMemoryFreeBytes,
+		"effective_cpu_cores", decision.EffectiveCPUCores,
+	)
+}
+
 func (r *runner) executionEnabled(ctx context.Context) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(r.cfg.RunnerAddr, "/")+"/internal/v1/status", nil)
 	if err != nil {
@@ -181,12 +274,58 @@ func (r *runner) admissionDecision(ctx context.Context) (resource.Decision, erro
 	if err != nil {
 		return resource.Decision{Reason: resource.WaitMetricsUnavailable}, err
 	}
+	if err := r.verifyRuntime(ctx, snapshot); err != nil {
+		return resource.Decision{Reason: resource.WaitEnforcementUnavailable, Telemetry: resource.TelemetryUnavailable}, err
+	}
 	reservations, err := r.taskReservations(ctx)
 	if err != nil {
 		return resource.Decision{Reason: resource.WaitMetricsUnavailable}, err
 	}
-	policy := resource.DefaultPolicy()
+	policy, err := resource.PolicyForProfile(r.cfg.ResourceProfile, r.cfg.AllowPressureFallback)
+	if err != nil {
+		return resource.Decision{Reason: resource.WaitPolicyInvalid}, err
+	}
 	return resource.Decide(snapshot, policy.DefaultRequest(), reservations, policy), nil
+}
+
+func (r *runner) verifyRuntime(ctx context.Context, snapshot resource.Snapshot) error {
+	if !r.runtimeCheckedAt.IsZero() && time.Since(r.runtimeCheckedAt) < runtimeCheckInterval {
+		if r.runtimeCheckErr != nil {
+			return r.runtimeCheckErr
+		}
+		return validateDockerRuntime(r.runtimeInfo, snapshot)
+	}
+	r.runtimeCheckedAt = time.Now()
+	r.runtimeCheckErr = nil
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(checkCtx, "docker", "info", "--format={{json .}}").Output()
+	if err != nil {
+		r.runtimeCheckErr = fmt.Errorf("read Docker runtime capabilities: %w", err)
+		return r.runtimeCheckErr
+	}
+	if len(out) > 1024*1024 {
+		r.runtimeCheckErr = errors.New("Docker capability response exceeded limit")
+		return r.runtimeCheckErr
+	}
+	var info dockerRuntimeInfo
+	if err := json.Unmarshal(out, &info); err != nil {
+		r.runtimeCheckErr = fmt.Errorf("decode Docker runtime capabilities: %w", err)
+		return r.runtimeCheckErr
+	}
+	r.runtimeInfo = info
+	r.runtimeCheckErr = validateDockerRuntime(info, snapshot)
+	return r.runtimeCheckErr
+}
+
+func validateDockerRuntime(info dockerRuntimeInfo, snapshot resource.Snapshot) error {
+	if info.OSType != "linux" || info.CgroupVersion != "2" || !info.MemoryLimit || !info.SwapLimit || !info.CPUCfsQuota || !info.PidsLimit {
+		return errors.New("Docker daemon lacks Linux cgroup v2 CPU, memory, swap, or PID limit enforcement")
+	}
+	if info.NCPU <= 0 || int(snapshot.HostCPUCores) != info.NCPU || info.MemTotal <= 0 || info.MemTotal != snapshot.HostMemoryTotalBytes {
+		return errors.New("Docker daemon and Runner host capacity do not match; execution environment is unverified")
+	}
+	return nil
 }
 
 // taskReservations inspects actual running Docker task containers. The Runner's

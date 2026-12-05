@@ -92,6 +92,54 @@ func TestRunnerStatusExposesExecutionGateOnlyToRunner(t *testing.T) {
 	}
 }
 
+func TestRunnerResourceStatusIsAuthenticatedValidatedAndReportedAsDegraded(t *testing.T) {
+	s := &Server{Config: config.Config{RunnerToken: "runner-secret", RunnerID: "runner-local", ExecutionEnabled: true}}
+	unauth := httptest.NewRecorder()
+	s.Handler().ServeHTTP(unauth, httptest.NewRequest(http.MethodPost, "/internal/v1/resource-status", strings.NewReader(`{}`)))
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated resource report returned %d", unauth.Code)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/internal/v1/resource-status", strings.NewReader(`{"runner_id":"runner-local","profile":"development","telemetry":"degraded","wait_reason":"","effective_memory_free_bytes":524288000,"effective_cpu_cores":2}`))
+	req.Header.Set("Authorization", "Bearer runner-secret")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("resource status report returned %d: %s", w.Code, w.Body.String())
+	}
+	status := httptest.NewRecorder()
+	s.getResourceStatus(status, httptest.NewRequest(http.MethodGet, "/api/v1/system/resources", nil))
+	if status.Code != http.StatusOK || !strings.Contains(status.Body.String(), `"telemetry":"degraded"`) || !strings.Contains(status.Body.String(), `"profile":"development"`) {
+		t.Fatalf("resource status was not retained accurately: %d %s", status.Code, status.Body.String())
+	}
+	invalid := httptest.NewRequest(http.MethodPost, "/internal/v1/resource-status", strings.NewReader(`{"runner_id":"other","profile":"shared","telemetry":"healthy","effective_memory_free_bytes":1,"effective_cpu_cores":1}`))
+	invalid.Header.Set("Authorization", "Bearer runner-secret")
+	bad := httptest.NewRecorder()
+	s.Handler().ServeHTTP(bad, invalid)
+	if bad.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mismatched Runner identity returned %d", bad.Code)
+	}
+}
+
+func TestPublicResourceStatusRequiresSession(t *testing.T) {
+	s := &Server{Config: config.Config{ExecutionEnabled: false}}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/system/resources", nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("resource status without session returned %d", w.Code)
+	}
+}
+
+func TestResourceStatusMarksOldRunnerReportStale(t *testing.T) {
+	s := &Server{Config: config.Config{ExecutionEnabled: true}, resourceStatus: &runnerResourceStatus{
+		RunnerID: "runner-local", Profile: "shared", Telemetry: "healthy", UpdatedAt: time.Now().Add(-time.Minute),
+	}}
+	w := httptest.NewRecorder()
+	s.getResourceStatus(w, httptest.NewRequest(http.MethodGet, "/api/v1/system/resources", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"stale":true`) || !strings.Contains(w.Body.String(), `"telemetry":"stale"`) {
+		t.Fatalf("old Runner report was not marked stale: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestRuntimeImagesReturnsConfiguredAllowlistOnlyWithAuth(t *testing.T) {
 	s := &Server{Config: config.Config{AllowedImages: []string{"python@sha256:" + strings.Repeat("a", 64)}}}
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/runtime-images", nil)

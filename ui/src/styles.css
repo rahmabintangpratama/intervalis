@@ -105,6 +105,19 @@ button { color: inherit; }
 .page-content { width: 100%; max-width: 1600px; flex: 1; margin: 0 auto; padding: 30px 28px 48px; }
 .page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 22px; margin-bottom: 25px; }
 .page-heading h1 { margin: 4px 0 5px; font-size: 25px; line-height: 1.25; font-weight: 650; letter-spacing: -.7px; }
+.resource-status { min-width: 0; margin: -8px 0 22px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 13px 15px; }
+.resource-status-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.resource-status-heading h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.resource-status-heading p { margin: 3px 0 0; color: var(--muted); font-size: 11px; }
+.resource-status-values { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 13px; }
+.resource-status-values > div { display: grid; min-width: 0; gap: 4px; }
+.resource-status-values span, .resource-status-updated { color: var(--muted); font-size: 10px; }
+.resource-status-values strong { overflow-wrap: anywhere; font-size: 11px; font-weight: 550; }
+.resource-status-values .resource-wait { grid-column: 1 / -1; padding-top: 9px; border-top: 1px solid var(--line); }
+.resource-status-message { margin: 10px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; }
+.resource-status-updated { margin: 8px 0 0; text-align: right; }
+.warning-text { color: var(--warning); }
+.error-text { color: var(--danger); }
 .eyebrow { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.45; }
 .page-description { max-width: 640px; margin: 0; color: var(--muted); line-height: 1.55; }
 .heading-actions { display: flex; gap: 8px; }
@@ -259,6 +272,10 @@ button { color: inherit; }
   .detail-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 14px; }
 }
 @media (max-width: 560px) {
+  .resource-status { margin: -6px 0 18px; padding: 12px; }
+  .resource-status-values { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }
+  .resource-status-heading { align-items: flex-start; }
+  .resource-status-heading .button { flex: 0 0 auto; }
   .auth-page { padding-right: max(15px, env(safe-area-inset-right)); padding-left: max(15px, env(safe-area-inset-left)); }
   .auth-panel { padding: 20px 17px; }
   .auth-panel h1 { font-size: 21px; }

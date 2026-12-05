@@ -4,6 +4,9 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added explicit development, dedicated, and shared resource admission profiles; shared-host admission remains strict while opt-in PSI fallback requires verified capacity and Docker enforcement.
+- Reported Runner admission telemetry and wait-state changes through an authenticated API and a Runs capacity panel, without repeating unchanged idle logs.
+- Added bounded schedule occurrence previews through the authenticated API and schedule creation UI.
 - Bounded concurrent password hashing by returning a temporary capacity error when authentication is busy.
 - Fixed the shared icon import, Svelte type declaration, and select indicator positioning introduced in the prior checkpoint.
 - Removed bundled third-party agent skills from the working tree; project instructions now require session-managed tooling.

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/scheduler"
 	"github.com/intervalis/intervalis/internal/store"
 )
 
@@ -13,9 +14,49 @@ import (
 // all routes in the existing public authentication middleware.
 func RegisterScheduleRoutes(mux *http.ServeMux, s *Server) {
 	mux.Handle("POST /api/v1/schedules", s.public(http.HandlerFunc(s.createSchedule)))
+	mux.Handle("POST /api/v1/schedules/preview", s.public(http.HandlerFunc(s.previewSchedule)))
 	mux.Handle("GET /api/v1/schedules", s.public(http.HandlerFunc(s.listSchedules)))
 	mux.Handle("GET /api/v1/schedules/{id}/occurrences", s.public(http.HandlerFunc(s.listScheduleOccurrences)))
 	mux.Handle("POST /api/v1/schedules/{id}/enabled", s.public(http.HandlerFunc(s.setScheduleEnabled)))
+}
+
+type schedulePreviewRequest struct {
+	Kind            string     `json:"kind"`
+	CronExpression  string     `json:"cron_expression"`
+	IntervalSeconds int        `json:"interval_seconds"`
+	Timezone        string     `json:"timezone"`
+	StartsAt        time.Time  `json:"starts_at"`
+	OnceAt          *time.Time `json:"once_at"`
+	Count           int        `json:"count"`
+}
+
+func (s *Server) previewSchedule(w http.ResponseWriter, r *http.Request) {
+	var input schedulePreviewRequest
+	if err := decode(r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
+	// Reject out-of-range seconds before converting to time.Duration.
+	if input.IntervalSeconds < 0 || input.IntervalSeconds > 365*24*60*60 {
+		writeError(w, http.StatusUnprocessableEntity, "interval_seconds must be between 0 and 31536000")
+		return
+	}
+	if input.Count == 0 {
+		input.Count = 5
+	}
+	spec := scheduler.Spec{
+		Kind: scheduler.Kind(input.Kind), CronExpression: input.CronExpression,
+		Interval: time.Duration(input.IntervalSeconds) * time.Second,
+		Timezone: input.Timezone, StartsAt: input.StartsAt, OnceAt: input.OnceAt,
+		MisfirePolicy: scheduler.MisfireCatchUp, CatchupLimit: 3,
+		OverlapPolicy: scheduler.OverlapForbid, MaxConcurrent: 1,
+	}
+	items, err := scheduler.PreviewOccurrences(spec, input.Count)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) createSchedule(w http.ResponseWriter, r *http.Request) {

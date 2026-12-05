@@ -37,6 +37,8 @@ services:
       CORE_URL: http://core:8080
       INTERVALIS_RUNNER_TOKEN: ${INTERVALIS_RUNNER_TOKEN:?Set INTERVALIS_RUNNER_TOKEN in .env}
       RUNNER_ID: ${RUNNER_ID:-runner-local}
+      INTERVALIS_RESOURCE_PROFILE: ${INTERVALIS_RESOURCE_PROFILE:-shared}
+      INTERVALIS_ALLOW_PRESSURE_FALLBACK: ${INTERVALIS_ALLOW_PRESSURE_FALLBACK:-false}
     depends_on:
       - core
     # Admission requires host-visible cgroup v2 ancestry to account for the

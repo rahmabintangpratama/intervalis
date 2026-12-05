@@ -8,6 +8,8 @@ import (
 func TestLoadRunnerDoesNotRequireCoreSecretsOrDatabase(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
 	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
+	t.Setenv("INTERVALIS_RESOURCE_PROFILE", "")
+	t.Setenv("INTERVALIS_ALLOW_PRESSURE_FALLBACK", "")
 	c, err := LoadRunner()
 	if err != nil {
 		t.Fatal(err)
@@ -17,6 +19,33 @@ func TestLoadRunnerDoesNotRequireCoreSecretsOrDatabase(t *testing.T) {
 	}
 	if c.PollInterval.Seconds() != 2 {
 		t.Fatalf("unexpected default polling interval: %s", c.PollInterval)
+	}
+	if c.ResourceProfile != "shared" || c.AllowPressureFallback {
+		t.Fatalf("runner must default to strict shared admission: %+v", c)
+	}
+}
+
+func TestRunnerPressureFallbackRequiresExplicitNonSharedProfile(t *testing.T) {
+	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
+	t.Setenv("INTERVALIS_RESOURCE_PROFILE", "development")
+	t.Setenv("INTERVALIS_ALLOW_PRESSURE_FALLBACK", "true")
+	c, err := LoadRunner()
+	if err != nil || c.ResourceProfile != "development" || !c.AllowPressureFallback {
+		t.Fatalf("explicit development fallback was not loaded: %+v err=%v", c, err)
+	}
+	t.Setenv("INTERVALIS_RESOURCE_PROFILE", "shared")
+	if _, err := LoadRunner(); err == nil {
+		t.Fatal("shared profile accepted optional-pressure fallback")
+	}
+	t.Setenv("INTERVALIS_RESOURCE_PROFILE", "productionish")
+	t.Setenv("INTERVALIS_ALLOW_PRESSURE_FALLBACK", "false")
+	if _, err := LoadRunner(); err == nil {
+		t.Fatal("unknown resource profile was accepted")
+	}
+	t.Setenv("INTERVALIS_RESOURCE_PROFILE", "development")
+	t.Setenv("INTERVALIS_ALLOW_PRESSURE_FALLBACK", "yes")
+	if _, err := LoadRunner(); err == nil {
+		t.Fatal("ambiguous fallback boolean was accepted")
 	}
 }
 

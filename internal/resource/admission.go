@@ -1,7 +1,9 @@
 package resource
 
 import (
+	"fmt"
 	"math"
+	"time"
 )
 
 const MiB int64 = 1024 * 1024
@@ -23,7 +25,42 @@ const (
 	WaitMemoryPressure         WaitReason = "host_memory_pressure"
 	WaitCPUPressure            WaitReason = "host_cpu_pressure"
 	WaitIOPressure             WaitReason = "host_io_pressure"
+	WaitTelemetryStale         WaitReason = "resource_telemetry_stale"
+	WaitEnforcementUnavailable WaitReason = "resource_enforcement_unavailable"
 )
+
+type TelemetryState string
+
+const (
+	TelemetryHealthy     TelemetryState = "healthy"
+	TelemetryDegraded    TelemetryState = "degraded"
+	TelemetryUnavailable TelemetryState = "unavailable"
+	TelemetryInvalid     TelemetryState = "invalid"
+	TelemetryStale       TelemetryState = "stale"
+)
+
+const MaxSnapshotAge = 10 * time.Second
+
+// PolicyForProfile requires explicit opt-in for a missing host PSI fallback.
+// Shared hosts always require all host PSI measurements.
+func PolicyForProfile(profile string, allowPressureFallback bool) (Policy, error) {
+	p := DefaultPolicy()
+	switch profile {
+	case "", "shared":
+		if allowPressureFallback {
+			return Policy{}, fmt.Errorf("shared profile does not allow pressure fallback")
+		}
+	case "development", "dedicated":
+		if allowPressureFallback {
+			p.RequireHostMemoryPressure = false
+			p.RequireHostCPUPressure = false
+			p.RequireHostIOPressure = false
+		}
+	default:
+		return Policy{}, fmt.Errorf("unknown resource profile %q", profile)
+	}
+	return p, nil
+}
 
 // Policy separates capacity guards from per-attempt limits and aggregate
 // reservations. PSI and load thresholds are deterministic guard rails, not a
@@ -98,6 +135,7 @@ type Reservations struct {
 type Decision struct {
 	Admitted                         bool
 	Reason                           WaitReason
+	Telemetry                        TelemetryState
 	EffectiveMemoryFreeBytes         int64
 	MemoryAfterReservationsBytes     int64
 	RequiredMemoryHeadroomBytes      int64
@@ -115,7 +153,7 @@ func (p Policy) DefaultRequest() Request {
 // Decide fails closed: missing capacity or required pressure metrics always
 // return a wait reason. It never counts swap as memory capacity.
 func Decide(s Snapshot, request Request, reservations Reservations, policy Policy) Decision {
-	d := Decision{EffectiveMemoryFreeBytes: s.EffectiveMemoryFreeBytes, EffectiveCPUCores: s.EffectiveCPUCores}
+	d := Decision{EffectiveMemoryFreeBytes: s.EffectiveMemoryFreeBytes, EffectiveCPUCores: s.EffectiveCPUCores, Telemetry: TelemetryHealthy}
 	if !validPolicy(policy) {
 		d.Reason = WaitPolicyInvalid
 		return d
@@ -130,14 +168,25 @@ func Decide(s Snapshot, request Request, reservations Reservations, policy Polic
 	}
 	if s.HostMemoryTotalBytes <= 0 || s.HostMemoryAvailableBytes < 0 || s.EffectiveMemoryFreeBytes < 0 || !finitePositive(s.HostCPUCores) || !finitePositive(s.EffectiveCPUCores) || !finiteNonnegative(s.HostLoadAverage1) || !finiteNonnegative(s.HostLoadPerCPU) {
 		d.Reason = WaitMetricsUnavailable
+		d.Telemetry = TelemetryUnavailable
 		return d
+	}
+	if s.ObservedAt.IsZero() || time.Since(s.ObservedAt) > MaxSnapshotAge || time.Until(s.ObservedAt) > time.Second {
+		d.Reason = WaitTelemetryStale
+		d.Telemetry = TelemetryStale
+		return d
+	}
+	if !validPressure(s.HostPressure) || !validPressure(s.CgroupPressure) {
+		d.Reason = WaitMetricsUnavailable
+		d.Telemetry = TelemetryInvalid
+		return d
+	}
+	if !s.HostPressure.Memory.Available || !s.HostPressure.CPU.Available || !s.HostPressure.IO.Available {
+		d.Telemetry = TelemetryDegraded
 	}
 	if policy.RequireHostMemoryPressure && !s.HostPressure.Memory.Available || policy.RequireHostCPUPressure && !s.HostPressure.CPU.Available || policy.RequireHostIOPressure && !s.HostPressure.IO.Available {
 		d.Reason = WaitPressureMetricsMissing
-		return d
-	}
-	if !validPressure(s.HostPressure) {
-		d.Reason = WaitMetricsUnavailable
+		d.Telemetry = TelemetryUnavailable
 		return d
 	}
 	if reservations.ActiveTasks+1 > policy.MaxConcurrentTasks {
@@ -193,6 +242,20 @@ func Decide(s Snapshot, request Request, reservations Reservations, policy Polic
 			return d
 		}
 	}
+	// Cgroup pressure cannot replace host pressure on shared systems, but a
+	// visible common-ancestor pressure signal still blocks unsafe admission.
+	if s.CgroupPressure.Memory.Available && (over(s.CgroupPressure.Memory.Some.Avg10, policy.MaxMemoryPSISomeAvg10) || over(s.CgroupPressure.Memory.Full.Avg10, policy.MaxMemoryPSIFullAvg10)) {
+		d.Reason = WaitMemoryPressure
+		return d
+	}
+	if s.CgroupPressure.CPU.Available && over(s.CgroupPressure.CPU.Some.Avg10, policy.MaxCPUPSISomeAvg10) {
+		d.Reason = WaitCPUPressure
+		return d
+	}
+	if s.CgroupPressure.IO.Available && over(s.CgroupPressure.IO.Some.Avg10, policy.MaxIOPSISomeAvg10) {
+		d.Reason = WaitIOPressure
+		return d
+	}
 	d.Admitted = true
 	d.Reason = Admitted
 	return d
@@ -226,6 +289,9 @@ func finitePositive(value float64) bool { return value > 0 && finiteNonnegative(
 
 func validPressure(set PressureSet) bool {
 	for _, pressure := range []Pressure{set.Memory, set.CPU, set.IO} {
+		if pressure.Invalid {
+			return false
+		}
 		if !pressure.Available {
 			continue
 		}
