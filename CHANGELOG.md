@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added a guarded standalone Compose upgrade helper that builds before maintenance, requires a running bundled PostgreSQL stack, takes a consistent backup, applies Core migrations, waits for Core health, and only then recreates Runner; failures leave application services stopped with the backup preserved.
 - Core snapshots enforced OCI memory, CPU, PID, and tmpfs limits on each attempt claim. The Runner applies those exact values, and authorized ad-hoc/workflow run details expose them; actual peak CPU/memory usage is not collected.
 - Core retries transient PostgreSQL connection failures with bounded backoff during its 15-second startup window, avoiding unnecessary process restarts when the database becomes ready shortly after Core.
 - Added script/workflow rollback by copying any selected published version into a new immutable-history draft; confirmation explains that published versions and existing runs are unchanged, and workspace, source-version, and existing-draft conflicts are enforced.
