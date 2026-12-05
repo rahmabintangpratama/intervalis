@@ -43,7 +43,7 @@ created_label=$(docker volume inspect --format "{{index .Labels \"$volume_label\
 [ "$created_label" = "$label_value" ] || fail "generated volume name already belongs to another test run"
 volume_created=true
 "$script_dir/restore-volume-state.sh" "$image" "$volume" begin "$fingerprint"
-docker run --rm --network none --user 0:0 --entrypoint sh \
+docker run --rm --network none --cpus=0.25 --memory=128m --pids-limit=32 --user 0:0 --entrypoint sh \
   --mount "type=volume,source=$volume,target=/data" \
   --mount "type=bind,source=$stage/files,target=/source,readonly" \
   "$image" -eu -c 'cp /source/attempt.bin /data/attempt.bin; printf unexpected > /data/unexpected'
@@ -51,50 +51,50 @@ docker run --rm --network none --user 0:0 --entrypoint sh \
 if "$script_dir/restore-volume-state.sh" "$image" "$volume" recover-empty "$fingerprint" "$stage/files" >/dev/null 2>&1; then
   fail "recovery accepted an unexpected volume file"
 fi
-docker run --rm --network none --user 0:0 --entrypoint sh \
+docker run --rm --network none --cpus=0.25 --memory=128m --pids-limit=32 --user 0:0 --entrypoint sh \
   --mount "type=volume,source=$volume,target=/data,readonly" \
   "$image" -eu -c '[ -f /data/attempt.bin ] && [ -f /data/unexpected ]' \
   || fail "rejected recovery changed volume contents"
 
-docker run --rm --network none --user 0:0 --entrypoint sh \
+docker run --rm --network none --cpus=0.25 --memory=128m --pids-limit=32 --user 0:0 --entrypoint sh \
   --mount "type=volume,source=$volume,target=/data" \
   "$image" -eu -c 'rm -f /data/unexpected'
 if "$script_dir/restore-volume-state.sh" "$image" "$volume" recover-empty "$wrong_fingerprint" "$stage/files" >/dev/null 2>&1; then
   fail "recovery accepted a different bundle fingerprint"
 fi
-docker run --rm --network none --user 0:0 --entrypoint sh \
+docker run --rm --network none --cpus=0.25 --memory=128m --pids-limit=32 --user 0:0 --entrypoint sh \
   --mount "type=volume,source=$volume,target=/data,readonly" \
   "$image" -eu -c '[ -f /data/attempt.bin ] && [ -f /data/.intervalis-restore-state/fingerprint ]' \
   || fail "wrong-bundle recovery changed volume contents"
 
 "$script_dir/restore-volume-state.sh" "$image" "$volume" recover-empty "$fingerprint" "$stage/files"
-docker run --rm --network none --user 0:0 --entrypoint sh \
+docker run --rm --network none --cpus=0.25 --memory=128m --pids-limit=32 --user 0:0 --entrypoint sh \
   --mount "type=volume,source=$volume,target=/data,readonly" \
   "$image" -eu -c '[ -z "$(find /data -mindepth 1 -print -quit)" ]' \
   || fail "matching recovery did not empty the target volume"
 
 "$script_dir/restore-volume-state.sh" "$image" "$volume" begin "$fingerprint"
-docker run --rm --network none --user 0:0 --entrypoint sh \
+docker run --rm --network none --cpus=0.25 --memory=128m --pids-limit=32 --user 0:0 --entrypoint sh \
   --mount "type=volume,source=$volume,target=/data" \
   --mount "type=bind,source=$stage/files,target=/source,readonly" \
   "$image" -eu -c 'cp /source/attempt.bin /data/attempt.bin'
 "$script_dir/restore-volume-state.sh" "$image" "$volume" finalize "$fingerprint"
-docker run --rm --network none --user 0:0 --entrypoint sh \
+docker run --rm --network none --cpus=0.25 --memory=128m --pids-limit=32 --user 0:0 --entrypoint sh \
   --mount "type=volume,source=$volume,target=/data,readonly" \
   "$image" -eu -c '[ -f /data/attempt.bin ] && [ ! -e /data/.intervalis-restore-state ]' \
   || fail "successful finalization did not preserve files and remove the marker"
 
-docker run --rm --network none --user 0:0 --entrypoint sh \
+docker run --rm --network none --cpus=0.25 --memory=128m --pids-limit=32 --user 0:0 --entrypoint sh \
   --mount "type=volume,source=$volume,target=/data" \
   "$image" -eu -c 'rm -f /data/attempt.bin'
 "$script_dir/restore-volume-state.sh" "$image" "$volume" begin "$fingerprint"
-docker run --rm --network none --user 0:0 --entrypoint sh \
+docker run --rm --network none --cpus=0.25 --memory=128m --pids-limit=32 --user 0:0 --entrypoint sh \
   --mount "type=volume,source=$volume,target=/data" \
   "$image" -eu -c 'printf unexpected > /data/.intervalis-restore-state/extra'
 if "$script_dir/restore-volume-state.sh" "$image" "$volume" finalize "$fingerprint" >/dev/null 2>&1; then
   fail "finalization accepted unexpected marker contents"
 fi
-docker run --rm --network none --user 0:0 --entrypoint sh \
+docker run --rm --network none --cpus=0.25 --memory=128m --pids-limit=32 --user 0:0 --entrypoint sh \
   --mount "type=volume,source=$volume,target=/data,readonly" \
   "$image" -eu -c '[ ! -e /data/attempt.bin ] && [ -f /data/.intervalis-restore-state/extra ] && [ -f /data/.intervalis-restore-state/fingerprint ]' \
   || fail "rejected finalization changed volume contents"
