@@ -22,6 +22,7 @@ type Config struct {
 	RunnerID              string
 	SetupToken            string
 	SecretEncryptionKey   []byte
+	SecretEncryptionKeyID string
 	AllowedOrigins        []string
 	SessionCookieSecure   bool
 	AllowedImages         []string
@@ -44,27 +45,32 @@ func LoadCore() (Config, error) {
 			return Config{}, fmt.Errorf("INTERVALIS_SECRET_KEY must be base64 encoding of exactly 32 random bytes")
 		}
 	}
+	secretKeyID := strings.TrimSpace(env("INTERVALIS_SECRET_KEY_ID", "v1"))
+	if !validSecretKeyID(secretKeyID) {
+		return Config{}, fmt.Errorf("INTERVALIS_SECRET_KEY_ID must contain 1 to 32 ASCII letters, numbers, hyphens, or underscores")
+	}
 	c := Config{
-		DatabaseURL:         os.Getenv("DATABASE_URL"),
-		ListenAddr:          env("CORE_LISTEN_ADDR", ":8080"),
-		UIDir:               os.Getenv("UI_DIR"),
-		ArtifactDir:         env("INTERVALIS_ARTIFACT_DIR", "/var/lib/intervalis/artifacts"),
-		CoreTLSCertFile:     strings.TrimSpace(os.Getenv("CORE_TLS_CERT_FILE")),
-		CoreTLSKeyFile:      strings.TrimSpace(os.Getenv("CORE_TLS_KEY_FILE")),
-		RunnerAddr:          env("CORE_URL", "http://core:8080"),
-		RunnerToken:         os.Getenv("INTERVALIS_RUNNER_TOKEN"),
-		RunnerID:            env("RUNNER_ID", "runner-1"),
-		SetupToken:          os.Getenv("INTERVALIS_SETUP_TOKEN"),
-		SecretEncryptionKey: secretKey,
-		AllowedOrigins:      split(os.Getenv("INTERVALIS_ALLOWED_ORIGINS")),
-		SessionCookieSecure: env("INTERVALIS_COOKIE_SECURE", "true") != "false",
-		AllowedImages:       split(os.Getenv("INTERVALIS_ALLOWED_IMAGES")),
-		AllowMutableImages:  os.Getenv("DEV_ALLOW_MUTABLE_IMAGES") == "true",
-		PollInterval:        2 * time.Second,
-		LeaseDuration:       30 * time.Second,
-		MaxLogBytes:         64 * 1024,
-		DBMaxConns:          4,
-		ExecutionEnabled:    os.Getenv("INTERVALIS_EXECUTION_ENABLED") == "true",
+		DatabaseURL:           os.Getenv("DATABASE_URL"),
+		ListenAddr:            env("CORE_LISTEN_ADDR", ":8080"),
+		UIDir:                 os.Getenv("UI_DIR"),
+		ArtifactDir:           env("INTERVALIS_ARTIFACT_DIR", "/var/lib/intervalis/artifacts"),
+		CoreTLSCertFile:       strings.TrimSpace(os.Getenv("CORE_TLS_CERT_FILE")),
+		CoreTLSKeyFile:        strings.TrimSpace(os.Getenv("CORE_TLS_KEY_FILE")),
+		RunnerAddr:            env("CORE_URL", "http://core:8080"),
+		RunnerToken:           os.Getenv("INTERVALIS_RUNNER_TOKEN"),
+		RunnerID:              env("RUNNER_ID", "runner-1"),
+		SetupToken:            os.Getenv("INTERVALIS_SETUP_TOKEN"),
+		SecretEncryptionKey:   secretKey,
+		SecretEncryptionKeyID: secretKeyID,
+		AllowedOrigins:        split(os.Getenv("INTERVALIS_ALLOWED_ORIGINS")),
+		SessionCookieSecure:   env("INTERVALIS_COOKIE_SECURE", "true") != "false",
+		AllowedImages:         split(os.Getenv("INTERVALIS_ALLOWED_IMAGES")),
+		AllowMutableImages:    os.Getenv("DEV_ALLOW_MUTABLE_IMAGES") == "true",
+		PollInterval:          2 * time.Second,
+		LeaseDuration:         30 * time.Second,
+		MaxLogBytes:           64 * 1024,
+		DBMaxConns:            4,
+		ExecutionEnabled:      os.Getenv("INTERVALIS_EXECUTION_ENABLED") == "true",
 	}
 	if c.DatabaseURL == "" {
 		return c, fmt.Errorf("DATABASE_URL is required")
@@ -84,6 +90,24 @@ func LoadCore() (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+func validSecretKeyID(value string) bool {
+	if len(value) < 1 || len(value) > 32 {
+		return false
+	}
+	for _, char := range value {
+		if char < 'a' || char > 'z' {
+			if char < 'A' || char > 'Z' {
+				if char < '0' || char > '9' {
+					if char != '-' && char != '_' {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
 }
 
 func LoadRunner() (Config, error) {

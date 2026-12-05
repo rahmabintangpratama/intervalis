@@ -29,6 +29,91 @@ const secretEncryptionKeyID = "v1"
 const maxSecretValueBytes = 32 * 1024
 const maxSecretBindingsPerTask = 32
 
+var secretKeyIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+
+// RotateSecretEncryptionKey re-encrypts every immutable secret version in one
+// transaction. The caller must stop Core and Runner before invoking it.
+func (s *Store) RotateSecretEncryptionKey(ctx context.Context, fromID, toID string, fromKey, toKey []byte) (int64, error) {
+	if !secretKeyIDPattern.MatchString(fromID) || !secretKeyIDPattern.MatchString(toID) || fromID == toID || len(fromKey) != 32 || len(toKey) != 32 {
+		return 0, ErrSecretEncryptionKey
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `LOCK TABLE workspace_secret_versions IN ACCESS EXCLUSIVE MODE`); err != nil {
+		return 0, err
+	}
+	var unexpected int64
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workspace_secret_versions WHERE encryption_key_id <> $1`, fromID).Scan(&unexpected); err != nil {
+		return 0, err
+	}
+	if unexpected != 0 {
+		return 0, fmt.Errorf("secret versions contain key IDs other than %q", fromID)
+	}
+	if _, err := tx.Exec(ctx, `ALTER TABLE workspace_secret_versions DISABLE TRIGGER workspace_secret_versions_immutable`); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `DECLARE secret_rotation_cursor NO SCROLL CURSOR FOR
+		SELECT v.workspace_id,v.secret_id,v.version,v.nonce,v.ciphertext,s.connection_id,s.secret_key
+		FROM workspace_secret_versions v JOIN workspace_secrets s ON s.workspace_id=v.workspace_id AND s.id=v.secret_id
+		ORDER BY v.workspace_id,v.secret_id,v.version FOR UPDATE OF v`); err != nil {
+		return 0, err
+	}
+	var count int64
+	for {
+		rows, err := tx.Query(ctx, `FETCH FORWARD 1 FROM secret_rotation_cursor`)
+		if err != nil {
+			return 0, err
+		}
+		if !rows.Next() {
+			fetchErr := rows.Err()
+			rows.Close()
+			if fetchErr != nil {
+				return 0, fetchErr
+			}
+			break
+		}
+		var workspaceID, secretID, connectionID uuid.UUID
+		var version int
+		var name string
+		var nonce, ciphertext []byte
+		if err := rows.Scan(&workspaceID, &secretID, &version, &nonce, &ciphertext, &connectionID, &name); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		rows.Close()
+		plaintext, err := decryptSecretVersion(fromKey, nonce, ciphertext, secretAAD(workspaceID, secretID, connectionID, name, version))
+		if err != nil {
+			return 0, ErrSecretEncryptionKey
+		}
+		newNonce, newCiphertext, encryptErr := encryptSecret(toKey, plaintext, secretAAD(workspaceID, secretID, connectionID, name, version))
+		clear(plaintext)
+		if encryptErr != nil {
+			return 0, encryptErr
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workspace_secret_versions SET encryption_key_id=$4,nonce=$5,ciphertext=$6 WHERE workspace_id=$1 AND secret_id=$2 AND version=$3`, workspaceID, secretID, version, toID, newNonce, newCiphertext); err != nil {
+			return 0, err
+		}
+		clear(newCiphertext)
+		count++
+	}
+	if _, err := tx.Exec(ctx, `CLOSE secret_rotation_cursor`); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `ALTER TABLE workspace_secret_versions ENABLE TRIGGER workspace_secret_versions_immutable`); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO intervalis_audit_events(action,target_type,target_id,details) VALUES('secret.encryption_key_rotated','secret_key', $1::text, jsonb_build_object('from_key_id',$2::text,'to_key_id',$1::text,'versions',$3::bigint))`, toID, fromID, count); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 type SecretReference struct {
 	SecretID uuid.UUID `json:"secret_id"`
 	Version  int       `json:"version"`
@@ -70,7 +155,7 @@ func resolveWorkflowSecretReferencesTx(ctx context.Context, tx pgx.Tx, workspace
 
 // resolveAttemptSecretValuesTx decrypts only the pinned versions for the active
 // claim, and holds shared locks so a concurrent disable cannot race delivery.
-func resolveAttemptSecretValuesTx(ctx context.Context, tx pgx.Tx, workspace, taskRunID uuid.UUID, key []byte) (map[string]string, error) {
+func (s *Store) resolveAttemptSecretValuesTx(ctx context.Context, tx pgx.Tx, workspace, taskRunID uuid.UUID, key []byte) (map[string]string, error) {
 	var raw json.RawMessage
 	if err := tx.QueryRow(ctx, `SELECT secret_refs FROM workflow_task_runs WHERE workspace_id=$1 AND id=$2`, workspace, taskRunID).Scan(&raw); err != nil {
 		return nil, err
@@ -106,7 +191,7 @@ func resolveAttemptSecretValuesTx(ctx context.Context, tx pgx.Tx, workspace, tas
 		if err != nil {
 			return nil, err
 		}
-		if keyID != secretEncryptionKeyID {
+		if keyID != s.secretEncryptionKeyID() {
 			return nil, ErrSecretEncryptionKey
 		}
 		plaintext, err := decryptSecretVersion(key, nonce, ciphertext, secretAAD(workspace, ref.SecretID, connectionID, secretName, ref.Version))
@@ -301,7 +386,7 @@ func (s *Store) PutWorkspaceSecret(ctx context.Context, actor, connectionID uuid
 		return result, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO workspace_secret_versions(workspace_id,secret_id,version,encryption_key_id,nonce,ciphertext,created_by_user_id)
-		VALUES($1,$2,$3,$4,$5,$6,$7)`, workspace, id, version, secretEncryptionKeyID, nonce, ciphertext, actor); err != nil {
+		VALUES($1,$2,$3,$4,$5,$6,$7)`, workspace, id, version, s.secretEncryptionKeyID(), nonce, ciphertext, actor); err != nil {
 		return result, err
 	}
 	if err := insertAudit(ctx, tx, actor, "secret.version_created", "secret", id.String(), map[string]any{"connection_id": connectionID, "secret_name": name, "version": version}); err != nil {

@@ -57,6 +57,7 @@ func TestLoadCoreRequiresRunnerCredentialAndDefaultsCookieSecurity(t *testing.T)
 	t.Setenv("DEV_ALLOW_MUTABLE_IMAGES", "")
 	t.Setenv("INTERVALIS_EXECUTION_ENABLED", "")
 	t.Setenv("INTERVALIS_SECRET_KEY", "")
+	t.Setenv("INTERVALIS_SECRET_KEY_ID", "")
 	t.Setenv("CORE_TLS_CERT_FILE", "")
 	t.Setenv("CORE_TLS_KEY_FILE", "")
 	c, err := LoadCore()
@@ -77,6 +78,23 @@ func TestLoadCoreRequiresRunnerCredentialAndDefaultsCookieSecurity(t *testing.T)
 	t.Setenv("INTERVALIS_RUNNER_TOKEN", "")
 	if _, err := LoadCore(); err == nil {
 		t.Fatal("expected runner token validation error")
+	}
+}
+
+func TestLoadCoreSecretEncryptionKeyID(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://intervalis:secret@localhost/intervalis")
+	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
+	t.Setenv("INTERVALIS_ALLOWED_IMAGES", "python:3.12-alpine@sha256:"+strings.Repeat("a", 64))
+	t.Setenv("INTERVALIS_SECRET_KEY_ID", "key_2026-01")
+	c, err := LoadCore()
+	if err != nil || c.SecretEncryptionKeyID != "key_2026-01" {
+		t.Fatalf("key ID config=%q err=%v", c.SecretEncryptionKeyID, err)
+	}
+	for _, invalid := range []string{"bad key", strings.Repeat("x", 33), "é"} {
+		t.Setenv("INTERVALIS_SECRET_KEY_ID", invalid)
+		if _, err := LoadCore(); err == nil {
+			t.Fatalf("invalid key ID %q was accepted", invalid)
+		}
 	}
 }
 

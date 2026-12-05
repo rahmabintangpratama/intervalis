@@ -49,8 +49,9 @@ type Attempt struct {
 }
 
 type Store struct {
-	Pool               *pgxpool.Pool
-	MaxConcurrentTasks int
+	Pool                  *pgxpool.Pool
+	MaxConcurrentTasks    int
+	SecretEncryptionKeyID string
 }
 
 type Cursor struct {
@@ -80,7 +81,14 @@ func Open(ctx context.Context, url string, maxConns int32) (*Store, error) {
 		p.Close()
 		return nil, err
 	}
-	return &Store{Pool: p, MaxConcurrentTasks: 1}, nil
+	return &Store{Pool: p, MaxConcurrentTasks: 1, SecretEncryptionKeyID: secretEncryptionKeyID}, nil
+}
+
+func (s *Store) secretEncryptionKeyID() string {
+	if s.SecretEncryptionKeyID == "" {
+		return secretEncryptionKeyID
+	}
+	return s.SecretEncryptionKeyID
 }
 
 func (s *Store) Migrate(ctx context.Context) error {
@@ -364,7 +372,7 @@ func (s *Store) ClaimSecure(ctx context.Context, runner string, lease time.Durat
 		if err := tx.QueryRow(ctx, `SELECT workspace_id FROM workflow_task_runs WHERE id=$1`, a.WorkflowTaskRunID).Scan(&workspace); err != nil {
 			return Attempt{}, err
 		}
-		a.SecretValues, err = resolveAttemptSecretValuesTx(ctx, tx, workspace, a.WorkflowTaskRunID, secretKey)
+		a.SecretValues, err = s.resolveAttemptSecretValuesTx(ctx, tx, workspace, a.WorkflowTaskRunID, secretKey)
 		if err != nil {
 			return Attempt{}, err
 		}

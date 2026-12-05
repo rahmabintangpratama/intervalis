@@ -29,6 +29,7 @@ func main() {
 		logger.Error("database connection failed", "error", err)
 		os.Exit(1)
 	}
+	st.SecretEncryptionKeyID = cfg.SecretEncryptionKeyID
 	defer st.Pool.Close()
 	if err := st.Migrate(ctx); err != nil {
 		logger.Error("database migration failed", "error", err)
