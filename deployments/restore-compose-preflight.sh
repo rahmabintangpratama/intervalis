@@ -33,7 +33,7 @@ postgres_id=$(docker compose ps -q postgres 2>/dev/null || true)
 [ -n "$postgres_id" ] || fail "the bundled PostgreSQL service must be running for archive validation"
 postgres_running=$(docker inspect --format '{{.State.Running}}' "$postgres_id")
 [ "$postgres_running" = true ] || fail "PostgreSQL must be running"
-postgres_image=$(docker inspect --format '{{.Image}}' "$postgres_id")
+postgres_image=$(docker inspect --format '{{.Config.Image}}' "$postgres_id")
 
 # Use the local PostgreSQL image's own pg_restore to inspect the custom dump.
 docker run --rm --network none --entrypoint pg_restore \

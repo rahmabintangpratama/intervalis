@@ -40,7 +40,7 @@ done
 
 artifact_volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/intervalis/artifacts"}}{{.Name}}{{end}}{{end}}' "$core_id")
 [ -n "$artifact_volume" ] || fail "Core does not have the expected persistent artifact volume"
-postgres_image=$(docker inspect --format '{{.Image}}' "$postgres_id")
+postgres_image=$(docker inspect --format '{{.Config.Image}}' "$postgres_id")
 
 stamp=$(date -u '+%Y%m%dT%H%M%SZ')
 bundle="$output_root/intervalis-$stamp"

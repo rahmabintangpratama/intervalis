@@ -91,13 +91,22 @@ deployments/backup-compose.sh /var/backups/intervalis
 
 The bundled-PostgreSQL helper stops Runner and Core while it copies the `intervalis` database and artifact volume, then restarts only services that were running before the backup. It saves the Core secret-encryption key and key ID in the bundle. The bundle is plaintext and contains sensitive workflow data and credentials; protect the destination with encrypted storage and restricted access. Keep TLS private keys and other environment configuration backed up separately.
 
-For a bundled-PostgreSQL Compose update, run the guarded upgrade helper from the project directory:
+For a Compose update, run the guarded upgrade helper from the project directory with all required services running. For the bundled database:
 
 ```sh
 deployments/upgrade-compose.sh /var/backups/intervalis
 ```
 
-It builds Core and Runner before maintenance, requires all three bundled services to be running, creates the consistent backup above, stops task admission, starts the new Core and waits for `/healthz` before recreating Runner. Core migrations are forward-only. If Core does not become healthy, the helper leaves Core and Runner stopped and preserves the backup; inspect logs and recover in a separate empty project. Downgrading Core against an already migrated database and external-PostgreSQL automated upgrades are not supported by this helper.
+It builds Core and Runner before maintenance, creates the matching consistent backup, stops task admission, starts the new Core and waits for `/healthz` before recreating Runner. For external PostgreSQL, install the host `psql` and `pg_dump` clients and load the root-protected host maintenance URL as follows, using the file shown in the preceding backup instructions:
+
+```sh
+INTERVALIS_MAINTENANCE_DATABASE_URL=$(cat /root/intervalis-maintenance.database-url)
+export INTERVALIS_MAINTENANCE_DATABASE_URL
+deployments/upgrade-compose.sh /var/backups/intervalis
+unset INTERVALIS_MAINTENANCE_DATABASE_URL
+```
+
+The helper preserves the exact Core `DATABASE_URL` from the running container for Compose recreation and passes the host-only URL only to the backup helper. Core migrations are forward-only. If Core does not become healthy, the helper leaves Core and Runner stopped and preserves the backup; inspect logs and recover in a separate empty project. Downgrading Core against an already migrated database is unsupported.
 
 For a Compose deployment using external PostgreSQL, install `python3`, `psql`, `pg_dump`, and `sha256sum` on the Docker host. `pg_dump` must be the same major version as PostgreSQL or newer. Use a temporary maintenance role that can inspect active attempts and dump the database. Put a host-reachable PostgreSQL URL in a root-owned mode-`0600` file, then run:
 

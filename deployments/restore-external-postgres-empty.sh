@@ -67,7 +67,7 @@ expected_key=$(cat "$bundle/core-secret-key")
 
 artifact_volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/intervalis/artifacts"}}{{.Name}}{{end}}{{end}}' "$core_id")
 [ -n "$artifact_volume" ] || fail "target Core has no persistent artifact volume"
-core_image=$(docker inspect --format '{{.Image}}' "$core_id")
+core_image=$(docker inspect --format '{{.Config.Image}}' "$core_id")
 core_uid=$(docker run --rm --network none --entrypoint id "$core_image" -u intervalis 2>/dev/null) || fail "could not resolve the intervalis UID from the target Core image"
 core_gid=$(docker run --rm --network none --entrypoint id "$core_image" -g intervalis 2>/dev/null) || fail "could not resolve the intervalis GID from the target Core image"
 case "$core_uid:$core_gid" in *[!0-9:]*) fail "target Core identity is not numeric" ;; esac

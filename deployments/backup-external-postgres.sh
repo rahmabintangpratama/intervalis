@@ -39,7 +39,6 @@ done
 
 artifact_volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/intervalis/artifacts"}}{{.Name}}{{end}}{{end}}' "$core_id")
 [ -n "$artifact_volume" ] || fail "Core does not have the expected persistent artifact volume"
-core_image=$(docker inspect --format '{{.Image}}' "$core_id")
 core_database_url=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$core_id" | sed -n 's/^DATABASE_URL=//p')
 [ -n "$core_database_url" ] || fail "Core container does not expose its configured DATABASE_URL"
 
@@ -182,7 +181,7 @@ chmod 600 "$stage/database.dump"
 docker run --rm --network none --entrypoint tar \
   --mount "type=volume,source=$artifact_volume,target=/data,readonly" \
   --mount "type=bind,source=$stage,target=/backup" \
-  "$core_image" -czf /backup/artifacts.tar.gz -C /data .
+  alpine:3.21 -czf /backup/artifacts.tar.gz -C /data .
 chmod 600 "$stage/artifacts.tar.gz"
 
 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$core_id" \
