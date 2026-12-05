@@ -80,6 +80,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/runs/{id}", s.workspaceSelected(http.HandlerFunc(s.getRun)))
 	RegisterWorkflowRoutes(mux, s)
 	RegisterWorkflowRunRoutes(mux, s)
+	mux.Handle("GET /api/v1/workflow-runs", s.workspaceSelected(http.HandlerFunc(s.listWorkflowHistory)))
 	RegisterRecoveryRoutes(mux, s)
 	RegisterScheduleRoutes(mux, s)
 	RegisterSecretRoutes(mux, s)

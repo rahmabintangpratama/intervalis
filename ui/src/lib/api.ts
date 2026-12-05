@@ -167,6 +167,15 @@ export interface WorkflowRunRecord {
   scheduled_at: string | null; data_interval_start: string | null; data_interval_end: string | null;
   error?: string; tasks?: WorkflowTaskRun[];
 }
+export interface WorkflowRunHistoryRecord {
+  id: string; workflow_id: string; workflow_name: string; workflow_version_id: string; state: RunState;
+  created_at: string; started_at?: string | null; finished_at?: string | null; scheduled_at?: string | null;
+  data_interval_start?: string | null; data_interval_end?: string | null; rerun_of_id?: string | null;
+}
+export interface WorkflowRunHistoryPage {
+  items: WorkflowRunHistoryRecord[];
+  nextCursor: string | null;
+}
 export interface WorkflowTaskRetryResult { attempt_id: string; state: string; pinned_version_preserved: boolean }
 export interface WorkflowTaskReconciliationInput {
   decision: 'succeeded' | 'failed';
@@ -586,6 +595,16 @@ export class IntervalisApi {
   }
   getWorkflowRun(id: string): Promise<WorkflowRunRecord> {
     return this.request('/workflow-runs/' + encodeURIComponent(id));
+  }
+  async listWorkflowRuns(options: { limit?: number; cursor?: string; q?: string; state?: string } = {}): Promise<WorkflowRunHistoryPage> {
+    const query = new URLSearchParams();
+    if (options.limit !== undefined) query.set('limit', String(options.limit));
+    if (options.cursor) query.set('cursor', options.cursor);
+    if (options.q) query.set('q', options.q);
+    if (options.state) query.set('state', options.state);
+    const suffix = query.size ? `?${query.toString()}` : '';
+    const payload = await this.request<{ items?: WorkflowRunHistoryRecord[]; next_cursor?: string | null }>(`/workflow-runs${suffix}`);
+    return { items: payload.items ?? [], nextCursor: payload.next_cursor ?? null };
   }
   rerunWorkflowRun(id: string, workflowVersionId: string): Promise<WorkflowRunRecord> {
     return this.request('/workflow-runs/' + encodeURIComponent(id) + '/rerun', {

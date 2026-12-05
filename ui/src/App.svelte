@@ -18,6 +18,7 @@
   import RuntimeProfiles from './RuntimeProfiles.svelte';
   import Resources from './Resources.svelte';
   import Usage from './Usage.svelte';
+  import WorkflowRunHistory from './WorkflowRunHistory.svelte';
 
   const api = new IntervalisApi();
   let path = window.location.pathname.replace(/\/$/, '') || '/runs';
@@ -68,10 +69,10 @@
   let healthTimer: ReturnType<typeof setInterval> | undefined;
 
   $: runId = path.startsWith('/runs/') && path !== '/runs/new' ? decodeURIComponent(path.slice(6)) : '';
-  $: activeView = path.startsWith('/admin/usage') ? 'usage' : path.startsWith('/admin/retention') ? 'retention' : path.startsWith('/admin/resources') ? 'resources' : path.startsWith('/admin/users') ? 'users' : path.startsWith('/admin/runners') ? 'runners' : path.startsWith('/admin/runtime-profiles') ? 'runtime-profiles' : path === '/workspace/settings' ? 'workspace-settings' : path === '/workspace/audit' ? 'audit' : path.startsWith('/connections') ? 'connections' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
+  $: activeView = path.startsWith('/admin/usage') ? 'usage' : path.startsWith('/admin/retention') ? 'retention' : path.startsWith('/admin/resources') ? 'resources' : path.startsWith('/admin/users') ? 'users' : path.startsWith('/admin/runners') ? 'runners' : path.startsWith('/admin/runtime-profiles') ? 'runtime-profiles' : path === '/workspace/settings' ? 'workspace-settings' : path === '/workspace/audit' ? 'audit' : path.startsWith('/connections') ? 'connections' : path === '/workflow-runs' ? 'workflow-run-history' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
   $: activeWorkspaceRole = workspaces.find((item) => item.id === selectedWorkspaceID)?.role ?? '';
   $: canOperate = activeWorkspaceRole === 'owner' || activeWorkspaceRole === 'editor';
-  $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : activeView === 'usage' ? 'Usage' : activeView === 'workspace-settings' ? 'Workspace settings' : activeView === 'resources' ? 'Resource policy' : activeView === 'retention' ? 'Retention' : activeView === 'users' ? 'Users and access' : activeView === 'runners' ? 'Runners' : activeView === 'runtime-profiles' ? 'Runtime profiles' : activeView === 'audit' ? 'Audit history' : activeView === 'connections' ? 'Connections' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
+  $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : activeView === 'usage' ? 'Usage' : activeView === 'workflow-run-history' ? 'Workflow runs' : activeView === 'workspace-settings' ? 'Workspace settings' : activeView === 'resources' ? 'Resource policy' : activeView === 'retention' ? 'Retention' : activeView === 'users' ? 'Users and access' : activeView === 'runners' ? 'Runners' : activeView === 'runtime-profiles' ? 'Runtime profiles' : activeView === 'audit' ? 'Audit history' : activeView === 'connections' ? 'Connections' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
   onMount(() => {
     isDark = localStorage.getItem('intervalis-theme') === 'dark';
     applyTheme();
@@ -453,6 +454,7 @@
     <nav class="primary-nav">
       <p class="nav-group-label">Execution</p>
       <a href="/runs" class:active={activeView === 'runs' || activeView === 'detail'} aria-current={activeView === 'runs' || activeView === 'detail' ? 'page' : undefined} onclick={(event) => follow(event, '/runs')}><span class="nav-indicator" aria-hidden="true"></span>Runs</a>
+      <a href="/workflow-runs" class:active={activeView === 'workflow-run-history'} aria-current={activeView === 'workflow-run-history' ? 'page' : undefined} onclick={(event) => follow(event, '/workflow-runs')}><span class="nav-indicator" aria-hidden="true"></span>Workflow runs</a>
       {#if canOperate}<a href="/runs/new" class:active={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><span class="nav-indicator" aria-hidden="true"></span>New execution</a>{/if}
       <p class="nav-group-label definition-nav-label">Definitions</p>
       <a href="/workflows" class:active={path.startsWith('/workflows')} aria-current={path.startsWith('/workflows') ? 'page' : undefined} onclick={(event) => follow(event, '/workflows')}><span class="nav-indicator" aria-hidden="true"></span>Workflows</a>
@@ -489,6 +491,7 @@
         {#if activeWorkspaceRole === 'owner'}<button onclick={() => { mobileMenuOpen = false; workspaceMembersOpen = !workspaceMembersOpen; }}>Manage members</button>{/if}
         <button onclick={() => { mobileMenuOpen = false; workspaceCreateOpen = true; workspaceError = ''; }}>New workspace</button>
         <a href="/runs" onclick={(event) => follow(event, '/runs')}>Runs</a>
+        <a href="/workflow-runs" onclick={(event) => follow(event, '/workflow-runs')}>Workflow runs</a>
         {#if canOperate}<a href="/runs/new" onclick={(event) => follow(event, '/runs/new')}>New execution</a>{/if}
         <a href="/workflows" onclick={(event) => follow(event, '/workflows')}>Workflows</a>
         <a href="/scripts" onclick={(event) => follow(event, '/scripts')}>Scripts</a>
@@ -538,6 +541,8 @@
         <section class="feedback error-panel" role="alert"><div><h2>Administrator access required</h2><p>Your account cannot manage instance execution settings.</p></div></section>
       {:else if activeView === 'audit'}
         <WorkspaceAudit {api} onConnect={expireSession} />
+      {:else if activeView === 'workflow-run-history'}
+        <WorkflowRunHistory {api} {navigate} onConnect={expireSession} />
       {:else if activeView === 'connections'}
         <Connections {api} {canOperate} onConnect={expireSession} {authRevision} />
       {:else if activeView === 'definitions'}

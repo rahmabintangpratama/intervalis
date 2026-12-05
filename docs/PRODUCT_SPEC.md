@@ -37,6 +37,7 @@ This is the target behavior. Repository initialization and early implementation 
 - Record attempt owner, lease/heartbeat, fencing generation, exit result, start/end, effective limits, and measured resources where available.
 - Represent unknown outcomes and reconciliation explicitly. Do not silently label a possibly executed task as never started.
 - Logs, structured outputs, artifacts, runner health/capacity, audit events, and retention are discoverable and access-controlled.
+- Workspace members can browse workflow runs across manual, scheduled, and backfilled executions, filter by state, search workflow names or IDs, and open the authorized run detail. Unknown outcomes remain prominent with recovery guidance.
 - Instance administrators can inspect 24-hour, 7-day, or 30-day attempt-state and known-terminal runtime summaries, plus currently retained artifact metadata totals.
 - Authentication, workspace isolation, server-side role checks, secrets/connections, administrator resource policies, and audit trails are required before multi-user use.
 
