@@ -7,6 +7,7 @@ usage() {
 }
 
 fail() { echo "restore-external-postgres-empty: $*" >&2; exit 1; }
+script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 
 [ "$#" -eq 2 ] && [ "$1" = "--into-empty-stack" ] || { usage; exit 2; }
 [ -n "${DATABASE_URL:-}" ] || fail "DATABASE_URL must be provided through the environment"
@@ -181,35 +182,8 @@ printf '%s\n' "$archive_list" | grep -q 'TABLE DATA .*execution_artifacts' || fa
 restore_version=$(pg_restore --version | sed -n 's/.*) \([0-9][0-9]*\)\(\.[0-9][0-9]*\)\{0,1\}.*/\1/p')
 case "$restore_version" in ''|*[!0-9]*) fail "could not determine pg_restore version" ;; esac
 [ "$restore_version" -ge "$source_server_major" ] || fail "pg_restore major version must be at least the source PostgreSQL major version"
-python3 - "$bundle/artifacts.tar.gz" "$stage/artifacts" <<'PY' || fail "artifact archive contains an unsupported path or entry"
-import os
-import re
-import sys
-import tarfile
-
-archive_path, output = sys.argv[1:]
-os.mkdir(output, 0o700)
-pattern = re.compile(r"^\./[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-seen = set()
-with tarfile.open(archive_path, "r:gz") as archive:
-    for member in archive:
-        if member.name in (".", "./") and member.isdir():
-            continue
-        if not pattern.fullmatch(member.name) or not member.isfile() or member.size < 1 or member.size > 16777216 or member.name in seen:
-            raise SystemExit(1)
-        seen.add(member.name)
-        source = archive.extractfile(member)
-        if source is None:
-            raise SystemExit(1)
-        target = os.path.join(output, member.name[2:])
-        with open(target, "xb") as destination:
-            while True:
-                block = source.read(65536)
-                if not block:
-                    break
-                destination.write(block)
-        os.chmod(target, 0o600)
-PY
+python3 "$script_dir/restore_artifacts.py" extract "$bundle/artifacts.tar.gz" "$stage/artifacts" \
+  || fail "artifact archive could not be extracted within the configured limits"
 
 table_count=$(psql -X -v ON_ERROR_STOP=1 -At < "$(dirname "$0")/restore-empty-target.sql") || fail "could not verify target database emptiness"
 case "$table_count" in ''|*[!0-9]*) fail "could not verify target database emptiness" ;; esac

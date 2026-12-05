@@ -60,6 +60,12 @@ run_guard_checks() {
     -c 'DROP FUNCTION public.restore_guard_probe()' >/dev/null
 
   docker exec "$container" psql -X -v ON_ERROR_STOP=1 -U intervalis_test -d restore_guard \
+    -c "CREATE TYPE public.restore_guard_probe AS ENUM ('synthetic')" >/dev/null
+  assert_nonempty "a type in public"
+  docker exec "$container" psql -X -v ON_ERROR_STOP=1 -U intervalis_test -d restore_guard \
+    -c 'DROP TYPE public.restore_guard_probe' >/dev/null
+
+  docker exec "$container" psql -X -v ON_ERROR_STOP=1 -U intervalis_test -d restore_guard \
     -c 'CREATE EXTENSION pgcrypto' >/dev/null
   assert_nonempty "an installed extension"
   docker exec "$container" psql -X -v ON_ERROR_STOP=1 -U intervalis_test -d restore_guard \
@@ -73,4 +79,4 @@ run_guard_checks() {
 
 run_guard_checks postgres:10-alpine
 run_guard_checks postgres:17-alpine
-echo "Restore empty-target guard passed on PostgreSQL 10 and 17: fresh database accepted; schema, function, and extension rejected."
+echo "Restore empty-target guard passed on PostgreSQL 10 and 17: fresh database accepted; schema, function, type, and extension rejected."

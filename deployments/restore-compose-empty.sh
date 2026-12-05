@@ -2,17 +2,19 @@
 set -eu
 
 fail() { echo "restore-compose-empty: $*" >&2; exit 1; }
+script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 [ "$#" -eq 2 ] && [ "$1" = "--into-empty-stack" ] || {
   echo "Usage: $0 --into-empty-stack BACKUP_BUNDLE_DIRECTORY" >&2
   echo "The target must be an empty standalone Compose database and artifact volume." >&2
   exit 2
 }
 command -v docker >/dev/null 2>&1 || fail "docker is required"
+command -v python3 >/dev/null 2>&1 || fail "python3 is required to safely stage the artifact archive"
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required"
 
 bundle=$(CDPATH= cd "$2" 2>/dev/null && pwd -P) || fail "backup bundle does not exist"
 case "$bundle" in *,*) fail "backup path must not contain commas (Docker mount syntax uses commas)" ;; esac
-"$(dirname "$0")/restore-compose-preflight.sh" "$bundle"
+"$script_dir/restore-compose-preflight.sh" "$bundle"
 
 postgres_id=$(docker compose ps -q postgres 2>/dev/null || true)
 core_id=$(docker compose ps -aq core 2>/dev/null || true)
@@ -41,8 +43,10 @@ target_key=$(mktemp "${TMPDIR:-/tmp}/intervalis-key-target.XXXXXX")
 expected_key_id=$(mktemp "${TMPDIR:-/tmp}/intervalis-key-id-expected.XXXXXX")
 expected_artifacts=$(mktemp "${TMPDIR:-/tmp}/intervalis-artifacts-expected.XXXXXX")
 actual_artifacts=$(mktemp "${TMPDIR:-/tmp}/intervalis-artifacts-actual.XXXXXX")
+artifact_stage=$(mktemp -d "${TMPDIR:-/tmp}/intervalis-restore-artifacts.XXXXXX")
 umask 077
-cleanup() { rm -f "$expected_key" "$target_key" "$expected_key_id" "$expected_artifacts" "$actual_artifacts"; }
+chmod 700 "$artifact_stage"
+cleanup() { rm -f "$expected_key" "$target_key" "$expected_key_id" "$expected_artifacts" "$actual_artifacts"; rm -rf "$artifact_stage"; }
 trap cleanup EXIT HUP INT TERM
 
 # The key is intentionally never displayed. Restore only proceeds when the
@@ -72,16 +76,18 @@ docker run --rm --network none --entrypoint sh \
   "$postgres_image" -eu -c '[ -z "$(find /data -mindepth 1 -print -quit)" ]' \
   || fail "target artifact volume is not empty"
 
+# Validate and stage under shared file-count and expanded-size limits before
+# writing any files into the target volume.
+python3 "$script_dir/restore_artifacts.py" extract "$bundle/artifacts.tar.gz" "$artifact_stage/files" \
+  || fail "artifact archive could not be extracted within the configured limits"
+
 # Restore both stores while Core and Runner remain stopped. No DROP/CLEAN
 # operation is used; failures leave this newly created target incomplete but
 # never overwrite a pre-existing target database or artifact volume.
-docker run --rm --network none --entrypoint tar \
-  --mount "type=volume,source=$artifact_volume,target=/data" \
-  --mount "type=bind,source=$bundle,target=/bundle,readonly" \
-  "$postgres_image" -xzf /bundle/artifacts.tar.gz -C /data -o --no-same-permissions
 docker run --rm --network none --entrypoint sh \
   --mount "type=volume,source=$artifact_volume,target=/data" \
-  "$postgres_image" -eu -c "chown $core_uid:$core_gid /data; chmod 0700 /data; for path in /data/*; do [ -f \"\$path\" ] || continue; chown $core_uid:$core_gid \"\$path\"; chmod 0600 \"\$path\"; done"
+  --mount "type=bind,source=$artifact_stage/files,target=/source" \
+  "$postgres_image" -eu -c "chown $core_uid:$core_gid /data; chmod 0700 /data; for path in /source/*; do [ -f \"\$path\" ] || continue; name=\${path##*/}; mv \"\$path\" \"/data/\$name\"; chown $core_uid:$core_gid \"/data/\$name\"; chmod 0600 \"/data/\$name\"; done"
 
 cat "$bundle/database.dump" | docker compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore --exit-on-error --single-transaction --no-owner --no-acl --role=intervalis -h 127.0.0.1 -U postgres -d intervalis'
 

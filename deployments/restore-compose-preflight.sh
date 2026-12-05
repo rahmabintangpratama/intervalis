@@ -4,7 +4,9 @@ set -eu
 fail() { echo "restore-compose-preflight: $*" >&2; exit 1; }
 [ "$#" -eq 1 ] || { echo "Usage: $0 BACKUP_BUNDLE_DIRECTORY" >&2; exit 2; }
 command -v docker >/dev/null 2>&1 || fail "docker is required"
+command -v python3 >/dev/null 2>&1 || fail "python3 is required to validate the artifact archive"
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required"
+script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 
 [ -d "$1" ] || fail "backup bundle does not exist or is not a directory"
 bundle=$(CDPATH= cd "$1" && pwd -P) || fail "could not resolve backup bundle"
@@ -38,31 +40,10 @@ docker run --rm --network none --entrypoint pg_restore \
   --mount "type=bind,source=$bundle,target=/bundle,readonly" \
   "$postgres_image" --list /bundle/database.dump >/dev/null || fail "database archive is not readable by pg_restore"
 
-# Artifact storage names are generated UUIDs. Reject paths, links and special
-# entries before any restore implementation is allowed to extract this archive.
-docker run --rm --network none --entrypoint sh \
-  --mount "type=bind,source=$bundle,target=/bundle,readonly" \
-  "$postgres_image" -eu -c '
-    tar -tvzf /bundle/artifacts.tar.gz | awk '\''
-      {
-        kind = substr($0, 1, 1)
-        name = $NF
-        if (kind == "d" && name == "./") next
-        if (kind != "-") exit 1
-        size = $3 + 0
-        if (size < 1 || size > 16777216) exit 1
-        if (substr(name, 1, 2) != "./") exit 1
-        id = substr(name, 3)
-        if (length(id) != 36) exit 1
-        if (substr(id, 9, 1) != "-" || substr(id, 14, 1) != "-" || substr(id, 19, 1) != "-" || substr(id, 24, 1) != "-") exit 1
-        compact = id
-        gsub(/-/, "", compact)
-        if (length(compact) != 32 || compact ~ /[^0-9a-f]/) exit 1
-        if (seen[name]++) exit 1
-      }
-    '\''
-  ' || fail "artifact archive contains an unsupported path or non-regular entry"
+python3 "$script_dir/restore_artifacts.py" validate "$bundle/artifacts.tar.gz" \
+  || fail "artifact archive failed bounded validation"
 
 echo "Backup preflight passed: checksums, PostgreSQL archive, and artifact member names/types are valid."
+echo "Artifact limits were enforced by the shared streaming validator; see the accepted archive summary above."
 echo "No database, volume, service, or key was modified."
 echo "Preflight does not apply the restore. Use restore-compose-empty.sh only against a newly initialized empty Compose stack."
