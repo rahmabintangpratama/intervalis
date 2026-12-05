@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Strengthened both empty-target restore guards to reject user schemas, functions, extensions, and other tracked database objects. Added a CPU/memory-bounded disposable PostgreSQL regression harness. Corrected member-management accessibility labels and responsive layout at 1024 px, and made the mobile navigation scrollable above its bottom bar.
 - Added parameter-aware saved-draft testing with workspace-scoped authorization, transactional source/runtime/image/schema snapshots, bounded input validation, Runner delivery, output schema validation, and successful-only structured output inspection.
 - Added workflow task conditions over declared dependency outputs with bounded JSON comparisons, immutable task-run snapshots, skip propagation without attempts, and correct successful workflow completion for intentional skips. Added an accessible condition editor and PostgreSQL progression coverage.
 - Persisted nominal scheduled times and half-open data intervals for scheduled and backfilled runs, including fixed, cron, DST, year-2500, and one-time semantics; run details expose this separately from actual execution timing, and reruns retain the source schedule context.

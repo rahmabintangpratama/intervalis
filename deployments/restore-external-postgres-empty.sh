@@ -29,6 +29,7 @@ case "$source_server_version" in ''|*[!0-9]*) fail "backup manifest is missing a
 [ "${#source_server_version}" -le 6 ] || fail "backup manifest contains an invalid PostgreSQL server version"
 [ "$source_server_version" -gt 0 ] || fail "backup manifest contains an invalid PostgreSQL server version"
 source_server_major=$((source_server_version / 10000))
+[ "$source_server_major" -ge 10 ] || fail "empty-target restore requires PostgreSQL 10 or newer"
 case "$format" in
   intervalis-compose-backup-v1) ;;
   intervalis-compose-backup-v2)

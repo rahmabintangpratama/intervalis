@@ -7,20 +7,25 @@ command -v docker >/dev/null 2>&1 || fail "docker is required"
 script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 container="intervalis-restore-empty-guard-$$"
 password="synthetic-restore-guard-$$"
-cleanup() { docker rm -f "$container" >/dev/null 2>&1 || true; }
-trap cleanup EXIT HUP INT TERM
+created=false
+cleanup() { [ "$created" = true ] && docker rm -f "$container" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
 
 docker run -d --name "$container" --network none --cpus=0.50 --memory=256m \
   -e POSTGRES_USER=intervalis_test -e "POSTGRES_PASSWORD=$password" \
   -e POSTGRES_DB=restore_guard postgres:17-alpine >/dev/null || fail "could not start disposable PostgreSQL"
+created=true
 
 ready=false
-for attempt in $(seq 1 60); do
+attempt=0
+while [ "$attempt" -lt 60 ]; do
   if docker exec "$container" sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null 2>&1; then
     ready=true
     break
   fi
   sleep 1
+  attempt=$((attempt + 1))
 done
 [ "$ready" = true ] || fail "disposable PostgreSQL did not become ready"
 

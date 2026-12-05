@@ -132,6 +132,7 @@
 />
 
 <style>
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; }
   .workspace-members { display: grid; gap: 16px; margin: 0 0 20px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface-raised); padding: 20px; }
   .members-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
   .members-heading h2 { margin: 3px 0 0; font-size: 18px; line-height: 1.3; }
