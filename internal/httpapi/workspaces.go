@@ -12,10 +12,63 @@ import (
 func RegisterWorkspaceRoutes(mux *http.ServeMux, s *Server) {
 	mux.Handle("GET /api/v1/workspaces", s.public(http.HandlerFunc(s.listWorkspaces)))
 	mux.Handle("POST /api/v1/workspaces", s.public(http.HandlerFunc(s.createWorkspace)))
+	mux.Handle("PUT /api/v1/workspaces/{id}", s.public(http.HandlerFunc(s.renameWorkspace)))
 	mux.Handle("POST /api/v1/workspaces/{id}/members", s.public(http.HandlerFunc(s.addWorkspaceMember)))
 	mux.Handle("GET /api/v1/workspaces/{id}/members", s.public(http.HandlerFunc(s.listWorkspaceMembers)))
 	mux.Handle("PUT /api/v1/workspaces/{id}/members/{user_id}", s.public(http.HandlerFunc(s.setWorkspaceMember)))
 	mux.Handle("DELETE /api/v1/workspaces/{id}/members/{user_id}", s.public(http.HandlerFunc(s.removeWorkspaceMember)))
+}
+
+func (s *Server) renameWorkspace(w http.ResponseWriter, r *http.Request) {
+	workspaceID, ok := parseWorkspacePath(w, r)
+	if !ok {
+		return
+	}
+	actor, ok := currentUser(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var input struct {
+		Name string `json:"name"`
+	}
+	if err := decode(r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "a workspace name is required")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 8*time.Second)
+	defer cancel()
+	access, err := s.Store.WorkspaceAccess(ctx, workspaceID, actor.ID, actor.Role == "admin")
+	if store.IsNoRows(err) {
+		writeError(w, http.StatusNotFound, "workspace not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "could not validate workspace access")
+		return
+	}
+	if actor.Role != "admin" && access.Role != "owner" {
+		writeError(w, http.StatusForbidden, "workspace owner permission required")
+		return
+	}
+	workspace, err := s.Store.RenameWorkspace(ctx, workspaceID, actor.ID, input.Name, actor.Role == "admin")
+	if errors.Is(err, store.ErrInvalidWorkspaceName) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, store.ErrWorkspaceAccess) {
+		writeError(w, http.StatusNotFound, "workspace not found")
+		return
+	}
+	if errors.Is(err, store.ErrWorkspaceOwnerRequired) {
+		writeError(w, http.StatusForbidden, "workspace owner permission required")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not rename workspace")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace})
 }
 
 func (s *Server) addWorkspaceMember(w http.ResponseWriter, r *http.Request) {

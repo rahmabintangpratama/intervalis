@@ -147,6 +147,10 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if err := json.Unmarshal(createdWorkspace.Body.Bytes(), &workspacePayload); err != nil {
 		t.Fatal(err)
 	}
+	renamedWorkspace := request(http.MethodPut, "/api/v1/workspaces/"+workspacePayload.Workspace.ID.String(), `{"name":"Renamed workspace"}`, session, csrf)
+	if renamedWorkspace.Code != http.StatusOK || !strings.Contains(renamedWorkspace.Body.String(), `"name":"Renamed workspace"`) {
+		t.Fatalf("workspace owner could not rename its workspace: %d %s", renamedWorkspace.Code, renamedWorkspace.Body.String())
+	}
 	createdUser := request(http.MethodPost, "/api/v1/users", `{"email":"viewer@example.com","password":"a secure initial password","role":"viewer"}`, session, csrf)
 	if createdUser.Code != http.StatusCreated || strings.Contains(createdUser.Body.String(), "a secure initial password") {
 		t.Fatalf("administrator could not create a safe viewer account: %d %s", createdUser.Code, createdUser.Body.String())
@@ -182,6 +186,10 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if forbidden := request(http.MethodGet, "/api/v1/system/resource-policy", "", viewerSession); forbidden.Code != http.StatusForbidden {
 		t.Fatalf("non-administrator resource policy read returned %d, expected 403", forbidden.Code)
 	}
+	foreignRename := request(http.MethodPut, "/api/v1/workspaces/"+workspacePayload.Workspace.ID.String(), `{"name":"Unauthorized rename"}`, viewerSession, viewerCSRF)
+	if foreignRename.Code != http.StatusNotFound {
+		t.Fatalf("non-member could rename a foreign workspace: %d %s", foreignRename.Code, foreignRename.Body.String())
+	}
 	foreignWorkspaceRead := httptest.NewRequest(http.MethodGet, "/api/v1/scripts", nil)
 	foreignWorkspaceRead.Header.Set("X-Intervalis-Workspace-ID", workspacePayload.Workspace.ID.String())
 	foreignWorkspaceRead.AddCookie(viewerSession)
@@ -208,7 +216,7 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	workspaceAuditResponse := httptest.NewRecorder()
 	handler.ServeHTTP(workspaceAuditResponse, workspaceAuditRequest)
 	workspaceAudit := workspaceAuditResponse
-	if workspaceAudit.Code != http.StatusOK || !strings.Contains(workspaceAudit.Body.String(), "workspace.member_updated") {
+	if workspaceAudit.Code != http.StatusOK || !strings.Contains(workspaceAudit.Body.String(), "workspace.member_updated") || !strings.Contains(workspaceAudit.Body.String(), "workspace.renamed") || !strings.Contains(workspaceAudit.Body.String(), "old_name") || !strings.Contains(workspaceAudit.Body.String(), "new_name") {
 		t.Fatalf("workspace member could not inspect scoped audit history: %d %s", workspaceAudit.Code, workspaceAudit.Body.String())
 	}
 	lastOwnerRemoval := request(http.MethodDelete, "/api/v1/workspaces/"+defaultWorkspaceID.String()+"/members/"+userPayload.User.ID.String(), "", session, csrf)

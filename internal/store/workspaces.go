@@ -11,8 +11,11 @@ import (
 )
 
 var ErrWorkspaceAccess = errors.New("workspace access denied")
+var ErrWorkspaceOwnerRequired = errors.New("workspace owner permission required")
 var ErrLastWorkspaceOwner = errors.New("cannot remove or demote the last workspace owner")
 var ErrInvalidWorkspaceName = errors.New("workspace name must contain between 1 and 120 characters")
+
+const workspaceMutationAdvisoryLock int64 = 721490384110
 
 type Workspace struct {
 	ID        uuid.UUID `json:"id"`
@@ -122,6 +125,59 @@ func (s *Store) CreateWorkspace(ctx context.Context, actor uuid.UUID, name strin
 	return item, nil
 }
 
+func (s *Store) RenameWorkspace(ctx context.Context, workspaceID, actor uuid.UUID, name string, instanceAdmin bool) (Workspace, error) {
+	name = strings.TrimSpace(name)
+	if len(name) < 1 || len(name) > 120 {
+		return Workspace{}, ErrInvalidWorkspaceName
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Workspace{}, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, workspaceMutationAdvisoryLock); err != nil {
+		return Workspace{}, err
+	}
+	var item Workspace
+	err = tx.QueryRow(ctx, `SELECT id,name,created_at FROM workspaces WHERE id=$1 FOR UPDATE`, workspaceID).Scan(&item.ID, &item.Name, &item.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Workspace{}, ErrWorkspaceAccess
+		}
+		return Workspace{}, err
+	}
+	oldName := item.Name
+	role := "owner"
+	if !instanceAdmin {
+		err = tx.QueryRow(ctx, `SELECT role FROM workspace_memberships WHERE workspace_id=$1 AND user_id=$2 FOR UPDATE`, workspaceID, actor).Scan(&role)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Workspace{}, ErrWorkspaceAccess
+		}
+		if err != nil {
+			return Workspace{}, err
+		}
+		if role != "owner" {
+			return Workspace{}, ErrWorkspaceOwnerRequired
+		}
+	}
+	if oldName == name {
+		item.Role = role
+		return item, tx.Commit(ctx)
+	}
+	err = tx.QueryRow(ctx, `UPDATE workspaces SET name=$2 WHERE id=$1 RETURNING id,name,'owner',created_at`, workspaceID, name).Scan(&item.ID, &item.Name, &item.Role, &item.CreatedAt)
+	if err != nil {
+		return Workspace{}, err
+	}
+	workspaceCtx := WithWorkspace(ctx, item)
+	if err := insertAudit(workspaceCtx, tx, actor, "workspace.renamed", "workspace", workspaceID.String(), map[string]string{"old_name": oldName, "new_name": name}); err != nil {
+		return Workspace{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Workspace{}, err
+	}
+	return item, nil
+}
+
 func (s *Store) ListWorkspaceMembers(ctx context.Context, workspaceID, actor uuid.UUID, instanceAdmin bool) ([]WorkspaceMember, error) {
 	if !instanceAdmin {
 		var role string
@@ -167,7 +223,7 @@ func (s *Store) SetWorkspaceMember(ctx context.Context, workspaceID, actor, targ
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(721490384110)`); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, workspaceMutationAdvisoryLock); err != nil {
 		return err
 	}
 	if !instanceAdmin {
