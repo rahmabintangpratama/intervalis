@@ -246,6 +246,18 @@ func TestWorkflowExecutionAdvancesAtomicallyPostgres(t *testing.T) {
 	if first.WorkflowTaskRunID == uuid.Nil || second.WorkflowTaskRunID == uuid.Nil || first.WorkflowTaskRunID == second.WorkflowTaskRunID {
 		t.Fatalf("root tasks did not get distinct task-run identities: %s %s", first.WorkflowTaskRunID, second.WorkflowTaskRunID)
 	}
+	observed, err := st.GetWorkflowRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("get workflow run with queued attempts: %v", err)
+	}
+	for _, task := range observed.Tasks {
+		if task.ID == first.WorkflowTaskRunID && (task.ExecutionAttemptID == nil || *task.ExecutionAttemptID != first.ID) {
+			t.Fatalf("first task returned the wrong execution attempt: %#v", task.ExecutionAttemptID)
+		}
+		if task.ID == second.WorkflowTaskRunID && (task.ExecutionAttemptID == nil || *task.ExecutionAttemptID != second.ID) {
+			t.Fatalf("second task returned the wrong execution attempt: %#v", task.ExecutionAttemptID)
+		}
+	}
 	if first.Script != "print('workflow')" || second.Script != "print('workflow')" || first.Image != image || second.Image != image {
 		t.Fatalf("claim did not resolve pinned script-version payload: first=%#v second=%#v", first, second)
 	}

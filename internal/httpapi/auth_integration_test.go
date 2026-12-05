@@ -184,6 +184,13 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if badLogin.Code != http.StatusUnauthorized || strings.Contains(badLogin.Body.String(), "wrong") {
 		t.Fatalf("invalid login response disclosed credentials or had wrong status: %d %s", badLogin.Code, badLogin.Body.String())
 	}
+	passwordHashSlots <- struct{}{}
+	knownBusy := request(http.MethodPost, "/api/v1/auth/login", `{"email":"admin@example.com","password":"wrong password"}`)
+	unknownBusy := request(http.MethodPost, "/api/v1/auth/login", `{"email":"missing@example.com","password":"wrong password"}`)
+	<-passwordHashSlots
+	if knownBusy.Code != http.StatusServiceUnavailable || unknownBusy.Code != knownBusy.Code || unknownBusy.Body.String() != knownBusy.Body.String() {
+		t.Fatalf("saturated login responses differ: known=%d %s unknown=%d %s", knownBusy.Code, knownBusy.Body.String(), unknownBusy.Code, unknownBusy.Body.String())
+	}
 	badOrigin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"email":"admin@example.com","password":"correct horse battery staple"}`))
 	badOrigin.Header.Set("Content-Type", "application/json")
 	badOrigin.Header.Set("Origin", "https://attacker.invalid")

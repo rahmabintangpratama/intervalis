@@ -79,7 +79,11 @@ func (s *Server) authSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	passwordHash, err := hashPassword(ctx, req.Password)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not initialize administrator credentials")
+		if errors.Is(err, errPasswordCapacity) || ctx.Err() != nil {
+			writeError(w, http.StatusServiceUnavailable, "authentication capacity is busy")
+		} else {
+			writeError(w, http.StatusInternalServerError, "could not initialize administrator credentials")
+		}
 		return
 	}
 	sessionToken, err := auth.NewOpaqueToken()
@@ -126,7 +130,10 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	user, passwordHash, err := s.Store.PasswordHashByEmail(ctx, normalizeEmail(req.Email))
 	if errors.Is(err, pgx.ErrNoRows) {
-		_, _ = verifyPassword(ctx, "invalid", req.Password)
+		if _, err := verifyPassword(ctx, "invalid", req.Password); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "authentication capacity is busy")
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "invalid email or password")
 		return
 	}
@@ -233,24 +240,31 @@ func (s *Server) validOrigin(r *http.Request) bool {
 }
 
 var passwordHashSlots = make(chan struct{}, 1)
+var errPasswordCapacity = errors.New("authentication capacity is busy")
 
 func hashPassword(ctx context.Context, password string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	select {
 	case passwordHashSlots <- struct{}{}:
 		defer func() { <-passwordHashSlots }()
 		return auth.HashPassword(password)
-	case <-ctx.Done():
-		return "", ctx.Err()
+	default:
+		return "", errPasswordCapacity
 	}
 }
 
 func verifyPassword(ctx context.Context, encoded, password string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	select {
 	case passwordHashSlots <- struct{}{}:
 		defer func() { <-passwordHashSlots }()
 		return auth.VerifyPassword(encoded, password), nil
-	case <-ctx.Done():
-		return false, ctx.Err()
+	default:
+		return false, errPasswordCapacity
 	}
 }
 
