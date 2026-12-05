@@ -7,6 +7,24 @@ import (
 	"time"
 )
 
+func TestDefaultTaskLimitsAreValidAndBounded(t *testing.T) {
+	limits := DefaultTaskLimits()
+	if !limits.Validate() || limits.MemoryBytes != 128*MiB || limits.CPUCores != 0.10 || limits.PIDLimit != 64 || limits.TmpfsBytes != 16*MiB {
+		t.Fatalf("unexpected default task limits: %+v", limits)
+	}
+	for _, invalid := range []TaskLimits{
+		{},
+		{MemoryBytes: 512 * MiB, CPUCores: 0.10, PIDLimit: 64, TmpfsBytes: 16 * MiB},
+		{MemoryBytes: 128 * MiB, CPUCores: 1, PIDLimit: 64, TmpfsBytes: 16 * MiB},
+		{MemoryBytes: 128 * MiB, CPUCores: 0.10, PIDLimit: 0, TmpfsBytes: 16 * MiB},
+		{MemoryBytes: 128 * MiB, CPUCores: 0.10, PIDLimit: 64, TmpfsBytes: 128 * MiB},
+	} {
+		if invalid.Validate() {
+			t.Fatalf("accepted out-of-policy task limits: %+v", invalid)
+		}
+	}
+}
+
 func TestObserveReadsHostAndCgroupV2Capacity(t *testing.T) {
 	paths := fixtureTree(t)
 	snapshot, err := Observe(paths)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/resource"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -97,6 +98,16 @@ func TestPostgresClaimsAndFencing(t *testing.T) {
 	}
 	if len(claimed) != count || noWork != 0 {
 		t.Fatalf("configured aggregate slots: claimed=%d no_work=%d want %d/0", len(claimed), noWork, count)
+	}
+	for _, attempt := range claimed {
+		want := resource.DefaultTaskLimits()
+		if attempt.EffectiveLimits == nil || *attempt.EffectiveLimits != want {
+			t.Fatalf("claim did not snapshot enforced task limits: got %#v want %#v", attempt.EffectiveLimits, want)
+		}
+		loaded, err := s.Get(ctx, attempt.ID)
+		if err != nil || loaded.EffectiveLimits == nil || *loaded.EffectiveLimits != want {
+			t.Fatalf("attempt detail lost effective limits: got %#v err=%v", loaded.EffectiveLimits, err)
+		}
 	}
 
 	var original Attempt

@@ -196,7 +196,7 @@ button { color: inherit; }
 .detail-heading { align-items: center; }
 .detail-heading h1 { margin-top: 6px; }
 .detail-heading .eyebrow .mono { margin-left: 4px; color: var(--ink); }
-.detail-summary { display: grid; grid-template-columns: 1.2fr 1.3fr 1fr .8fr; gap: 18px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 18px; }
+.detail-summary { display: grid; grid-template-columns: 1fr 1.2fr .8fr .6fr 1.8fr; gap: 18px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 18px; }
 .detail-summary > div { display: grid; align-content: start; gap: 9px; min-width: 0; }
 .state-text.large { font-size: 14px; }
 .value-line { overflow-wrap: anywhere; font-size: 12px; }

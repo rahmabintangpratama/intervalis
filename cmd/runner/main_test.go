@@ -166,7 +166,8 @@ func TestArtifactUploadFailureCompletesAsUnknown(t *testing.T) {
 	t.Setenv("PATH", filepath.Dir(dockerPath)+":"+os.Getenv("PATH"))
 	t.Setenv("INTERVALIS_TEST_ARTIFACT_TAR", archivePath)
 	r := &runner{cfg: config.Config{RunnerAddr: srv.URL, RunnerToken: "token", RunnerID: "runner-a", PollInterval: time.Millisecond, MaxLogBytes: 1024}, client: srv.Client(), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	attempt := store.Attempt{ID: uuid.MustParse(testAttemptID), Image: "python@sha256:" + strings.Repeat("a", 64), Script: "print('ok')", Runtime: "python", TimeoutSeconds: 3, FencingToken: 7, OutputSchema: json.RawMessage(`{}`)}
+	limits := resource.DefaultTaskLimits()
+	attempt := store.Attempt{ID: uuid.MustParse(testAttemptID), Image: "python@sha256:" + strings.Repeat("a", 64), Script: "print('ok')", Runtime: "python", TimeoutSeconds: 3, FencingToken: 7, OutputSchema: json.RawMessage(`{}`), EffectiveLimits: &limits}
 	r.execute(context.Background(), attempt, nil)
 	if completionBody.State != "unknown" || !strings.Contains(completionBody.Error, "artifact upload could not be confirmed") {
 		t.Fatalf("upload failure was not preserved as unknown: %#v", completionBody)
@@ -205,16 +206,28 @@ func TestCancellationBeforeOutputMarkerStaysCancelled(t *testing.T) {
 	}))
 	defer srv.Close()
 	dockerPath := filepath.Join(t.TempDir(), "docker")
-	script := "#!/bin/sh\ncase \"$1\" in\nrun) echo fake-container ;;\nexec) if [ \"$3\" = tar ]; then exit 0; else exec sleep 5; fi ;;\nstop) exit 0 ;;\ninspect) echo false ;;\nrm) exit 0 ;;\n*) exit 2 ;;\nesac\n"
+	script := "#!/bin/sh\ncase \"$1\" in\nrun) echo \"$*\" >> \"$INTERVALIS_TEST_DOCKER_ARGS\"; echo fake-container ;;\nexec) if [ \"$3\" = tar ]; then exit 0; else exec sleep 5; fi ;;\nstop) exit 0 ;;\ninspect) echo false ;;\nrm) exit 0 ;;\n*) exit 2 ;;\nesac\n"
 	if err := os.WriteFile(dockerPath, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", filepath.Dir(dockerPath)+":"+os.Getenv("PATH"))
+	argsPath := filepath.Join(t.TempDir(), "docker-args")
+	t.Setenv("INTERVALIS_TEST_DOCKER_ARGS", argsPath)
 	r := &runner{cfg: config.Config{RunnerAddr: srv.URL, RunnerToken: "token", RunnerID: "runner-a", PollInterval: time.Millisecond, MaxLogBytes: 1024}, client: srv.Client(), heartbeatInterval: 5 * time.Millisecond, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	attempt := store.Attempt{ID: uuid.MustParse(testAttemptID), Image: "python@sha256:" + strings.Repeat("a", 64), Script: "print('must not run')", Runtime: "python", TimeoutSeconds: 10, FencingToken: 7, OutputSchema: json.RawMessage(`{}`)}
+	limits := resource.DefaultTaskLimits()
+	attempt := store.Attempt{ID: uuid.MustParse(testAttemptID), Image: "python@sha256:" + strings.Repeat("a", 64), Script: "print('must not run')", Runtime: "python", TimeoutSeconds: 10, FencingToken: 7, OutputSchema: json.RawMessage(`{}`), EffectiveLimits: &limits}
 	r.execute(context.Background(), attempt, nil)
 	if completionBody.State != "cancelled" || completionBody.Error != "execution cancelled by operator" {
 		t.Fatalf("output marker absence overwrote cancellation evidence: %#v", completionBody)
+	}
+	args, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{"--pids-limit=64", "--memory=134217728", "--memory-swap=134217728", "--cpus=0.10", "size=16777216"} {
+		if !strings.Contains(string(args), expected) {
+			t.Errorf("Runner did not apply claimed task limit %q in Docker args: %s", expected, args)
+		}
 	}
 }
 

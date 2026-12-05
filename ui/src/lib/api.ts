@@ -9,6 +9,13 @@ export type RunState =
   | 'unknown'
   | string;
 
+export interface EffectiveTaskLimits {
+  memory_bytes: number;
+  cpu_cores: number;
+  pid_limit: number;
+  tmpfs_bytes: number;
+}
+
 export interface RunRecord {
   id: string;
   state: RunState;
@@ -22,6 +29,7 @@ export interface RunRecord {
   logs?: string | string[];
   output?: unknown;
   error?: string;
+  effective_limits?: EffectiveTaskLimits;
 }
 
 export interface CreateRunInput {
@@ -160,6 +168,7 @@ export interface WorkflowTaskRun {
   depends_on: string[]; input_snapshot: unknown; input_mapping?: unknown; output_snapshot?: unknown; timeout_seconds: number; state: string;
   created_at: string; started_at?: string | null; finished_at?: string | null;
   exit_code?: number | null; logs: string; error?: string;
+  effective_limits?: EffectiveTaskLimits;
 }
 export interface WorkflowRunRecord {
   id: string; workflow_id: string; workflow_version_id: string; rerun_of_id?: string; state: string; input_snapshot: unknown;

@@ -51,6 +51,30 @@ const (
 
 const MaxSnapshotAge = 10 * time.Second
 
+// TaskLimits are the hard OCI limits applied to every V1 task attempt. The
+// claim transaction snapshots these values so operators can inspect the exact
+// limits associated with an attempt after the Runner has gone away.
+type TaskLimits struct {
+	MemoryBytes int64   `json:"memory_bytes"`
+	CPUCores    float64 `json:"cpu_cores"`
+	PIDLimit    int     `json:"pid_limit"`
+	TmpfsBytes  int64   `json:"tmpfs_bytes"`
+}
+
+const (
+	DefaultPIDLimit       = 64
+	DefaultTaskTmpfsBytes = 16 * MiB
+)
+
+func DefaultTaskLimits() TaskLimits {
+	policy := DefaultPolicy()
+	return TaskLimits{MemoryBytes: policy.DefaultAttemptMemoryBytes, CPUCores: policy.DefaultAttemptCPUCores, PIDLimit: DefaultPIDLimit, TmpfsBytes: DefaultTaskTmpfsBytes}
+}
+
+func (l TaskLimits) Validate() bool {
+	return l.MemoryBytes > 0 && l.MemoryBytes <= 256*MiB && finitePositive(l.CPUCores) && l.CPUCores <= 0.25 && l.PIDLimit > 0 && l.PIDLimit <= 256 && l.TmpfsBytes > 0 && l.TmpfsBytes <= 64*MiB
+}
+
 // PolicyForProfile requires explicit opt-in for a missing host PSI fallback.
 // Shared hosts always require all host PSI measurements.
 func PolicyForProfile(profile string, allowPressureFallback bool) (Policy, error) {

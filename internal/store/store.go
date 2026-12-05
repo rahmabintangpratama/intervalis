@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/resource"
 	"github.com/intervalis/intervalis/internal/workflow"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -28,26 +29,27 @@ var ErrInvalidTaskOutput = errors.New("invalid task output")
 var ErrInvalidScriptTestInput = errors.New("invalid script test inputs")
 
 type Attempt struct {
-	ID                uuid.UUID         `json:"id"`
-	Image             string            `json:"image"`
-	Runtime           string            `json:"runtime"`
-	Script            string            `json:"script"`
-	TimeoutSeconds    int               `json:"timeout_seconds"`
-	State             string            `json:"state"`
-	CreatedAt         time.Time         `json:"created_at"`
-	StartedAt         *time.Time        `json:"started_at,omitempty"`
-	FinishedAt        *time.Time        `json:"finished_at,omitempty"`
-	RunnerID          string            `json:"runner_id,omitempty"`
-	FencingToken      int64             `json:"fencing_token"`
-	AttemptNumber     int               `json:"attempt_number"`
-	ExitCode          *int              `json:"exit_code,omitempty"`
-	Logs              string            `json:"logs"`
-	Error             string            `json:"error,omitempty"`
-	WorkflowTaskRunID uuid.UUID         `json:"-"`
-	InputSnapshot     json.RawMessage   `json:"input_snapshot,omitempty"`
-	OutputSchema      json.RawMessage   `json:"output_schema,omitempty"`
-	OutputSnapshot    json.RawMessage   `json:"output_snapshot,omitempty"`
-	SecretValues      map[string]string `json:"-"`
+	ID                uuid.UUID            `json:"id"`
+	Image             string               `json:"image"`
+	Runtime           string               `json:"runtime"`
+	Script            string               `json:"script"`
+	TimeoutSeconds    int                  `json:"timeout_seconds"`
+	State             string               `json:"state"`
+	CreatedAt         time.Time            `json:"created_at"`
+	StartedAt         *time.Time           `json:"started_at,omitempty"`
+	FinishedAt        *time.Time           `json:"finished_at,omitempty"`
+	RunnerID          string               `json:"runner_id,omitempty"`
+	FencingToken      int64                `json:"fencing_token"`
+	AttemptNumber     int                  `json:"attempt_number"`
+	ExitCode          *int                 `json:"exit_code,omitempty"`
+	Logs              string               `json:"logs"`
+	Error             string               `json:"error,omitempty"`
+	WorkflowTaskRunID uuid.UUID            `json:"-"`
+	InputSnapshot     json.RawMessage      `json:"input_snapshot,omitempty"`
+	OutputSchema      json.RawMessage      `json:"output_schema,omitempty"`
+	OutputSnapshot    json.RawMessage      `json:"output_snapshot,omitempty"`
+	EffectiveLimits   *resource.TaskLimits `json:"effective_limits,omitempty"`
+	SecretValues      map[string]string    `json:"-"`
 }
 
 type Store struct {
@@ -165,13 +167,13 @@ func (s *Store) Create(ctx context.Context, image, script string, timeout int) (
 }
 
 func (s *Store) Get(ctx context.Context, id uuid.UUID) (Attempt, error) {
-	query, args := `SELECT id,image,runtime,script,timeout_seconds,state,created_at,started_at,finished_at,COALESCE(runner_id,''),fencing_token,attempt_number,exit_code,logs,error,output_snapshot FROM execution_attempts WHERE id=$1`, []any{id}
+	query, args := `SELECT id,image,runtime,script,timeout_seconds,state,created_at,started_at,finished_at,COALESCE(runner_id,''),fencing_token,attempt_number,exit_code,logs,error,output_snapshot,effective_limits FROM execution_attempts WHERE id=$1`, []any{id}
 	if workspace, scoped := workspaceID(ctx); scoped {
 		query += ` AND workspace_id=$2`
 		args = append(args, workspace)
 	}
 	var attempt Attempt
-	err := s.Pool.QueryRow(ctx, query, args...).Scan(&attempt.ID, &attempt.Image, &attempt.Runtime, &attempt.Script, &attempt.TimeoutSeconds, &attempt.State, &attempt.CreatedAt, &attempt.StartedAt, &attempt.FinishedAt, &attempt.RunnerID, &attempt.FencingToken, &attempt.AttemptNumber, &attempt.ExitCode, &attempt.Logs, &attempt.Error, &attempt.OutputSnapshot)
+	err := s.Pool.QueryRow(ctx, query, args...).Scan(&attempt.ID, &attempt.Image, &attempt.Runtime, &attempt.Script, &attempt.TimeoutSeconds, &attempt.State, &attempt.CreatedAt, &attempt.StartedAt, &attempt.FinishedAt, &attempt.RunnerID, &attempt.FencingToken, &attempt.AttemptNumber, &attempt.ExitCode, &attempt.Logs, &attempt.Error, &attempt.OutputSnapshot, &attempt.EffectiveLimits)
 	if err == nil && (attempt.State != "succeeded" || len(attempt.OutputSnapshot) == 0 || jsonRawEqual(attempt.OutputSnapshot, json.RawMessage(`{}`))) {
 		attempt.OutputSnapshot = nil
 	}
@@ -207,11 +209,11 @@ func (s *Store) List(ctx context.Context, limit int, before *Cursor) ([]Attempt,
 	return out, rows.Err()
 }
 
-const selectAttempt = `SELECT id,image,runtime,script,timeout_seconds,state,created_at,started_at,finished_at,COALESCE(runner_id,''),fencing_token,attempt_number,exit_code,logs,error FROM execution_attempts`
+const selectAttempt = `SELECT id,image,runtime,script,timeout_seconds,state,created_at,started_at,finished_at,COALESCE(runner_id,''),fencing_token,attempt_number,exit_code,logs,error,effective_limits FROM execution_attempts`
 
 func scanAttempt(row pgx.Row) (Attempt, error) {
 	var a Attempt
-	err := row.Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error)
+	err := row.Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.EffectiveLimits)
 	return a, err
 }
 
@@ -332,6 +334,11 @@ func (s *Store) ClaimSecure(ctx context.Context, runner string, lease time.Durat
 		}
 	}
 	var a Attempt
+	limits := resource.DefaultTaskLimits()
+	limitsJSON, err := json.Marshal(limits)
+	if err != nil {
+		return Attempt{}, err
+	}
 	err = tx.QueryRow(ctx, `WITH candidate AS (
 		SELECT id FROM execution_attempts
 		WHERE state='queued'
@@ -341,18 +348,18 @@ func (s *Store) ClaimSecure(ctx context.Context, runner string, lease time.Durat
 	), claimed AS (
 		UPDATE execution_attempts AS e SET state='running',runner_id=$1,
 			lease_until=clock_timestamp()+$2::interval,fencing_token=fencing_token+1,
-			attempt_number=attempt_number+1,started_at=COALESCE(started_at,clock_timestamp()),
+			attempt_number=attempt_number+1,started_at=COALESCE(started_at,clock_timestamp()),effective_limits=$5::jsonb,
 			runtime=COALESCE((SELECT sv.runtime FROM workflow_task_runs task_run JOIN script_versions sv ON sv.id=task_run.script_version_id WHERE task_run.id=e.workflow_task_run_id),e.runtime)
 		FROM candidate c WHERE e.id=c.id
 		RETURNING e.*
 	)
 	SELECT c.id,COALESCE(sv.image,c.image),c.runtime,COALESCE(sv.source,c.script),COALESCE(wtr.timeout_seconds,c.timeout_seconds),
 		c.state,c.created_at,c.started_at,c.finished_at,c.runner_id,c.fencing_token,c.attempt_number,c.exit_code,c.logs,c.error,
-		COALESCE(wtr.id,'00000000-0000-0000-0000-000000000000'::uuid),COALESCE(wtr.input_snapshot,c.input_snapshot),COALESCE(sv.outputs,c.output_schema)
+		COALESCE(wtr.id,'00000000-0000-0000-0000-000000000000'::uuid),COALESCE(wtr.input_snapshot,c.input_snapshot),COALESCE(sv.outputs,c.output_schema),c.effective_limits
 	FROM claimed c
 	LEFT JOIN workflow_task_runs wtr ON wtr.id=c.workflow_task_run_id
-		LEFT JOIN script_versions sv ON sv.id=wtr.script_version_id`, runner, lease.String(), maxConcurrent, allowSecretDelivery).
-		Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.WorkflowTaskRunID, &a.InputSnapshot, &a.OutputSchema)
+		LEFT JOIN script_versions sv ON sv.id=wtr.script_version_id`, runner, lease.String(), maxConcurrent, allowSecretDelivery, limitsJSON).
+		Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.WorkflowTaskRunID, &a.InputSnapshot, &a.OutputSchema, &a.EffectiveLimits)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			var hasQueuedSecretWork bool

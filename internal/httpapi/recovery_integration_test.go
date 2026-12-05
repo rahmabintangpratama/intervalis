@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/intervalis/intervalis/internal/auth"
 	"github.com/intervalis/intervalis/internal/config"
+	"github.com/intervalis/intervalis/internal/resource"
 	"github.com/intervalis/intervalis/internal/store"
 	"github.com/intervalis/intervalis/internal/workflow"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -110,6 +111,18 @@ func TestWorkflowRecoveryRoutesPostgres(t *testing.T) {
 	failedAttempt, err := st.Claim(workspaceCtx, "recovery-api-runner", time.Minute)
 	if err != nil {
 		t.Fatal(err)
+	}
+	limitsResponse := request(http.MethodGet, fmt.Sprintf("/api/v1/workflow-runs/%s", failedRun.ID), "")
+	if limitsResponse.Code != http.StatusOK {
+		t.Fatalf("workflow detail did not load claimed limits: %d %s", limitsResponse.Code, limitsResponse.Body.String())
+	}
+	var limitsBody struct {
+		Tasks []struct {
+			EffectiveLimits *resource.TaskLimits `json:"effective_limits"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(limitsResponse.Body.Bytes(), &limitsBody); err != nil || len(limitsBody.Tasks) != 1 || limitsBody.Tasks[0].EffectiveLimits == nil || *limitsBody.Tasks[0].EffectiveLimits != resource.DefaultTaskLimits() {
+		t.Fatalf("workspace-scoped workflow detail omitted attempt limits: %#v err=%v body=%s", limitsBody, err, limitsResponse.Body.String())
 	}
 	if err := st.Complete(workspaceCtx, failedAttempt.ID, failedAttempt.RunnerID, failedAttempt.FencingToken, "failed", recoveryIntPointer(1), "failed", "synthetic failure", 64*1024); err != nil {
 		t.Fatal(err)

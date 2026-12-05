@@ -638,6 +638,7 @@
             <div><span class="eyebrow">Runtime image</span><span class="mono value-line">{selectedRun.image ?? 'Not recorded'}</span></div>
             <div><span class="eyebrow">Duration</span><span class="value-line">{elapsed(selectedRun.started_at, runEnd(selectedRun))}</span></div>
             <div><span class="eyebrow">Exit code</span><span class="mono value-line">{selectedRun.exit_code == null ? 'Not recorded' : selectedRun.exit_code}</span></div>
+            <div><span class="eyebrow">Effective task limits</span><span class="value-line">{#if selectedRun.effective_limits}{resourceBytes(selectedRun.effective_limits.memory_bytes)} memory · {selectedRun.effective_limits.cpu_cores.toFixed(2)} CPU · {selectedRun.effective_limits.pid_limit} PIDs · {resourceBytes(selectedRun.effective_limits.tmpfs_bytes)} tmpfs{:else}Not recorded{/if}</span></div>
           </section>
           {#if selectedRun.error}<section class="detail-error"><h2>Execution error</h2><pre>{selectedRun.error}</pre></section>{/if}
           {#if selectedRun.state === 'succeeded' && selectedRun.output !== undefined && selectedRun.output !== null}<section class="detail-error output-panel"><h2>Structured output</h2><pre>{typeof selectedRun.output === 'string' ? selectedRun.output : JSON.stringify(selectedRun.output, null, 2)}</pre></section>{/if}

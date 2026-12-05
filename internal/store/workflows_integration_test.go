@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/resource"
 	"github.com/intervalis/intervalis/internal/workflow"
 )
 
@@ -373,8 +374,14 @@ func TestWorkflowExecutionAdvancesAtomicallyPostgres(t *testing.T) {
 		if task.ID == first.WorkflowTaskRunID && (task.ExecutionAttemptID == nil || *task.ExecutionAttemptID != first.ID) {
 			t.Fatalf("first task returned the wrong execution attempt: %#v", task.ExecutionAttemptID)
 		}
+		if task.ID == first.WorkflowTaskRunID && (task.EffectiveLimits == nil || *task.EffectiveLimits != resource.DefaultTaskLimits()) {
+			t.Fatalf("first task returned incorrect attempt limits: %#v", task.EffectiveLimits)
+		}
 		if task.ID == second.WorkflowTaskRunID && (task.ExecutionAttemptID == nil || *task.ExecutionAttemptID != second.ID) {
 			t.Fatalf("second task returned the wrong execution attempt: %#v", task.ExecutionAttemptID)
+		}
+		if task.ID == second.WorkflowTaskRunID && (task.EffectiveLimits == nil || *task.EffectiveLimits != resource.DefaultTaskLimits()) {
+			t.Fatalf("second task returned incorrect attempt limits: %#v", task.EffectiveLimits)
 		}
 	}
 	if first.Script != "print('workflow')" || second.Script != "print('workflow')" || first.Image != image || second.Image != image {

@@ -524,6 +524,9 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 	name := fmt.Sprintf("intervalis-%s-%d", id, a.FencingToken)
 	// Remove containers from older owners only after this attempt was reclaimed.
 	entrypoint, wrapper, runtimeErr := runtimeWrapper(a.Runtime)
+	if runtimeErr == nil && (a.EffectiveLimits == nil || !a.EffectiveLimits.Validate()) {
+		runtimeErr = errors.New("claimed attempt has invalid or missing effective resource limits")
+	}
 	envelope, inputErr := marshalTaskEnvelopeWithSecrets(a.Script, a.InputSnapshot, secretValues)
 	defer clear(envelope)
 	output := &cappedBuffer{max: r.cfg.MaxLogBytes + 96*1024}
@@ -542,7 +545,10 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 		output.Write([]byte("invalid task input payload"))
 	} else {
 		containerMayExist = true
-		args := []string{"run", "--detach", "--pull=missing", "--log-driver=none", "--name", name, "--label", "intervalis.managed=true", "--label", "intervalis.attempt=" + id, "--label", fmt.Sprintf("intervalis.fencing=%d", a.FencingToken), "--label", "intervalis.runner=" + r.cfg.RunnerID, "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=64", "--memory=128m", "--memory-swap=128m", "--cpus=0.10", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_SECRETS_FILE=" + taskSecretsFilePath, "--env", "INTERVALIS_TASK_LOG_LIMIT=" + strconv.Itoa(r.cfg.MaxLogBytes), "--env", "INTERVALIS_ARTIFACT_DIR=" + taskArtifactDirPath, "--entrypoint=" + entrypoint, a.Image}
+		limits := a.EffectiveLimits
+		memoryBytes := strconv.FormatInt(limits.MemoryBytes, 10)
+		tmpfsBytes := strconv.FormatInt(limits.TmpfsBytes, 10)
+		args := []string{"run", "--detach", "--pull=missing", "--log-driver=none", "--name", name, "--label", "intervalis.managed=true", "--label", "intervalis.attempt=" + id, "--label", fmt.Sprintf("intervalis.fencing=%d", a.FencingToken), "--label", "intervalis.runner=" + r.cfg.RunnerID, "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=" + strconv.Itoa(limits.PIDLimit), "--memory=" + memoryBytes, "--memory-swap=" + memoryBytes, "--cpus=" + strconv.FormatFloat(limits.CPUCores, 'f', 2, 64), "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=" + tmpfsBytes, "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_SECRETS_FILE=" + taskSecretsFilePath, "--env", "INTERVALIS_TASK_LOG_LIMIT=" + strconv.Itoa(r.cfg.MaxLogBytes), "--env", "INTERVALIS_ARTIFACT_DIR=" + taskArtifactDirPath, "--entrypoint=" + entrypoint, a.Image}
 		args = append(args, idleArgs...)
 		startOutput, startErr := exec.CommandContext(taskCtx, "docker", args...).CombinedOutput()
 		if startErr != nil {
