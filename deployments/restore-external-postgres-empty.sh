@@ -2,14 +2,14 @@
 set -eu
 
 usage() {
-  echo "Usage: DATABASE_URL=... $0 --into-empty-stack BACKUP_BUNDLE_DIRECTORY" >&2
+  echo "Usage: DATABASE_URL=... $0 --into-empty-stack|--recover-interrupted BACKUP_BUNDLE_DIRECTORY" >&2
   echo "Restore an external-PostgreSQL backup only into an empty database and artifact volume." >&2
 }
 
 fail() { echo "restore-external-postgres-empty: $*" >&2; exit 1; }
 script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 
-[ "$#" -eq 2 ] && [ "$1" = "--into-empty-stack" ] || { usage; exit 2; }
+[ "$#" -eq 2 ] && { [ "$1" = "--into-empty-stack" ] || [ "$1" = "--recover-interrupted" ]; } || { usage; exit 2; }
 [ -n "${DATABASE_URL:-}" ] || fail "DATABASE_URL must be provided through the environment"
 command -v docker >/dev/null 2>&1 || fail "docker is required"
 command -v python3 >/dev/null 2>&1 || fail "python3 is required to protect database connection parameters"
@@ -41,6 +41,7 @@ case "$format" in
   *) fail "unsupported backup format" ;;
 esac
 (cd "$bundle" && sha256sum --status -c SHA256SUMS) || fail "backup checksum verification failed"
+bundle_fingerprint=$(cd "$bundle" && sha256sum SHA256SUMS | awk '{print $1}')
 
 core_id=$(docker compose ps -aq core 2>/dev/null || true)
 [ -n "$core_id" ] || fail "create the target Core container before restoring"
@@ -67,38 +68,33 @@ expected_key=$(cat "$bundle/core-secret-key")
 
 artifact_volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/intervalis/artifacts"}}{{.Name}}{{end}}{{end}}' "$core_id")
 [ -n "$artifact_volume" ] || fail "target Core has no persistent artifact volume"
+if [ "${INTERVALIS_RESTORE_LOCKED:-}" != 1 ]; then
+  export INTERVALIS_RESTORE_LOCKED=1
+  exec python3 "$script_dir/restore-volume-lock.py" "$artifact_volume" "$script_dir/restore-external-postgres-empty.sh" "$@"
+fi
 core_image=$(docker inspect --format '{{.Config.Image}}' "$core_id")
 core_uid=$(docker run --rm --network none --entrypoint id "$core_image" -u intervalis 2>/dev/null) || fail "could not resolve the intervalis UID from the target Core image"
 core_gid=$(docker run --rm --network none --entrypoint id "$core_image" -g intervalis 2>/dev/null) || fail "could not resolve the intervalis GID from the target Core image"
 case "$core_uid:$core_gid" in *[!0-9:]*) fail "target Core identity is not numeric" ;; esac
-docker run --rm --network none --entrypoint sh \
-  --mount "type=volume,source=$artifact_volume,target=/data,readonly" \
-  "$core_image" -eu -c '[ -z "$(find /data -mindepth 1 -print -quit)" ]' \
-  || fail "target artifact volume is not empty"
+if [ "$1" = "--into-empty-stack" ]; then
+  docker run --rm --network none --entrypoint sh \
+    --user 0:0 \
+    --mount "type=volume,source=$artifact_volume,target=/data,readonly" \
+    "$core_image" -eu -c '[ -z "$(find /data -mindepth 1 -print -quit)" ]' \
+    || fail "target artifact volume is not empty; matching interrupted restores require --recover-interrupted"
+fi
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/intervalis-external-restore.XXXXXX") || fail "could not create private restore staging directory"
 umask 077
 chmod 700 "$stage"
 rollback_artifacts=false
-database_restored=false
+database_restore_started=false
 cleanup() {
   result=$?
   trap - EXIT HUP INT TERM
-  if [ "$rollback_artifacts" = true ] && [ "$database_restored" = false ]; then
-    docker run --rm --network none --entrypoint sh \
-      --mount "type=volume,source=$artifact_volume,target=/data" \
-      --mount "type=bind,source=$stage/artifacts,target=/source,readonly" \
-      "$core_image" -eu -c '
-        for source in /source/*; do
-          [ -f "$source" ] || continue
-          name=${source##*/}
-          target="/data/$name"
-          [ -f "$target" ] || continue
-          source_hash=$(sha256sum "$source"); source_hash=${source_hash%% *}
-          target_hash=$(sha256sum "$target"); target_hash=${target_hash%% *}
-          if [ "$source_hash" = "$target_hash" ]; then rm -f "$target"; fi
-        done
-      ' >/dev/null 2>&1 || echo "restore-external-postgres-empty: artifact rollback could not be confirmed; keep Core stopped and discard this target" >&2
+  if [ "$rollback_artifacts" = true ] && [ "$database_restore_started" = false ]; then
+    "$script_dir/restore-volume-state.sh" "$core_image" "$artifact_volume" rollback "$bundle_fingerprint" "$stage/artifacts" >/dev/null 2>&1 \
+      || echo "restore-external-postgres-empty: artifact rollback could not be confirmed; keep Core stopped and discard this target" >&2
   fi
   rm -rf "$stage"
   exit "$result"
@@ -206,16 +202,47 @@ python3 "$script_dir/restore_artifacts.py" extract "$bundle/artifacts.tar.gz" "$
 
 table_count=$(psql -X -v ON_ERROR_STOP=1 -At < "$(dirname "$0")/restore-empty-target.sql") || fail "could not verify target database emptiness"
 case "$table_count" in ''|*[!0-9]*) fail "could not verify target database emptiness" ;; esac
-[ "$table_count" -eq 0 ] || fail "target PostgreSQL database is not empty; restore only into a newly initialized database"
+if [ "$1" = "--into-empty-stack" ]; then
+  [ "$table_count" -eq 0 ] || fail "target PostgreSQL database is not empty; restore only into a newly initialized database"
+else
+  if [ "$table_count" -eq 0 ]; then
+    "$script_dir/restore-volume-state.sh" "$core_image" "$artifact_volume" recover-empty "$bundle_fingerprint" "$stage/artifacts"
+    echo "Removed only matching staged artifacts and the interrupted restore marker. The empty target is ready for a new restore."
+    exit 0
+  fi
+  psql -X -AtF ' ' -c 'SELECT id::text,sha256,size_bytes FROM execution_artifacts ORDER BY id' > "$stage/expected-artifacts" 2>/dev/null || fail "could not inspect interrupted restore metadata"
+  LC_ALL=C sort "$stage/expected-artifacts" -o "$stage/expected-artifacts"
+  docker run --rm --network none --entrypoint sh \
+    --mount "type=volume,source=$artifact_volume,target=/data,readonly" \
+    "$core_image" -eu -c '
+      for path in /data/* /data/.[!.]* /data/..?*; do
+        [ -e "$path" ] || continue
+        [ "$path" = /data/.intervalis-restore-state ] && continue
+        [ -f "$path" ] && [ ! -L "$path" ] || exit 40
+        name=${path##*/}; hash=$(sha256sum "$path"); hash=${hash%% *}
+        size=$(wc -c < "$path"); set -- $size; size=$1
+        printf "%s %s %s\n" "$name" "$hash" "$size"
+      done
+    ' > "$stage/actual-artifacts" || fail "could not inspect interrupted restore files"
+  LC_ALL=C sort "$stage/actual-artifacts" -o "$stage/actual-artifacts"
+  cmp -s "$stage/expected-artifacts" "$stage/actual-artifacts" || fail "database and artifacts do not exactly match; preserve this target and discard it"
+  "$script_dir/restore-volume-state.sh" "$core_image" "$artifact_volume" finalize "$bundle_fingerprint"
+  echo "The database and artifact files match the interrupted bundle; restore finalization is complete."
+  exit 0
+fi
 target_server_version=$(psql -X -At -c 'SHOW server_version_num' 2>/dev/null) || fail "could not determine target PostgreSQL server version"
 case "$target_server_version" in ''|*[!0-9]*) fail "target PostgreSQL returned an invalid server version" ;; esac
 target_server_major=$((target_server_version / 10000))
 [ "$target_server_major" -ge "$source_server_major" ] || fail "target PostgreSQL major version is older than the backup source"
 
+# Atomically claim the pristine artifact volume before its first write.
+"$script_dir/restore-volume-state.sh" "$core_image" "$artifact_volume" begin "$bundle_fingerprint"
+
 # Copy artifacts first. If the transactional database restore fails, the exit
 # handler removes only files matching the validated staged bundle.
 rollback_artifacts=true
 docker run --rm --network none --entrypoint sh \
+  --user 0:0 \
   --mount "type=volume,source=$artifact_volume,target=/data" \
   --mount "type=bind,source=$stage/artifacts,target=/source,readonly" \
   "$core_image" -eu -c "chown $core_uid:$core_gid /data; chmod 0700 /data; for path in /source/*; do [ -f \"\$path\" ] || continue; name=\${path##*/}; cp \"\$path\" \"/data/\$name\"; chown $core_uid:$core_gid \"/data/\$name\"; chmod 0600 \"/data/\$name\"; done" \
@@ -223,16 +250,18 @@ docker run --rm --network none --entrypoint sh \
 
 # pg_restore runs as one transaction and creates objects owned by the supplied
 # database role. It does not drop, recreate, or overwrite any target database.
-pg_restore --exit-on-error --single-transaction --no-owner --no-acl --dbname='service=intervalis-restore' "$bundle/database.dump" || fail "database restore failed; the PostgreSQL transaction was rolled back"
-database_restored=true
+database_restore_started=true
+pg_restore --exit-on-error --single-transaction --no-owner --no-acl --dbname='service=intervalis-restore' "$bundle/database.dump" || fail "database restore failed; inspect the empty target with --recover-interrupted before retrying"
 
 psql -X -AtF ' ' -c 'SELECT id::text,sha256,size_bytes FROM execution_artifacts ORDER BY id' > "$stage/expected-artifacts" 2>/dev/null || fail "could not read restored artifact metadata"
 LC_ALL=C sort "$stage/expected-artifacts" -o "$stage/expected-artifacts"
 docker run --rm --network none --entrypoint sh \
   --mount "type=volume,source=$artifact_volume,target=/data,readonly" \
   "$core_image" -eu -c '
-    for path in /data/*; do
-      [ -f "$path" ] || continue
+    for path in /data/* /data/.[!.]* /data/..?*; do
+      [ -e "$path" ] || continue
+      [ "$path" = /data/.intervalis-restore-state ] && continue
+      [ -f "$path" ] && [ ! -L "$path" ] || exit 40
       name=${path##*/}
       hash=$(sha256sum "$path"); hash=${hash%% *}
       size=$(wc -c < "$path"); set -- $size; size=$1
@@ -241,6 +270,7 @@ docker run --rm --network none --entrypoint sh \
   ' > "$stage/actual-artifacts" || fail "could not verify restored artifact files"
 LC_ALL=C sort "$stage/actual-artifacts" -o "$stage/actual-artifacts"
 cmp -s "$stage/expected-artifacts" "$stage/actual-artifacts" || fail "restored artifact files do not match PostgreSQL metadata; leave Core stopped and discard this new target"
+"$script_dir/restore-volume-state.sh" "$core_image" "$artifact_volume" finalize "$bundle_fingerprint"
 rollback_artifacts=false
 
 rm -f "$stage/pg_service.conf" "$stage/pgpass"

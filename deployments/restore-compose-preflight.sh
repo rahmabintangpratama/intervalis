@@ -46,4 +46,4 @@ python3 "$script_dir/restore_artifacts.py" validate "$bundle/artifacts.tar.gz" \
 echo "Backup preflight passed: checksums, PostgreSQL archive, and artifact member names/types are valid."
 echo "Artifact limits were enforced by the shared streaming validator; see the accepted archive summary above."
 echo "No database, volume, service, or key was modified."
-echo "Preflight does not apply the restore. Use restore-compose-empty.sh only against a newly initialized empty Compose stack."
+echo "Preflight does not apply the restore. Use --into-empty-stack on a new empty stack, or --recover-interrupted only with a matching restore marker."
