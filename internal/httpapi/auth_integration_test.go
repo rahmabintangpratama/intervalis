@@ -1,0 +1,212 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/auth"
+	"github.com/intervalis/intervalis/internal/config"
+	"github.com/intervalis/intervalis/internal/store"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
+	databaseURL := os.Getenv("INTERVALIS_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("set INTERVALIS_TEST_DATABASE_URL to a disposable PostgreSQL database")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rootConfig, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPool, err := pgxpool.NewWithConfig(ctx, rootConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootPool.Close()
+	schema := "auth_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := rootPool.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = rootPool.Exec(context.Background(), `DROP SCHEMA `+schema+` CASCADE`) }()
+	schemaConfig := rootConfig.Copy()
+	schemaConfig.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, schemaConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	st := &store.Store{Pool: pool, MaxConcurrentTasks: 1}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Store: st, Config: config.Config{
+		AllowedOrigins:      []string{"https://intervalis.example"},
+		SessionCookieSecure: true,
+		SetupToken:          "one-time-install-secret",
+		AllowedImages:       []string{"python@sha256:" + strings.Repeat("a", 64)},
+	}}
+	handler := srv.Handler()
+	origin := "https://intervalis.example"
+	request := func(method, path, body string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if method != http.MethodGet {
+			req.Header.Set("Origin", origin)
+		}
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+			if cookie.Name == csrfCookieName && method != http.MethodGet {
+				req.Header.Set(csrfHeaderName, cookie.Value)
+			}
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+	status := request(http.MethodGet, "/api/v1/auth/status", "")
+	if status.Code != http.StatusOK || !strings.Contains(status.Body.String(), `"setup_required":true`) {
+		t.Fatalf("unexpected initial auth status: %d %s", status.Code, status.Body.String())
+	}
+	wrongSetupToken := request(http.MethodPost, "/api/v1/auth/setup", `{"email":"admin@example.com","password":"correct horse battery staple","setup_token":"incorrect"}`)
+	if wrongSetupToken.Code != http.StatusForbidden {
+		t.Fatalf("incorrect setup token returned %d, expected 403", wrongSetupToken.Code)
+	}
+	setup := request(http.MethodPost, "/api/v1/auth/setup", `{"email":"Admin@Example.com","password":"correct horse battery staple","setup_token":"one-time-install-secret"}`)
+	if setup.Code != http.StatusCreated {
+		t.Fatalf("admin setup failed: %d %s", setup.Code, setup.Body.String())
+	}
+	if strings.Contains(setup.Body.String(), "one-time-install-secret") || setup.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("setup response exposed its bootstrap credential or was cacheable")
+	}
+	var userPayload struct {
+		User store.AuthUser `json:"user"`
+	}
+	if err := json.Unmarshal(setup.Body.Bytes(), &userPayload); err != nil || userPayload.User.Role != "admin" || userPayload.User.Email != "admin@example.com" {
+		t.Fatalf("unexpected administrator response: %#v, err=%v", userPayload, err)
+	}
+	cookies := setup.Result().Cookies()
+	if len(cookies) != 2 {
+		t.Fatalf("setup set %d cookies, expected session and CSRF", len(cookies))
+	}
+	var session, csrf *http.Cookie
+	for _, cookie := range cookies {
+		switch cookie.Name {
+		case sessionCookieName:
+			session = cookie
+		case csrfCookieName:
+			csrf = cookie
+		}
+		if !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/" {
+			t.Errorf("cookie %s lacks required security attributes: %#v", cookie.Name, cookie)
+		}
+	}
+	if session == nil || !session.HttpOnly || csrf == nil || csrf.HttpOnly {
+		t.Fatal("session must be HttpOnly and CSRF cookie must be readable by same-origin UI")
+	}
+	if delta := time.Until(session.Expires); delta < 11*time.Hour || delta > 12*time.Hour {
+		t.Fatalf("session lifetime is outside expected 12-hour window: %s", delta)
+	}
+	secondSetup := request(http.MethodPost, "/api/v1/auth/setup", `{"email":"other@example.com","password":"another valid password"}`)
+	if secondSetup.Code != http.StatusConflict {
+		t.Fatalf("second admin setup returned %d, expected 409", secondSetup.Code)
+	}
+	me := request(http.MethodGet, "/api/v1/auth/me", "", session)
+	if me.Code != http.StatusOK || !strings.Contains(me.Body.String(), `"role":"admin"`) {
+		t.Fatalf("authenticated profile failed: %d %s", me.Code, me.Body.String())
+	}
+	legacy := httptest.NewRequest(http.MethodGet, "/api/v1/runtime-images", nil)
+	legacy.Header.Set("Authorization", "Bearer legacy-api-token")
+	legacyResponse := httptest.NewRecorder()
+	handler.ServeHTTP(legacyResponse, legacy)
+	if legacyResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("legacy bearer token bypassed session auth: %d", legacyResponse.Code)
+	}
+	csrfMissing := request(http.MethodPost, "/api/v1/runs", `{"image":"python@sha256:`+strings.Repeat("a", 64)+`","script":"print(1)"}`, session)
+	if csrfMissing.Code != http.StatusForbidden {
+		t.Fatalf("write without CSRF token returned %d, expected 403", csrfMissing.Code)
+	}
+	csrfHeaderRequest := httptest.NewRequest(http.MethodPost, "/api/v1/runs", strings.NewReader(`{"image":"python@sha256:`+strings.Repeat("a", 64)+`","script":"print(1)"}`))
+	csrfHeaderRequest.Header.Set("Content-Type", "application/json")
+	csrfHeaderRequest.Header.Set("Origin", origin)
+	csrfHeaderRequest.Header.Set(csrfHeaderName, csrf.Value)
+	csrfHeaderRequest.AddCookie(session)
+	csrfHeaderRequest.AddCookie(csrf)
+	csrfHeaderResponse := httptest.NewRecorder()
+	handler.ServeHTTP(csrfHeaderResponse, csrfHeaderRequest)
+	if csrfHeaderResponse.Code != http.StatusAccepted {
+		t.Fatalf("valid CSRF-protected write failed: %d %s", csrfHeaderResponse.Code, csrfHeaderResponse.Body.String())
+	}
+	var run struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(csrfHeaderResponse.Body.Bytes(), &run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Pool.Exec(ctx, `DELETE FROM execution_attempts WHERE id=$1`, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	wrongOrigin := httptest.NewRequest(http.MethodPost, "/api/v1/runs", strings.NewReader(`{}`))
+	wrongOrigin.Header.Set("Origin", "https://attacker.invalid")
+	wrongOrigin.Header.Set(csrfHeaderName, csrf.Value)
+	wrongOrigin.AddCookie(session)
+	wrongOrigin.AddCookie(csrf)
+	wrongOriginResponse := httptest.NewRecorder()
+	handler.ServeHTTP(wrongOriginResponse, wrongOrigin)
+	if wrongOriginResponse.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin mutation returned %d, expected 403", wrongOriginResponse.Code)
+	}
+	logout := request(http.MethodPost, "/api/v1/auth/logout", "{}", session, csrf)
+	logout.Header().Set(csrfHeaderName, csrf.Value)
+	if logout.Code != http.StatusNoContent {
+		t.Fatalf("logout failed: %d %s", logout.Code, logout.Body.String())
+	}
+	meAfterLogout := request(http.MethodGet, "/api/v1/auth/me", "", session)
+	if meAfterLogout.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked session remains valid: %d", meAfterLogout.Code)
+	}
+	login := request(http.MethodPost, "/api/v1/auth/login", `{"email":"admin@example.com","password":"correct horse battery staple"}`)
+	if login.Code != http.StatusOK || len(login.Result().Cookies()) != 2 {
+		t.Fatalf("valid login failed: %d %s", login.Code, login.Body.String())
+	}
+	badLogin := request(http.MethodPost, "/api/v1/auth/login", `{"email":"admin@example.com","password":"wrong password"}`)
+	if badLogin.Code != http.StatusUnauthorized || strings.Contains(badLogin.Body.String(), "wrong") {
+		t.Fatalf("invalid login response disclosed credentials or had wrong status: %d %s", badLogin.Code, badLogin.Body.String())
+	}
+	badOrigin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"email":"admin@example.com","password":"correct horse battery staple"}`))
+	badOrigin.Header.Set("Content-Type", "application/json")
+	badOrigin.Header.Set("Origin", "https://attacker.invalid")
+	badOriginResponse := httptest.NewRecorder()
+	handler.ServeHTTP(badOriginResponse, badOrigin)
+	if badOriginResponse.Code != http.StatusForbidden {
+		t.Fatalf("login CSRF origin check returned %d, expected 403", badOriginResponse.Code)
+	}
+	loginCookies := login.Result().Cookies()
+	var loginSession *http.Cookie
+	for _, cookie := range loginCookies {
+		if cookie.Name == sessionCookieName {
+			loginSession = cookie
+		}
+	}
+	if loginSession == nil {
+		t.Fatal("login response did not issue a session cookie")
+	}
+	if _, err := st.Pool.Exec(ctx, `UPDATE intervalis_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE token_hash=$1`, auth.HashToken(loginSession.Value)); err != nil {
+		t.Fatal(err)
+	}
+	expired := request(http.MethodGet, "/api/v1/auth/me", "", loginSession)
+	if expired.Code != http.StatusUnauthorized {
+		t.Fatalf("expired session remained valid: %d", expired.Code)
+	}
+}

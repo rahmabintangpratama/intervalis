@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS workflow_task_runs (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     workflow_run_id uuid NOT NULL REFERENCES workflow_runs(id) ON DELETE RESTRICT,
     task_key text NOT NULL CHECK (length(btrim(task_key)) BETWEEN 1 AND 120),
+    task_name text NOT NULL DEFAULT '',
     script_version_id uuid NOT NULL REFERENCES script_versions(id) ON DELETE RESTRICT,
     depends_on text[] NOT NULL DEFAULT '{}',
     input_snapshot jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(input_snapshot) = 'object'),

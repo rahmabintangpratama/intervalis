@@ -494,6 +494,9 @@ func validateScriptInput(v ScriptInput, includeMetadata bool) error {
 	if strings.TrimSpace(v.Runtime) == "" || len(strings.TrimSpace(v.Runtime)) > 80 {
 		return errors.New("runtime must be between 1 and 80 characters")
 	}
+	if v.Runtime != "python" && v.Runtime != "node" {
+		return errors.New("runtime must be python or node")
+	}
 	if strings.TrimSpace(v.Image) == "" || len(strings.TrimSpace(v.Image)) > 512 {
 		return errors.New("image must be between 1 and 512 characters")
 	}

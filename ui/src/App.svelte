@@ -1,15 +1,22 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ApiError, IntervalisApi, type RunRecord } from './lib/api';
+  import { ApiError, IntervalisApi, type RunRecord, type SessionUser } from './lib/api';
   import { elapsed, logText, stateLabel, timeLabel } from './lib/format';
   import Definitions from './Definitions.svelte';
   import Schedules from './Schedules.svelte';
 
   const api = new IntervalisApi();
   let path = window.location.pathname.replace(/\/$/, '') || '/runs';
-  let token = '';
+  type AuthState = 'checking' | 'setup' | 'login' | 'authenticated' | 'error';
+  let authState: AuthState = 'checking';
+  let identity: SessionUser | null = null;
   let authRevision = 0;
-  let tokenDraft = '';
+  let authEmail = '';
+  let setupToken = '';
+  let authPassword = '';
+  let authPasswordConfirm = '';
+  let authError = '';
+  let authSaving = false;
   let isDark = false;
   let runs: RunRecord[] = [];
   let nextRunCursor: string | null = null;
@@ -23,11 +30,8 @@
   let detailError = '';
   let saving = false;
   let createError = '';
-  let showTokenDialog = false;
   let mobileMenuOpen = false;
   let copied = '';
-  let tokenInput: HTMLInputElement;
-  let focusBeforeDialog: HTMLElement | null = null;
   let script = 'print("Intervalis task started")\n';
   let image = '';
   let timeoutSeconds = 300;
@@ -36,20 +40,15 @@
 
   $: runId = path.startsWith('/runs/') && path !== '/runs/new' ? decodeURIComponent(path.slice(6)) : '';
   $: activeView = path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
-  $: title = path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
-  $: if (showTokenDialog && tokenInput) {
-    const input = tokenInput;
-    requestAnimationFrame(() => input.focus());
-  }
-
+  $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
   onMount(() => {
     isDark = localStorage.getItem('intervalis-theme') === 'dark';
     applyTheme();
-    const onPopState = () => { path = window.location.pathname.replace(/\/$/, '') || '/runs'; void loadCurrentRoute(); };
+    const onPopState = () => { path = window.location.pathname.replace(/\/$/, '') || '/runs'; if (authState === 'authenticated') void loadCurrentRoute(); };
     window.addEventListener('popstate', onPopState);
     void refreshHealth();
     healthTimer = setInterval(() => void refreshHealth(), 15000);
-    void loadCurrentRoute();
+    void initializeAuth();
     return () => {
       window.removeEventListener('popstate', onPopState);
       if (refreshTimer) clearInterval(refreshTimer);
@@ -60,6 +59,33 @@
   async function refreshHealth() {
     try { await api.checkHealth(); coreReachable = true; }
     catch { coreReachable = false; }
+  }
+
+  async function initializeAuth() {
+    authState = 'checking';
+    authError = '';
+    try {
+      const status = await api.getAuthStatus();
+      if (status.setup_required) {
+        authState = 'setup';
+        return;
+      }
+      try {
+        identity = await api.getCurrentUser();
+        authState = 'authenticated';
+        authRevision += 1;
+        await refreshRuntimeImages();
+        await loadCurrentRoute();
+      } catch (value) {
+        if (value instanceof ApiError && value.status === 401) {
+          identity = null;
+          authState = 'login';
+        } else throw value;
+      }
+    } catch (value) {
+      authState = 'error';
+      authError = errorMessage(value);
+    }
   }
 
   async function loadCurrentRoute() {
@@ -79,27 +105,11 @@
   }
 
   function toggleTheme() { isDark = !isDark; applyTheme(); }
-  function openTokenDialog() {
-    focusBeforeDialog = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    tokenDraft = '';
-    showTokenDialog = true;
-  }
-  function closeTokenDialog() {
-    showTokenDialog = false;
-    requestAnimationFrame(() => focusBeforeDialog?.focus());
-  }
-
-  function handleKeydown(event: KeyboardEvent) {
-    if (!showTokenDialog) return;
-    if (event.key === 'Escape') { closeTokenDialog(); return; }
-    if (event.key !== 'Tab') return;
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
-    const focusable = dialog ? Array.from(dialog.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), a[href]')) : [];
-    if (!focusable.length) return;
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  function expireSession() {
+    identity = null;
+    authState = 'login';
+    authError = 'Your session has expired. Sign in to continue.';
+    authRevision += 1;
   }
 
   function navigate(next: string) {
@@ -130,7 +140,7 @@
     }
     catch (error) {
       listError = errorMessage(error);
-      if (error instanceof ApiError && error.status === 401) openTokenDialog();
+      if (error instanceof ApiError && error.status === 401) expireSession();
     } finally { loading = false; }
   }
 
@@ -178,7 +188,7 @@
       }
     } catch (error) {
       detailError = errorMessage(error);
-      if (error instanceof ApiError && error.status === 401) openTokenDialog();
+      if (error instanceof ApiError && error.status === 401) expireSession();
     }
   }
 
@@ -200,28 +210,54 @@
       navigate('/runs/' + encodeURIComponent(result.id));
     } catch (error) {
       createError = errorMessage(error);
-      if (error instanceof ApiError && error.status === 401) openTokenDialog();
+      if (error instanceof ApiError && error.status === 401) expireSession();
     } finally { saving = false; }
   }
 
-  async function connect(event: SubmitEvent) {
+  async function submitAuth(event: SubmitEvent) {
     event.preventDefault();
-    api.setToken(tokenDraft);
-    token = tokenDraft.trim();
-    authRevision += 1;
-    tokenDraft = '';
-    closeTokenDialog();
-    await refreshRuntimeImages();
-    await loadCurrentRoute();
+    if (authSaving) return;
+    authSaving = true;
+    authError = '';
+    const settingUp = authState === 'setup';
+    if (settingUp && authPassword !== authPasswordConfirm) {
+      authError = 'Passwords do not match.';
+      authSaving = false;
+      return;
+    }
+    try {
+      if (settingUp) await api.setup(authEmail.trim(), authPassword, setupToken);
+      else await api.login(authEmail.trim(), authPassword);
+      identity = await api.getCurrentUser();
+      authState = 'authenticated';
+      authRevision += 1;
+      authPassword = '';
+      authPasswordConfirm = '';
+      setupToken = '';
+      await refreshRuntimeImages();
+      await loadCurrentRoute();
+    } catch (value) {
+      if (settingUp && value instanceof ApiError && value.status === 409) {
+        authState = 'login';
+        authError = 'An administrator has already been configured. Sign in to continue.';
+      } else authError = errorMessage(value);
+    } finally { authSaving = false; }
   }
 
-  function disconnect() {
-    api.setToken('');
-    token = '';
-    authRevision += 1;
-    runs = [];
-    selectedRun = null;
-    navigate('/runs');
+  async function signOut() {
+    try {
+      await api.logout();
+      identity = null;
+      authState = 'login';
+      authRevision += 1;
+      runs = [];
+      selectedRun = null;
+      path = '/runs';
+      history.replaceState({}, '', '/runs');
+      authError = '';
+    } catch (value) {
+      listError = 'Could not sign out: ' + errorMessage(value);
+    }
   }
 
   async function copyText(value: string, label: string) {
@@ -237,8 +273,36 @@
   <title>{title} | Intervalis</title>
   <meta name="theme-color" content={isDark ? '#141719' : '#f5f6f7'} />
 </svelte:head>
-<svelte:window onkeydown={handleKeydown} />
-
+{#if authState === 'checking'}
+  <main class="auth-page" id="main-content"><div class="auth-wait" role="status"><span class="spinner" aria-hidden="true"></span><span>Checking access…</span></div></main>
+{:else if authState === 'setup' || authState === 'login' || authState === 'error'}
+  <main class="auth-page" id="main-content">
+    <div class="auth-topline"><a class="brand" href="/runs" aria-label="Intervalis"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Intervalis</span></a><button class="theme-button" onclick={toggleTheme} aria-label={isDark ? 'Use light theme' : 'Use dark theme'}><span>{isDark ? 'Light theme' : 'Dark theme'}</span><span class="theme-symbol" aria-hidden="true"></span></button></div>
+    <section class="auth-panel" aria-labelledby="auth-title">
+      <p class="eyebrow">{authState === 'setup' ? 'Initial setup' : authState === 'error' ? 'Core connection' : 'Operator access'}</p>
+      <h1 id="auth-title">{authState === 'setup' ? 'Create the first administrator' : authState === 'error' ? 'Core is unavailable' : 'Sign in to Intervalis'}</h1>
+      <p class="auth-description">{authState === 'setup' ? 'Create the administrator account for this instance.' : authState === 'error' ? 'Check that Core is running, then try again.' : 'Use your administrator account to access this instance.'}</p>
+      {#if authState === 'error'}
+        <div class="auth-error" role="alert">{authError}</div>
+        <button class="button primary auth-submit" onclick={initializeAuth}>Retry connection</button>
+      {:else}
+        <form class="auth-form" onsubmit={submitAuth}>
+          <div class="field"><label for="auth-email">Email</label><input id="auth-email" class="text-input" type="email" bind:value={authEmail} autocomplete="username" maxlength="320" required /></div>
+          {#if authState === 'setup'}
+            <div class="field"><label for="setup-token">Setup token</label><input id="setup-token" class="text-input" type="password" bind:value={setupToken} autocomplete="off" required /><small>Enter the one-time token provided in this deployment's environment.</small></div>
+          {/if}
+          <div class="field"><label for="auth-password">Password</label><input id="auth-password" class="text-input" type="password" bind:value={authPassword} autocomplete={authState === 'setup' ? 'new-password' : 'current-password'} minlength={authState === 'setup' ? 12 : undefined} required /></div>
+          {#if authState === 'setup'}
+            <div class="field"><label for="auth-password-confirm">Confirm password</label><input id="auth-password-confirm" class="text-input" type="password" bind:value={authPasswordConfirm} autocomplete="new-password" minlength="12" required /><small>Use at least 12 characters.</small></div>
+          {/if}
+          {#if authError}<div class="auth-error" role="alert">{authError}</div>{/if}
+          <button class="button primary auth-submit" type="submit" disabled={authSaving}>{authSaving ? (authState === 'setup' ? 'Creating account…' : 'Signing in…') : authState === 'setup' ? 'Create administrator' : 'Sign in'}</button>
+        </form>
+      {/if}
+    </section>
+    <p class="auth-footer">Self-hosted instance · Session expires after 12 hours</p>
+  </main>
+{:else}
 <div class="app-shell">
   <aside class="sidebar" aria-label="Main navigation">
     <a class="brand" href="/runs" onclick={(event) => follow(event, '/runs')} aria-label="Intervalis runs">
@@ -258,8 +322,8 @@
       <a href="/schedules" class:active={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><span class="nav-indicator" aria-hidden="true"></span>Schedules</a>
     </nav>
     <div class="sidebar-bottom">
-      <div class="connection-state"><span class:connected={token.length > 0}></span><span>{token ? 'Operator token in memory' : 'Token required'}</span></div>
-      {#if token}<button class="text-button" onclick={disconnect}>Disconnect</button>{/if}
+      <div class="connection-state"><span class="connected"></span><span>{identity?.email}</span></div>
+      <button class="text-button" onclick={signOut}>Sign out</button>
       <button class="theme-button" onclick={toggleTheme}><span>{isDark ? 'Light theme' : 'Dark theme'}</span><span class="theme-symbol" aria-hidden="true"></span></button>
     </div>
   </aside>
@@ -269,7 +333,7 @@
       <div class="breadcrumbs"><span>Local instance</span><span aria-hidden="true">/</span><strong>{title}</strong></div>
       <div class="top-actions">
         <span class="system-health"><span class:connected={coreReachable === true}></span>{coreReachable === null ? 'Core status unknown' : coreReachable ? 'Core reachable' : 'Core unavailable'}</span>
-        <button class="button quiet compact" onclick={openTokenDialog}>{token ? 'Access token' : 'Connect'}</button>
+        <span class="session-email">{identity?.email}</span><button class="button quiet compact" onclick={signOut}>Sign out</button>
         <button class="icon-button theme-toggle" onclick={toggleTheme} aria-label={isDark ? 'Use light theme' : 'Use dark theme'}><span class="theme-symbol" aria-hidden="true"></span></button>
       </div>
       <button class="menu-toggle" aria-label="Open navigation" aria-expanded={mobileMenuOpen} onclick={() => mobileMenuOpen = !mobileMenuOpen}>Menu</button>
@@ -281,16 +345,16 @@
         <a href="/workflows" onclick={(event) => follow(event, '/workflows')}>Workflows</a>
         <a href="/scripts" onclick={(event) => follow(event, '/scripts')}>Scripts</a>
         <a href="/schedules" onclick={(event) => follow(event, '/schedules')}>Schedules</a>
-        <button onclick={() => { mobileMenuOpen = false; openTokenDialog(); }}>Connect to Core</button>
+        <button onclick={() => { mobileMenuOpen = false; void signOut(); }}>Sign out</button>
         <button onclick={toggleTheme}>{isDark ? 'Use light theme' : 'Use dark theme'}</button>
       </nav>
     {/if}
 
     <main id="main-content" class="page-content">
       {#if activeView === 'definitions'}
-        <Definitions {api} {path} {navigate} onConnect={openTokenDialog} {authRevision} />
+        <Definitions {api} {path} {navigate} onConnect={expireSession} {authRevision} />
       {:else if activeView === 'schedules'}
-        <Schedules {api} {path} {navigate} onConnect={openTokenDialog} {authRevision} />
+        <Schedules {api} {path} {navigate} onConnect={expireSession} {authRevision} />
       {:else if activeView === 'runs'}
         <div class="page-heading">
           <div><p class="eyebrow">Execution control</p><h1>Runs</h1><p class="page-description">Inspect submitted task executions and their current state.</p></div>
@@ -331,8 +395,8 @@
             </section>
             <section class="form-section runtime-section">
               <div class="section-title"><div><h2>Runtime</h2><p>Use a maintained OCI image. Pin a digest for reproducible execution.</p></div></div>
-              <label for="runtime-image">Approved container image</label><div class="select-wrap"><select id="runtime-image" class="text-input mono" bind:value={image} disabled={!token || allowedImages.length === 0} required>
-                {#if allowedImages.length === 0}<option value="">{token ? 'No approved images available' : 'Connect to load approved images'}</option>{/if}
+              <label for="runtime-image">Approved container image</label><div class="select-wrap"><select id="runtime-image" class="text-input mono" bind:value={image} disabled={authState !== 'authenticated' || allowedImages.length === 0} required>
+                {#if allowedImages.length === 0}<option value="">{authState === 'authenticated' ? 'No approved images available' : 'Sign in to load approved images'}</option>{/if}
                 {#each allowedImages as allowedImage}<option value={allowedImage}>{allowedImage}</option>{/each}
               </select></div>
               <p class="field-hint">Images are configured by the operator and pinned to verified digests.</p>
@@ -382,13 +446,4 @@
     <a href="/runs/new" class:current={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><span class="tab-symbol plus-symbol" aria-hidden="true"></span><span>New run</span></a>
   </nav>
 </div>
-
-{#if showTokenDialog}
-  <div class="modal-scrim" role="presentation">
-    <div class="token-dialog" role="dialog" aria-modal="true" aria-labelledby="token-title" aria-describedby="token-description">
-      <div class="dialog-heading"><div><p class="eyebrow">Operator access</p><h2 id="token-title">Connect to Core</h2></div><button class="button quiet compact" onclick={closeTokenDialog}>Close</button></div>
-      <p id="token-description">Enter the API token configured for this instance. It stays in memory for this tab and is sent only to the same-origin Core API.</p>
-      <form onsubmit={connect}><label for="api-token">Bearer token</label><input id="api-token" class="text-input" type="password" bind:this={tokenInput} bind:value={tokenDraft} autocomplete="off" required /><div class="dialog-actions"><button type="button" class="button quiet" onclick={closeTokenDialog}>Cancel</button><button type="submit" class="button primary">Connect</button></div></form>
-    </div>
-  </div>
 {/if}

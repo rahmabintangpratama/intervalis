@@ -24,6 +24,7 @@ var ErrNotOwned = errors.New("attempt ownership lost")
 type Attempt struct {
 	ID                uuid.UUID  `json:"id"`
 	Image             string     `json:"image"`
+	Runtime           string     `json:"runtime"`
 	Script            string     `json:"script"`
 	TimeoutSeconds    int        `json:"timeout_seconds"`
 	State             string     `json:"state"`
@@ -160,11 +161,11 @@ func (s *Store) List(ctx context.Context, limit int, before *Cursor) ([]Attempt,
 	return out, rows.Err()
 }
 
-const selectAttempt = `SELECT id,image,script,timeout_seconds,state,created_at,started_at,finished_at,COALESCE(runner_id,''),fencing_token,attempt_number,exit_code,logs,error FROM execution_attempts`
+const selectAttempt = `SELECT id,image,runtime,script,timeout_seconds,state,created_at,started_at,finished_at,COALESCE(runner_id,''),fencing_token,attempt_number,exit_code,logs,error FROM execution_attempts`
 
 func scanAttempt(row pgx.Row) (Attempt, error) {
 	var a Attempt
-	err := row.Scan(&a.ID, &a.Image, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error)
+	err := row.Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error)
 	return a, err
 }
 
@@ -231,17 +232,18 @@ func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (
 	), claimed AS (
 		UPDATE execution_attempts AS e SET state='running',runner_id=$1,
 			lease_until=clock_timestamp()+$2::interval,fencing_token=fencing_token+1,
-			attempt_number=attempt_number+1,started_at=COALESCE(started_at,clock_timestamp())
+			attempt_number=attempt_number+1,started_at=COALESCE(started_at,clock_timestamp()),
+			runtime=COALESCE((SELECT sv.runtime FROM workflow_task_runs task_run JOIN script_versions sv ON sv.id=task_run.script_version_id WHERE task_run.id=e.workflow_task_run_id),e.runtime)
 		FROM candidate c WHERE e.id=c.id
 		RETURNING e.*
 	)
-	SELECT c.id,COALESCE(sv.image,c.image),COALESCE(sv.source,c.script),COALESCE(wtr.timeout_seconds,c.timeout_seconds),
+	SELECT c.id,COALESCE(sv.image,c.image),c.runtime,COALESCE(sv.source,c.script),COALESCE(wtr.timeout_seconds,c.timeout_seconds),
 		c.state,c.created_at,c.started_at,c.finished_at,c.runner_id,c.fencing_token,c.attempt_number,c.exit_code,c.logs,c.error,
 		COALESCE(wtr.id,'00000000-0000-0000-0000-000000000000'::uuid)
 	FROM claimed c
 	LEFT JOIN workflow_task_runs wtr ON wtr.id=c.workflow_task_run_id
 	LEFT JOIN script_versions sv ON sv.id=wtr.script_version_id`, runner, lease.String(), maxConcurrent).
-		Scan(&a.ID, &a.Image, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.WorkflowTaskRunID)
+		Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.WorkflowTaskRunID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) && len(stale) > 0 {
 			if commitErr := tx.Commit(ctx); commitErr != nil {

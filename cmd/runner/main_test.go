@@ -40,6 +40,47 @@ func TestHeartbeatRejectsOwnershipImmediately(t *testing.T) {
 	}
 }
 
+func TestCompletionPersistsAfterRunnerShutdownCancellation(t *testing.T) {
+	var received atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/v1/attempts/00000000-0000-0000-0000-000000000001/complete" {
+			t.Errorf("unexpected completion request: %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer runner-token" {
+			t.Errorf("authorization=%q", got)
+		}
+		received.Store(true)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	parent, cancelParent := context.WithCancel(context.Background())
+	cancelParent()
+	ctx, cancel := completionContext(parent)
+	defer cancel()
+	r := &runner{cfg: config.Config{RunnerAddr: srv.URL, RunnerID: "runner-test", RunnerToken: "runner-token"}, client: srv.Client()}
+	if err := r.complete(ctx, store.Attempt{ID: uuid.MustParse("00000000-0000-0000-0000-000000000001"), FencingToken: 7}, completion{
+		RunnerID: "runner-test", FencingToken: 7, State: "failed", Logs: "captured before shutdown", Error: "runner stopped execution",
+	}); err != nil {
+		t.Fatalf("persist completion with canceled parent: %v", err)
+	}
+	if !received.Load() {
+		t.Fatal("Core did not receive completion after shutdown cancellation")
+	}
+}
+
+func TestRuntimeEntrypointsAreExplicitlyAllowlisted(t *testing.T) {
+	for runtime, want := range map[string]string{"python": "python", "node": "node"} {
+		got, err := runtimeEntrypoint(runtime)
+		if err != nil || got != want {
+			t.Fatalf("runtimeEntrypoint(%q) = %q, %v; want %q", runtime, got, err, want)
+		}
+	}
+	if entrypoint, err := runtimeEntrypoint("node;rm -rf /"); err == nil || entrypoint != "" {
+		t.Fatalf("unrecognized runtime produced entrypoint %q, error %v", entrypoint, err)
+	}
+}
+
 func TestPollDoesNotClaimWhenCoreExecutionIsDisabled(t *testing.T) {
 	dir := t.TempDir()
 	docker := filepath.Join(dir, "docker")

@@ -263,13 +263,20 @@ func (r *runner) execute(parent context.Context, a store.Attempt) {
 	go r.monitorHeartbeat(taskCtx, cancel, a, heartbeatLost, 8*time.Second, 3*time.Second, 2, 22*time.Second)
 	name := fmt.Sprintf("intervalis-%s-%d", id, a.FencingToken)
 	// Remove containers from older owners only after this attempt was reclaimed.
-	args := []string{"run", "--pull=missing", "--log-driver=none", "--name", name, "--label", "intervalis.managed=true", "--label", "intervalis.attempt=" + id, "--label", fmt.Sprintf("intervalis.fencing=%d", a.FencingToken), "--label", "intervalis.runner=" + r.cfg.RunnerID, "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=64", "--memory=128m", "--memory-swap=128m", "--cpus=0.10", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--interactive", "--entrypoint=python", a.Image, "-"}
-	cmd := exec.CommandContext(taskCtx, "docker", args...)
-	cmd.Stdin = bytes.NewReader([]byte(a.Script))
+	entrypoint, runtimeErr := runtimeEntrypoint(a.Runtime)
 	output := &cappedBuffer{max: r.cfg.MaxLogBytes}
-	cmd.Stdout = output
-	cmd.Stderr = output
-	err := cmd.Run()
+	args := []string{"run", "--pull=missing", "--log-driver=none", "--name", name, "--label", "intervalis.managed=true", "--label", "intervalis.attempt=" + id, "--label", fmt.Sprintf("intervalis.fencing=%d", a.FencingToken), "--label", "intervalis.runner=" + r.cfg.RunnerID, "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=64", "--memory=128m", "--memory-swap=128m", "--cpus=0.10", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--interactive", "--entrypoint=" + entrypoint, a.Image, "-"}
+	var err error
+	if runtimeErr != nil {
+		err = runtimeErr
+		output.Write([]byte(runtimeErr.Error()))
+	} else {
+		cmd := exec.CommandContext(taskCtx, "docker", args...)
+		cmd.Stdin = bytes.NewReader([]byte(a.Script))
+		cmd.Stdout = output
+		cmd.Stderr = output
+		err = cmd.Run()
+	}
 	state := "succeeded"
 	exit := 0
 	msg := ""
@@ -314,7 +321,10 @@ func (r *runner) execute(parent context.Context, a store.Attempt) {
 	if state != "unknown" && state != "timed_out" {
 		exitPtr = &exit
 	}
-	if postErr := r.complete(parent, a, completion{r.cfg.RunnerID, a.FencingToken, state, exitPtr, logs, msg}); postErr != nil {
+	completionCtx, completionCancel := completionContext(parent)
+	postErr := r.complete(completionCtx, a, completion{r.cfg.RunnerID, a.FencingToken, state, exitPtr, logs, msg})
+	completionCancel()
+	if postErr != nil {
 		r.logger.Error("attempt completion not persisted", "attempt", id, "error", postErr)
 	} else if stopErr == nil {
 		r.removeContainer(context.Background(), name)
@@ -324,6 +334,21 @@ func (r *runner) execute(parent context.Context, a store.Attempt) {
 	} else {
 		r.logger.Info("attempt finished", "attempt", id, "state", state)
 	}
+}
+
+func runtimeEntrypoint(runtime string) (string, error) {
+	switch runtime {
+	case "python":
+		return "python", nil
+	case "node":
+		return "node", nil
+	default:
+		return "", fmt.Errorf("unsupported runtime %q", runtime)
+	}
+}
+
+func completionContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
 }
 
 func (r *runner) monitorHeartbeat(ctx context.Context, cancel context.CancelFunc, a store.Attempt, lost chan<- error, interval, requestTimeout time.Duration, maxFailures int, maxSilence time.Duration) {

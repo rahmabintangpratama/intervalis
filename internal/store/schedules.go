@@ -444,7 +444,7 @@ func createScheduledWorkflowRunTx(ctx context.Context, tx pgx.Tx, workflowVersio
 			state = "queued"
 		}
 		var taskRunID uuid.UUID
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workflow_run_id,task_key,script_version_id,depends_on,input_snapshot,timeout_seconds,state) VALUES($1,$2,$3,$4,'{}'::jsonb,$5,$6) RETURNING id`, runID, task.ID, versionID, dependencies, workflowTaskTimeoutSeconds, state).Scan(&taskRunID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,timeout_seconds,state) VALUES($1,$2,$3,$4,$5,'{}'::jsonb,$6,$7) RETURNING id`, runID, task.ID, task.Name, versionID, dependencies, workflowTaskTimeoutSeconds, state).Scan(&taskRunID); err != nil {
 			return uuid.Nil, err
 		}
 		if state == "queued" {

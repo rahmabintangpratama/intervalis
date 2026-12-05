@@ -7,13 +7,12 @@ import (
 
 func TestLoadRunnerDoesNotRequireCoreSecretsOrDatabase(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
-	t.Setenv("INTERVALIS_API_TOKEN", "")
 	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
 	c, err := LoadRunner()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.DatabaseURL != "" || c.PublicToken != "" {
+	if c.DatabaseURL != "" {
 		t.Fatal("runner unexpectedly loaded Core credentials")
 	}
 	if c.PollInterval.Seconds() != 2 {
@@ -21,9 +20,8 @@ func TestLoadRunnerDoesNotRequireCoreSecretsOrDatabase(t *testing.T) {
 	}
 }
 
-func TestLoadCoreRequiresSeparateTokens(t *testing.T) {
+func TestLoadCoreRequiresRunnerCredentialAndDefaultsCookieSecurity(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://intervalis:secret@localhost/intervalis")
-	t.Setenv("INTERVALIS_API_TOKEN", "api-secret")
 	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
 	t.Setenv("INTERVALIS_ALLOWED_IMAGES", "python:3.12-alpine@sha256:"+strings.Repeat("a", 64))
 	t.Setenv("DEV_ALLOW_MUTABLE_IMAGES", "")
@@ -34,6 +32,9 @@ func TestLoadCoreRequiresSeparateTokens(t *testing.T) {
 	}
 	if c.ExecutionEnabled {
 		t.Fatal("execution must default to disabled")
+	}
+	if !c.SessionCookieSecure {
+		t.Fatal("session cookies must default to Secure")
 	}
 	t.Setenv("INTERVALIS_EXECUTION_ENABLED", "true")
 	c, err = LoadCore()
@@ -60,7 +61,6 @@ func TestDigestPinnedImageValidation(t *testing.T) {
 
 func TestMutableImagesRequireExplicitDevelopmentFlag(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://intervalis:secret@localhost/intervalis")
-	t.Setenv("INTERVALIS_API_TOKEN", "api-secret")
 	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
 	t.Setenv("INTERVALIS_ALLOWED_IMAGES", "python:3.12-alpine")
 	t.Setenv("DEV_ALLOW_MUTABLE_IMAGES", "")

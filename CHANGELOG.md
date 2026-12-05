@@ -13,3 +13,5 @@ All notable changes are recorded here. The project has not made a release.
 - Added conservative host/cgroup/PSI admission, a Core-serialized aggregate execution cap, Docker log persistence suppression, and orphan-container ownership reconciliation.
 - Changed expired execution leases to `unknown` instead of automatic replay; explicit retry and operator reconciliation UI remain future work.
 - Added PostgreSQL race, lease, schedule recovery, and large-backlog integration coverage; constrained shared-host validation remains outstanding.
+- Preserved published task display names in execution history and added explicit Python and Node.js runtime dispatch.
+- Added one-time first-administrator setup, database-backed sessions, CSRF/Origin checks, and sign-in UI; multi-user/workspace authorization remains incomplete.

@@ -1,10 +1,10 @@
 # Intervalis
 
-Intervalis is a self-hosted workflow and data-pipeline orchestrator. This repository contains an early integrated slice: Go Core API, PostgreSQL-backed queue and scheduler, one authenticated Runner, constrained Python OCI execution, immutable script/workflow versions, declarative DAG runs, cron/interval/one-time schedules, and a responsive Svelte UI. It is not the complete product described in `docs/PRODUCT_SPEC.md` and is not production-ready.
+Intervalis is a self-hosted workflow and data-pipeline orchestrator. This repository contains an early integrated slice: Go Core API, PostgreSQL-backed queue and scheduler, one authenticated Runner, constrained Python and Node.js OCI execution, immutable script/workflow versions, declarative DAG runs, cron/interval/one-time schedules, first-administrator authentication, and a responsive Svelte UI. It is not the complete product described in `docs/PRODUCT_SPEC.md` and is not production-ready.
 
 ## Current capabilities
 
-- Submit a Python script for manual execution through the UI or `POST /api/v1/runs`.
+- Submit Python or Node.js scripts for manual execution through the UI or `POST /api/v1/runs` (the ad-hoc endpoint uses Python).
 - Persist and inspect runs in PostgreSQL.
 - Create, edit, publish, and inspect immutable script and workflow definition versions through the authenticated API.
 - Validate workflow DAG structure and published script-version references.
@@ -12,11 +12,11 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. This reposi
 - Create cron, fixed interval, and one-time schedules pinned to published workflow versions; configure timezone, catch-up/skip, overlap policy, and concurrency; inspect occurrence history and pause/resume schedules.
 - Recover schedule cursors after downtime and coalesce excess stale occurrences into bounded summary rows.
 - Atomically claim queued work with a lease and fencing token.
-- Execute Python in an isolated Docker container with no network, read-only root filesystem, non-root UID, PID/memory/CPU limits, timeout, no persistent Docker log driver, and bounded captured output.
+- Execute Python or Node.js source from stdin in an isolated Docker container with no network, read-only root filesystem, non-root UID, PID/memory/CPU limits, timeout, no persistent Docker log driver, and bounded captured output.
 - Inspect run status and output, including timeout outcomes.
 - Serve the compiled frontend from Core with no persistent Node.js process.
 
-Execution is Python-only, uses one aggregate execution slot by default, and represents uncertain outcomes as `unknown` instead of automatically replaying them. Per-user authentication/RBAC, cancellation/retry actions, backfill, task input/output mappings, connections/secrets, artifacts, structured outputs, retention administration, and multi-runner registration remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
+Execution uses one aggregate slot by default and represents uncertain outcomes as `unknown` instead of automatically replaying them. Authentication currently supports one administrator account; user management, workspace isolation, and RBAC are not implemented. Cancellation/retry actions, backfill, task input/output mappings, connections/secrets, artifacts, structured outputs, retention administration, and multi-runner registration also remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
 
 ## Requirements
 
@@ -37,7 +37,7 @@ docker compose ps
 docker compose logs -f core runner
 ```
 
-Open `http://127.0.0.1:8080`. Choose **Connect** and enter `INTERVALIS_API_TOKEN` from `.env`; the UI retains the token in memory only. Submit a Python script using an image that exactly matches `INTERVALIS_ALLOWED_IMAGES`.
+Open `http://127.0.0.1:8080` and create the first administrator with the one-time `INTERVALIS_SETUP_TOKEN`, email, and password. After setup, remove `INTERVALIS_SETUP_TOKEN` from `.env` and sign in with the administrator account. The browser receives a session cookie; public API calls use the session and CSRF protection, while Runner authentication remains separate. `INTERVALIS_COOKIE_SECURE=true` is the safe default for HTTPS deployments. Set it to `false` only for local loopback HTTP development. Submit a Python or Node.js script using an image that exactly matches `INTERVALIS_ALLOWED_IMAGES`.
 
 Execution is disabled by default. For disposable standalone development only, set `INTERVALIS_EXECUTION_ENABLED=true` in `.env` and recreate Core (`docker compose up --build -d core runner`). Runner applies host/cgroup and pressure-based admission checks; Core serializes claims and enforces one active task in this V1 build. Keep execution disabled on a shared production host until representative host tests and the workload-specific acceptance gate pass.
 
@@ -70,7 +70,7 @@ go build -trimpath -o /tmp/intervalis-runner ./cmd/runner
 cd ui && npm ci && npm run build
 ```
 
-Install the binaries under `/usr/local/bin`, copy `ui/dist` to `/opt/intervalis/ui`, install the two units from `deployments/`, and create a dedicated `intervalis` user/group. Configure two root-owned environment files with mode `0640`: `/etc/intervalis/core.env` contains `DATABASE_URL`, `INTERVALIS_API_TOKEN`, `INTERVALIS_RUNNER_TOKEN`, `INTERVALIS_ALLOWED_IMAGES`, and `INTERVALIS_EXECUTION_ENABLED`; `/etc/intervalis/runner.env` contains only `CORE_URL`, `INTERVALIS_RUNNER_TOKEN`, and `RUNNER_ID`. Do not pass the database URL or public API token to Runner. Set `INTERVALIS_EXECUTION_ENABLED=false` until host admission is configured and validated.
+Install the binaries under `/usr/local/bin`, copy `ui/dist` to `/opt/intervalis/ui`, install the two units from `deployments/`, and create a dedicated `intervalis` user/group. Configure two root-owned environment files with mode `0640`: `/etc/intervalis/core.env` contains `DATABASE_URL`, `INTERVALIS_SETUP_TOKEN` (remove after first-admin setup), `INTERVALIS_COOKIE_SECURE`, optional `INTERVALIS_ALLOWED_ORIGINS`, `INTERVALIS_RUNNER_TOKEN`, `INTERVALIS_ALLOWED_IMAGES`, and `INTERVALIS_EXECUTION_ENABLED`; `/etc/intervalis/runner.env` contains only `CORE_URL`, `INTERVALIS_RUNNER_TOKEN`, and `RUNNER_ID`. Do not pass the database URL or setup token to Runner. Set `INTERVALIS_EXECUTION_ENABLED=false` until host admission is configured and validated.
 
 The Runner unit joins the host `docker` group to access the Docker socket. That permission is effectively root, even though the process itself runs as `intervalis`; task containers do not receive that socket. Review unit hardening and local network addresses for the installation before enabling services. Admission uses Linux host/cgroup observations, PSI where available, one default aggregate slot, and OCI task limits. These controls and units have not been validated under representative co-located application load and do not establish that a shared host is safe for executions.
 
@@ -94,7 +94,7 @@ Run the frontend dev server with `cd ui && npm run dev`. It proxies API paths to
 
 ## Operational limitations
 
-- This is an early single-runner, Python-only execution slice. Core's fixed V1 aggregate cap is one active task.
+- This is an early single-runner execution slice with Python and Node.js interpreters. Core's fixed V1 aggregate cap is one active task.
 - Compose limits on Core and Runner do not constrain task containers created by the Docker daemon; Runner applies separate OCI limits and host admission checks.
 - Do not enable task execution on a constrained shared production host until native Ubuntu measurements, host pressure admission, aggregate cgroup limits, and the co-located application latency acceptance gate have passed. No representative shared-host performance measurement has been performed in this implementation workspace.
 - PostgreSQL claim/lease/fencing and manual end-to-end execution have been exercised in disposable tests, but recovery, retention, backup/restore, full security, and performance requirements remain incomplete.

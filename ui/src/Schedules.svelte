@@ -235,7 +235,7 @@
     {#if mode === 'list'}<button class="button primary" onclick={() => navigate('/schedules/new')}>Create schedule</button>{/if}
   </div>
 
-  {#if error}<div class="schedule-alert error" role="alert"><div><strong>Schedule request failed</strong><p>{error}</p></div>{#if mode !== 'new'}<button class="button quiet compact" onclick={loadRoute}>Try again</button>{/if}{#if error.toLowerCase().includes('unauthorized')}<button class="button quiet compact" onclick={onConnect}>Connect</button>{/if}</div>{/if}
+  {#if error}<div class="schedule-alert error" role="alert"><div><strong>Schedule request failed</strong><p>{error}</p></div>{#if mode !== 'new'}<button class="button quiet compact" onclick={loadRoute}>Try again</button>{/if}</div>{/if}
   {#if success}<div class="schedule-alert success" role="status">{success}</div>{/if}
 
   {#if loading}
@@ -380,7 +380,7 @@
     .schedule-center .page-heading > .button { width: 100%; }
     .schedule-panel { padding: 13px; }
     .schedule-actions { width: 100%; }
-    .schedule-actions .button { min-height: 40px; flex: 1; }
+    .schedule-actions .button { min-height: 44px; flex: 1; }
     .schedule-row { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px; }
     .schedule-status { grid-column: 1; justify-content: space-between; }
     .schedule-summary, .schedule-policy-grid { grid-template-columns: minmax(0, 1fr); }

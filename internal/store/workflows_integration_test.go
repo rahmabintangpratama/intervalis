@@ -218,9 +218,13 @@ func TestWorkflowExecutionAdvancesAtomicallyPostgres(t *testing.T) {
 	if run.State != "queued" || len(run.Tasks) != 4 || !jsonEqual(run.InputSnapshot, json.RawMessage(`{}`)) {
 		t.Fatalf("unexpected initial workflow run: %#v", run)
 	}
+	wantNames := map[string]string{"root-a": "Root A", "root-b": "Root B", "merge": "Merge", "finish": "Finish"}
 	for _, task := range run.Tasks {
 		if task.TimeoutSeconds != workflowTaskTimeoutSeconds {
 			t.Fatalf("task timeout = %d, want %d", task.TimeoutSeconds, workflowTaskTimeoutSeconds)
+		}
+		if task.TaskName != wantNames[task.TaskKey] {
+			t.Fatalf("task %q display name = %q, want %q", task.TaskKey, task.TaskName, wantNames[task.TaskKey])
 		}
 	}
 
@@ -277,6 +281,11 @@ func TestWorkflowExecutionAdvancesAtomicallyPostgres(t *testing.T) {
 	}
 	if completed.State != "succeeded" || len(completed.Tasks) != 4 {
 		t.Fatalf("unexpected completed workflow run: %#v", completed)
+	}
+	for _, task := range completed.Tasks {
+		if task.TaskName == "" {
+			t.Fatalf("persisted task %q is missing its published display name", task.TaskKey)
+		}
 	}
 	var attempts int
 	if err := st.Pool.QueryRow(ctx, `SELECT count(*) FROM execution_attempts e JOIN workflow_task_runs t ON t.id=e.workflow_task_run_id WHERE t.workflow_run_id=$1`, run.ID).Scan(&attempts); err != nil {
@@ -447,6 +456,43 @@ func TestStartWorkflowRejectsUnimplementedInputsPostgres(t *testing.T) {
 	}
 }
 
+func TestWorkflowClaimCarriesImmutableRuntimePostgres(t *testing.T) {
+	st, ctx := openWorkflowIntegrationStore(t)
+	image := "node:22-alpine@sha256:" + strings.Repeat("e", 64)
+	script, err := st.CreateScript(ctx, ScriptInput{
+		Name: "node-runtime-" + integrationSuffix(), Runtime: "node", Image: image,
+		Source: "console.log('runtime pinned')",
+	})
+	if err != nil {
+		t.Fatalf("create node script: %v", err)
+	}
+	version, err := st.PublishScript(ctx, script.ID, []string{image})
+	if err != nil {
+		t.Fatalf("publish node script: %v", err)
+	}
+	wf, err := st.CreateWorkflow(ctx, WorkflowInput{
+		Name:       "node-workflow-" + integrationSuffix(),
+		Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "node-task", Name: "Node task", ScriptVersionID: version.ID.String()}}},
+	})
+	if err != nil {
+		t.Fatalf("create node workflow: %v", err)
+	}
+	wfv, err := st.PublishWorkflow(ctx, wf.ID)
+	if err != nil {
+		t.Fatalf("publish node workflow: %v", err)
+	}
+	if _, err := st.StartWorkflow(ctx, wfv.ID, nil); err != nil {
+		t.Fatalf("start node workflow: %v", err)
+	}
+	attempt, err := st.Claim(ctx, "node-runner", time.Minute)
+	if err != nil {
+		t.Fatalf("claim node workflow task: %v", err)
+	}
+	if attempt.Runtime != "node" || attempt.Image != image || attempt.Script != "console.log('runtime pinned')" {
+		t.Fatalf("claim did not preserve pinned runtime payload: runtime=%q image=%q script=%q", attempt.Runtime, attempt.Image, attempt.Script)
+	}
+}
+
 func openWorkflowIntegrationStore(t *testing.T) (*Store, context.Context) {
 	t.Helper()
 	databaseURL := os.Getenv("INTERVALIS_TEST_DATABASE_URL")
@@ -463,6 +509,12 @@ func openWorkflowIntegrationStore(t *testing.T) (*Store, context.Context) {
 	t.Cleanup(st.Pool.Close)
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatalf("run migrations: %v", err)
+	}
+	// These integration tests share an explicitly disposable database. Reset
+	// their domain rows per test so Claim cannot pick work left by an earlier
+	// fixture and assertions remain independent of test ordering.
+	if _, err := st.Pool.Exec(ctx, `TRUNCATE execution_attempts, script_definitions, workflow_definitions CASCADE`); err != nil {
+		t.Fatalf("reset workflow integration database: %v", err)
 	}
 	return st, ctx
 }

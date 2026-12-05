@@ -35,6 +35,9 @@ export interface RunPage {
   nextCursor: string | null;
 }
 
+export interface AuthStatus { setup_required: boolean }
+export interface SessionUser { id: string; email: string; role: 'admin' | string }
+
 export interface ScriptVersion {
   id: string; script_id: string; version: number; runtime: string; image: string;
   source: string; source_sha256: string; parameters: unknown; outputs: unknown;
@@ -62,7 +65,7 @@ export interface WorkflowRecord {
   versions?: WorkflowVersion[];
 }
 export interface WorkflowTaskRun {
-  id: string; workflow_run_id: string; task_key: string; script_version_id: string;
+  id: string; workflow_run_id: string; task_key: string; task_name?: string; script_version_id: string;
   depends_on: string[]; input_snapshot: unknown; timeout_seconds: number; state: string;
   created_at: string; started_at?: string | null; finished_at?: string | null;
   exit_code?: number | null; logs: string; error?: string;
@@ -104,21 +107,21 @@ export class ApiError extends Error {
 }
 
 export class IntervalisApi {
-  constructor(private token = '', private base = '/api/v1') {}
-
-  setToken(token: string) {
-    this.token = token.trim();
-  }
+  constructor(private base = '/api/v1') {}
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const headers = new Headers(init.headers);
     headers.set('Accept', 'application/json');
     if (init.body) headers.set('Content-Type', 'application/json');
-    if (this.token) headers.set('Authorization', `Bearer ${this.token}`);
+    const method = (init.method ?? 'GET').toUpperCase();
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+      const csrf = this.cookie('intervalis_csrf');
+      if (csrf) headers.set('X-Intervalis-CSRF', csrf);
+    }
 
     let response: Response;
     try {
-      response = await fetch(`${this.base}${path}`, { ...init, headers, credentials: 'same-origin' });
+      response = await fetch(`${this.base}${path}`, { ...init, headers, credentials: 'include' });
     } catch {
       throw new ApiError('Core could not be reached. Check the service and network connection.');
     }
@@ -142,6 +145,33 @@ export class IntervalisApi {
     return response.json() as Promise<T>;
   }
 
+  private cookie(name: string): string {
+    if (typeof document === 'undefined') return '';
+    const entry = document.cookie.split('; ').find((part) => part.startsWith(name + '='));
+    return entry ? decodeURIComponent(entry.slice(name.length + 1)) : '';
+  }
+
+  getAuthStatus(): Promise<AuthStatus> {
+    return this.request('/auth/status');
+  }
+
+  async getCurrentUser(): Promise<SessionUser> {
+    const payload = await this.request<{ user: SessionUser }>('/auth/me');
+    return payload.user;
+  }
+
+  async setup(email: string, password: string, setupToken: string): Promise<void> {
+    await this.request('/auth/setup', { method: 'POST', body: JSON.stringify({ email, password, setup_token: setupToken }) });
+  }
+
+  async login(email: string, password: string): Promise<void> {
+    await this.request('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) });
+  }
+
+  async logout(): Promise<void> {
+    await this.request('/auth/logout', { method: 'POST', body: '{}' });
+  }
+
   async listRuns(cursor?: string): Promise<RunPage> {
     const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
     const payload = await this.request<{ items?: RunRecord[]; next_cursor?: string | null }>(`/runs${query}`);
@@ -155,7 +185,7 @@ export class IntervalisApi {
   async checkHealth(): Promise<void> {
     let response: Response;
     try {
-      response = await fetch('/healthz', { credentials: 'same-origin' });
+      response = await fetch('/healthz', { credentials: 'include' });
     } catch {
       throw new ApiError('Core could not be reached.');
     }

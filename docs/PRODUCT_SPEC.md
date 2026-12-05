@@ -58,3 +58,5 @@ Deferred until justified: Kubernetes backend, additional broker, adaptive/ML all
 - No secret value is returned in ordinary UI/API responses or written to logs/audit payloads.
 - Desktop, tablet, and mobile support authoring, configuration, execution actions, and operations appropriate to permissions.
 - Visual acceptance follows `DESIGN.md`; test the rendered application in both themes and at stated viewports.
+- Application workflows do not use blocking browser-native confirmation or alert dialogs. Confirmations remain accessible, keyboard operable, and automatable through the DOM; routine feedback is non-blocking.
+- Long resource names and identifiers remain readable at narrow widths. When an identifier is visually truncated, its full value remains accessible and copyable.

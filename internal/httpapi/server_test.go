@@ -15,8 +15,8 @@ import (
 	"github.com/intervalis/intervalis/internal/store"
 )
 
-func TestRunAPIRequiresBearerToken(t *testing.T) {
-	s := &Server{Config: config.Config{PublicToken: "expected", RunnerToken: "runner"}}
+func TestRunAPIRejectsUnauthenticatedRequests(t *testing.T) {
+	s := &Server{Config: config.Config{RunnerToken: "runner"}}
 	for _, path := range []string{"/api/v1/runs", "/api/v1/runs/not-a-uuid"} {
 		req := httptest.NewRequest("GET", path, nil)
 		w := httptest.NewRecorder()
@@ -27,8 +27,8 @@ func TestRunAPIRequiresBearerToken(t *testing.T) {
 	}
 }
 
-func TestWorkflowRunAPIRequiresBearerToken(t *testing.T) {
-	s := &Server{Config: config.Config{PublicToken: "expected"}}
+func TestWorkflowRunAPIRejectsUnauthenticatedRequests(t *testing.T) {
+	s := &Server{Config: config.Config{}}
 	for _, path := range []string{
 		"/api/v1/workflow-versions/00000000-0000-0000-0000-000000000001/runs",
 		"/api/v1/workflow-runs/not-a-uuid",
@@ -46,7 +46,7 @@ func TestWorkflowRunAPIRequiresBearerToken(t *testing.T) {
 }
 
 func TestWorkflowRunRoutesRejectInvalidIDs(t *testing.T) {
-	s := &Server{Config: config.Config{PublicToken: "expected"}}
+	s := &Server{Config: config.Config{}}
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodPost, "/api/v1/workflow-versions/not-a-uuid/runs"},
 		{http.MethodGet, "/api/v1/workflow-runs/not-a-uuid"},
@@ -55,8 +55,8 @@ func TestWorkflowRunRoutesRejectInvalidIDs(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer expected")
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, req)
-		if w.Code != http.StatusBadRequest {
-			t.Fatalf("%s %s returned %d, want 400", tc.method, tc.path, w.Code)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("legacy bearer credential authorized %s %s: got %d, want 401", tc.method, tc.path, w.Code)
 		}
 	}
 }
@@ -93,13 +93,13 @@ func TestRunnerStatusExposesExecutionGateOnlyToRunner(t *testing.T) {
 }
 
 func TestRuntimeImagesReturnsConfiguredAllowlistOnlyWithAuth(t *testing.T) {
-	s := &Server{Config: config.Config{PublicToken: "api-secret", AllowedImages: []string{"python@sha256:" + strings.Repeat("a", 64)}}}
+	s := &Server{Config: config.Config{AllowedImages: []string{"python@sha256:" + strings.Repeat("a", 64)}}}
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/runtime-images", nil)
 	req.Header.Set("Authorization", "Bearer api-secret")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), s.Config.AllowedImages[0]) {
-		t.Fatalf("runtime image allowlist missing: status=%d body=%s", w.Code, w.Body.String())
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("legacy bearer credential authorized runtime list: status=%d", w.Code)
 	}
 	bad := httptest.NewRequest(http.MethodGet, "/api/v1/runtime-images", nil)
 	wb := httptest.NewRecorder()

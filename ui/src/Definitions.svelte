@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
+  import IdentifierValue from './IdentifierValue.svelte';
   import {
     ApiError, type IntervalisApi, type ScriptInput, type ScriptRecord, type ScriptVersion,
     type WorkflowDefinition, type WorkflowRecord, type WorkflowTask, type WorkflowVersion,
@@ -41,6 +43,17 @@
   let savedScriptSnapshot = '';
   let savedWorkflowSnapshot = '';
   let validationIssues: ValidationIssue[] = [];
+  type Confirmation = {
+    title: string;
+    description: string;
+    resource: string;
+    consequence: string;
+    confirmLabel: string;
+  };
+  let confirmation: Confirmation | null = null;
+  let confirmationAction: (() => Promise<void>) | null = null;
+  let confirmationPending = false;
+  let confirmationError = '';
 
   $: segments = path.split('/').filter(Boolean);
   $: resource = segments[0] === 'workflows' ? 'workflows' : segments[0] === 'workflow-runs' ? 'workflow-runs' : 'scripts';
@@ -78,6 +91,10 @@
 
   function errorText(value: unknown): string {
     return value instanceof Error ? value.message : 'An unexpected error occurred.';
+  }
+
+  function taskCountLabel(count: number): string {
+    return `${count} ${count === 1 ? 'task' : 'tasks'}`;
   }
 
   async function loadRoute() {
@@ -241,18 +258,24 @@
     finally { saving = false; }
   }
 
-  async function publishScript() {
+  function publishScript() {
     if (!scriptDetail) return;
-    if (!window.confirm('Publish this script draft as an immutable version?')) return;
-    saving = true;
-    error = '';
-    try {
-      if (scriptDirty) await api.updateScriptDraft(scriptDetail.id, scriptPayload());
-      await api.publishScript(scriptDetail.id);
-      await loadRoute();
-      success = 'Script version published.';
-    } catch (value) { error = errorText(value); }
-    finally { saving = false; }
+    requestConfirmation({
+      title: 'Publish script version?',
+      description: 'This publishes the current draft as an immutable version.',
+      resource: scriptDetail.name,
+      consequence: 'Published workflow runs will use this exact script version.',
+      confirmLabel: 'Publish version'
+    }, async () => {
+      saving = true;
+      error = '';
+      try {
+        if (scriptDirty) await api.updateScriptDraft(scriptDetail!.id, scriptPayload());
+        await api.publishScript(scriptDetail!.id);
+        await loadRoute();
+        success = 'Script version published.';
+      } finally { saving = false; }
+    });
   }
 
   async function createWorkflow(event: SubmitEvent) {
@@ -410,39 +433,77 @@
     } finally { saving = false; }
   }
 
-  async function publishWorkflow() {
+  function publishWorkflow() {
     if (!workflowDetail) return;
     issues = [];
     error = '';
     validationIssues = validateDefinition();
     if (validationIssues.length) return;
-    if (!window.confirm('Publish this workflow draft as an immutable version? Published script versions will be pinned.')) return;
-    saving = true;
-    try {
-      if (workflowDirty) await api.updateWorkflowDraft(workflowDetail.id, workflowDefinition());
-      await api.publishWorkflow(workflowDetail.id);
-      await loadRoute();
-      success = 'Workflow version published.';
-    } catch (value) {
-      error = errorText(value);
-      if (value instanceof ApiError && value.status === 422 && value instanceof ApiError) issues = value.issues;
-      if (value instanceof ApiError && value.status === 401) onConnect();
-    } finally { saving = false; }
+    requestConfirmation({
+      title: 'Publish workflow version?',
+      description: 'This publishes the current workflow draft as an immutable version.',
+      resource: workflowDetail.name,
+      consequence: 'Every task will be pinned to its selected published script version.',
+      confirmLabel: 'Publish version'
+    }, async () => {
+      saving = true;
+      try {
+        if (workflowDirty) await api.updateWorkflowDraft(workflowDetail!.id, workflowDefinition());
+        await api.publishWorkflow(workflowDetail!.id);
+        await loadRoute();
+        success = 'Workflow version published.';
+      } catch (value) {
+        if (value instanceof ApiError && value.status === 422) issues = value.issues;
+        throw value;
+      } finally { saving = false; }
+    });
   }
 
-  async function triggerWorkflowRun() {
+  function triggerWorkflowRun() {
     if (!activeWorkflowVersion?.published_at || workflowHasMappedInputs) return;
-    if (!window.confirm('Start this published workflow version with empty workflow input?')) return;
-    saving = true;
-    error = '';
-    success = '';
+    requestConfirmation({
+      title: 'Start workflow run?',
+      description: 'This queues a run of the selected published workflow version.',
+      resource: (workflowDetail?.name ?? 'Workflow') + ' · v' + activeWorkflowVersion.version,
+      consequence: 'The run starts with empty workflow input. External side effects are not automatically reversible.',
+      confirmLabel: 'Start run'
+    }, async () => {
+      saving = true;
+      error = '';
+      success = '';
+      try {
+        const run = await api.startWorkflowRun(activeWorkflowVersion!.id);
+        navigate('/workflow-runs/' + encodeURIComponent(run.id));
+      } finally { saving = false; }
+    });
+  }
+
+  function requestConfirmation(details: Confirmation, action: () => Promise<void>) {
+    if (confirmationPending || saving) return;
+    confirmation = details;
+    confirmationAction = action;
+    confirmationError = '';
+  }
+
+  function cancelConfirmation() {
+    if (confirmationPending) return;
+    confirmation = null;
+    confirmationAction = null;
+    confirmationError = '';
+  }
+
+  async function confirmAction() {
+    if (!confirmationAction || confirmationPending) return;
+    confirmationPending = true;
+    confirmationError = '';
     try {
-      const run = await api.startWorkflowRun(activeWorkflowVersion.id);
-      navigate('/workflow-runs/' + encodeURIComponent(run.id));
+      await confirmationAction();
+      confirmation = null;
+      confirmationAction = null;
     } catch (value) {
-      error = errorText(value);
+      confirmationError = errorText(value);
       if (value instanceof ApiError && value.status === 401) onConnect();
-    } finally { saving = false; }
+    } finally { confirmationPending = false; }
   }
 
   function scheduleWorkflowRunPoll(id: string) {
@@ -501,23 +562,27 @@
     {/if}
   </div>
 
-  {#if error}<div class="definition-alert error" role="alert"><div><strong>{mode === 'detail' ? 'Request was not completed' : 'Could not load this view'}</strong><p>{error}</p></div>{#if mode !== 'new'}<button class="button quiet compact" onclick={loadRoute}>Try again</button>{/if}{#if error.toLowerCase().includes('unauthorized') || error.toLowerCase().includes('token')}<button class="button quiet compact" onclick={onConnect}>Connect</button>{/if}</div>{/if}
+  {#if error}<div class="definition-alert error" role="alert"><div><strong>{mode === 'detail' ? 'Request was not completed' : 'Could not load this view'}</strong><p>{error}</p></div>{#if mode !== 'new'}<button class="button quiet compact" onclick={loadRoute}>Try again</button>{/if}</div>{/if}
   {#if success}<div class="definition-alert success" role="status">{success}</div>{/if}
 
   {#if loading}<div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading {resource}</span></div>
   {:else if resource === 'workflow-runs' && workflowRun}
-    <div class="definition-detail-heading run-detail-heading"><div><p class="record-id mono">{workflowRun.id}</p><p class="detail-subtitle">Created {timeLabel(workflowRun.created_at)} · Version <span class="mono">{workflowRun.workflow_version_id}</span></p></div><div class="definition-actions"><button class="button quiet" onclick={refreshWorkflowRun}>Refresh</button><button class="button quiet" onclick={() => navigate('/workflows')}>All workflows</button></div></div>
+    <div class="definition-detail-heading run-detail-heading"><div class="run-identifiers"><div><span class="eyebrow">Workflow run</span><IdentifierValue value={workflowRun.id} label="workflow run ID" /></div><p class="detail-subtitle">Created {timeLabel(workflowRun.created_at)}</p><div><span class="eyebrow">Workflow version</span><IdentifierValue value={workflowRun.workflow_version_id} label="workflow version ID" /></div></div><div class="definition-actions"><button class="button quiet" onclick={refreshWorkflowRun}>Refresh</button><button class="button quiet" onclick={() => navigate('/workflows')}>All workflows</button></div></div>
     <section class="run-summary">
       <div><span class="eyebrow">Workflow run state</span><span class="state-text large" class:success={workflowRun.state === 'succeeded'} class:danger={workflowRun.state === 'failed'} class:running={['queued','running'].includes(workflowRun.state)}><span class="state-dot"></span>{workflowRun.state.replaceAll('_', ' ')}</span></div>
       <div><span class="eyebrow">Started</span><span>{timeLabel(workflowRun.started_at)}</span></div>
       <div><span class="eyebrow">Finished</span><span>{timeLabel(workflowRun.finished_at)}</span></div>
     </section>
     {#if workflowRun.error}<section class="run-error"><h2>Workflow error</h2><pre>{workflowRun.error}</pre></section>{/if}
-    <section class="definition-panel run-task-panel"><div class="definition-panel-heading"><div><h2>Task runs</h2><p>Tasks are pinned to the published script versions in this workflow run.</p></div><span class="eyebrow">{workflowRun.tasks?.length ?? 0} tasks</span></div>
-      {#if !workflowRun.tasks?.length}<div class="graph-empty">No task runs were returned.</div>
-      {:else}<ol class="task-list run-task-list">{#each workflowRun.tasks as taskRun (taskRun.id)}
-        <li class="task-card"><div class="task-card-head"><span class="task-index">{taskRun.task_key}</span><div class="task-identity"><strong>{taskRun.task_key}</strong><code>{taskRun.script_version_id}</code></div><span class="state-text" class:success={taskRun.state === 'succeeded'} class:danger={taskRun.state === 'failed'} class:running={['queued','starting','running'].includes(taskRun.state)}><span class="state-dot"></span>{taskRun.state.replaceAll('_', ' ')}</span></div>
-          <div class="task-run-meta"><span>Depends on: {(taskRun.depends_on ?? []).join(', ') || 'None'}</span><span>Timeout: {taskRun.timeout_seconds}s</span><span>Started: {timeLabel(taskRun.started_at)}</span><span>Finished: {timeLabel(taskRun.finished_at)}</span>{#if taskRun.exit_code !== undefined && taskRun.exit_code !== null}<span>Exit code: {taskRun.exit_code}</span>{/if}</div>
+    <section class="definition-panel run-task-panel"><div class="definition-panel-heading"><h2>Task runs</h2><span class="task-count">{taskCountLabel(workflowRun.tasks?.length ?? 0)}</span></div>
+      {#if !workflowRun.tasks?.length}<div class="graph-empty">No task runs.</div>
+      {:else}<ol class="task-list run-task-list">{#each workflowRun.tasks as taskRun, taskIndex (taskRun.id)}
+        <li class="task-card"><div class="task-card-head">
+          <span class="task-index" aria-label={'Task ' + (taskIndex + 1)}>{String(taskIndex + 1).padStart(2, '0')}</span>
+          <div class="task-identity"><strong title={taskRun.task_name || taskRun.task_key}>{taskRun.task_name || taskRun.task_key}</strong>{#if taskRun.task_name && taskRun.task_name !== taskRun.task_key}<span class="run-id-line"><span class="eyebrow">Task key</span><IdentifierValue value={taskRun.task_key} label="task key" /></span>{/if}<span class="run-id-line"><span class="eyebrow">Script version</span><IdentifierValue value={taskRun.script_version_id} label="script version ID" /></span></div>
+          <span class="state-text" class:success={taskRun.state === 'succeeded'} class:danger={taskRun.state === 'failed'} class:running={['queued','starting','running'].includes(taskRun.state)}><span class="state-dot"></span>{taskRun.state.replaceAll('_', ' ')}</span>
+        </div>
+          <dl class="task-run-meta"><div><dt>Depends on</dt><dd>{(taskRun.depends_on ?? []).join(', ') || 'None'}</dd></div><div><dt>Timeout</dt><dd>{taskRun.timeout_seconds}s</dd></div><div><dt>Started</dt><dd>{timeLabel(taskRun.started_at)}</dd></div><div><dt>Finished</dt><dd>{timeLabel(taskRun.finished_at)}</dd></div>{#if taskRun.exit_code !== undefined && taskRun.exit_code !== null}<div><dt>Exit code</dt><dd>{taskRun.exit_code}</dd></div>{/if}</dl>
           {#if taskRun.error}<div class="run-error compact-error"><h3>Task error</h3><pre>{taskRun.error}</pre></div>{/if}
           {#if taskRun.logs}<details class="task-logs"><summary>Task output</summary><pre>{taskRun.logs}</pre></details>{/if}
         </li>
@@ -537,7 +602,7 @@
         <div class="form-grid"><div class="field full"><label for="script-name">Name</label><input id="script-name" class="text-input" bind:value={form.name} maxlength="120" required /></div>
         <div class="field full"><label for="script-description">Description</label><textarea id="script-description" class="text-input text-area" bind:value={form.description} rows="2"></textarea></div>
         <div class="field"><label for="script-runtime">Runtime</label><input id="script-runtime" class="text-input" bind:value={form.runtime} placeholder="python" required /></div>
-        <div class="field"><label for="script-image">Approved image</label><select id="script-image" class="text-input select-control" bind:value={form.image} required disabled={!allowedImages.length}>{#each allowedImages as allowed}<option value={allowed}>{allowed}</option>{/each}</select>{#if !allowedImages.length}<small>Connect and configure an approved runtime image before creating a script.</small>{/if}</div>
+        <div class="field"><label for="script-image">Approved image</label><select id="script-image" class="text-input select-control" bind:value={form.image} required disabled={!allowedImages.length}>{#each allowedImages as allowed}<option value={allowed}>{allowed}</option>{/each}</select>{#if !allowedImages.length}<small>Sign in and configure an approved runtime image before creating a script.</small>{/if}</div>
         <div class="field full"><label for="script-source-new">Source</label><textarea id="script-source-new" class="code-editor definition-code" bind:value={form.source} spellcheck="false" required></textarea></div>
         <div class="field"><label for="script-parameters-new">Parameters schema (JSON)</label><textarea id="script-parameters-new" class="code-editor json-editor" bind:value={paramsText} spellcheck="false"></textarea></div>
         <div class="field"><label for="script-outputs-new">Outputs schema (JSON)</label><textarea id="script-outputs-new" class="code-editor json-editor" bind:value={outputsText} spellcheck="false"></textarea></div></div>
@@ -612,6 +677,20 @@
     <div class="definition-empty"><h2>{error ? 'Definition could not be loaded' : resource === 'workflow-runs' ? 'Workflow run was not found' : 'Definition was not found'}</h2><p>{error ? 'Retry the request or return to the resource list.' : 'It may have been removed or the API returned an incomplete response.'}</p><div class="definition-actions"><button class="button quiet" onclick={() => navigate(resource === 'scripts' ? '/scripts' : '/workflows')}>Return to {resource === 'scripts' ? 'scripts' : 'workflows'}</button>{#if error}<button class="button primary" onclick={loadRoute}>Try again</button>{/if}</div></div>
   {/if}
 </section>
+{#if confirmation && confirmationAction}
+  <ConfirmDialog
+    open={true}
+    title={confirmation.title}
+    description={confirmation.description}
+    resource={confirmation.resource}
+    consequence={confirmation.consequence}
+    confirmLabel={confirmation.confirmLabel}
+    pending={confirmationPending}
+    error={confirmationError}
+    onconfirm={confirmAction}
+    oncancel={cancelConfirmation}
+  />
+{/if}
 
 <style>
   .definition-center { width: 100%; }
@@ -692,10 +771,29 @@
   .run-error h2, .run-error h3 { margin: 0; color: var(--danger); font-size: 12px; }
   .run-error pre, .task-logs pre { overflow: auto; max-height: 220px; margin: 8px 0 0; color: var(--ink); font: 11px/1.6 var(--code); white-space: pre-wrap; overflow-wrap: anywhere; }
   .run-task-panel { margin-top: 12px; }
-  .run-task-list .task-card-head { align-items: center; }
-  .task-run-meta { display: flex; flex-wrap: wrap; gap: 8px 17px; padding-left: 35px; color: var(--muted); font-size: 10px; }
-  .compact-error { margin: 10px 0 0 35px; padding: 10px; }
-  .task-logs { margin: 10px 0 0 35px; border-top: 1px solid var(--line); padding-top: 9px; }
+  .run-identifiers { display: grid; min-width: 0; gap: 5px; }
+  .run-identifiers > div { display: grid; min-width: 0; gap: 2px; }
+  .run-identifiers .eyebrow, .run-id-line .eyebrow { color: var(--muted); font-size: 9px; }
+  .run-detail-heading .detail-subtitle { margin: 0; font-size: 11px; }
+  .run-task-panel .definition-panel-heading { align-items: center; margin-bottom: 13px; }
+  .run-task-panel .definition-panel-heading h2 { margin: 0; }
+  .task-count { color: var(--muted); font: 11px/1 var(--code); white-space: nowrap; }
+  .run-task-list { gap: 0; }
+  .run-task-list .task-card { border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; padding: 13px 0; }
+  .run-task-list .task-card:first-child { border-top: 0; padding-top: 0; }
+  .run-task-list .task-card::before { display: none; }
+  .run-task-list .task-card-head { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: 10px; }
+  .run-task-list .task-index { width: 32px; height: 32px; flex-basis: 32px; font-size: 11px; }
+  .run-task-list .task-identity { gap: 7px; }
+  .run-task-list .task-identity strong { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
+  .run-id-line { display: grid; min-width: 0; gap: 1px; }
+  .run-task-list .state-text { justify-self: end; white-space: nowrap; }
+  .task-run-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 10px 14px; margin: 0; border-top: 1px solid var(--line); padding: 10px 0 0; color: var(--muted); font-size: 10px; }
+  .task-run-meta > div { min-width: 0; }
+  .task-run-meta dt { margin: 0 0 3px; color: var(--muted); font-size: 9px; }
+  .task-run-meta dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; line-height: 1.4; }
+  .compact-error { margin: 12px 0 0; padding: 10px; }
+  .task-logs { margin: 12px 0 0; border-top: 1px solid var(--line); padding-top: 9px; }
   .task-logs summary { color: var(--accent); font-size: 11px; }
   @media (max-width: 760px) {
     .definition-detail-heading { align-items: flex-start; flex-direction: column; }
@@ -727,15 +825,16 @@
     .definition-code { min-height: 230px; }
     .json-editor { min-height: 100px; }
     .definition-actions { width: 100%; }
-    .definition-actions .button { min-height: 40px; flex: 1; }
+    .definition-actions .button { min-height: 44px; flex: 1; }
     .task-card { padding: 11px; }
     .task-fields { grid-template-columns: minmax(0, 1fr); gap: 12px; padding-left: 0; }
     .task-edge-summary { grid-column: 1; }
     .task-card-head { align-items: flex-start; }
-    .remove-task { min-height: 34px; }
-    .check-option { min-height: 40px; }
+    .remove-task { min-height: 44px; }
+    .check-option { min-height: 44px; }
     .run-summary { grid-template-columns: minmax(0, 1fr); }
-    .run-task-list .task-card-head { align-items: flex-start; flex-wrap: wrap; }
-    .task-run-meta, .compact-error, .task-logs { margin-left: 0; padding-left: 0; }
+    .run-task-list .task-card-head { grid-template-columns: 32px minmax(0, 1fr); align-items: start; }
+    .run-task-list .state-text { grid-column: 2; justify-self: start; }
+    .task-run-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
   }
 </style>

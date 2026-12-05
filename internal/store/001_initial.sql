@@ -1,6 +1,7 @@
 CREATE TABLE IF NOT EXISTS execution_attempts (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     image text NOT NULL,
+    runtime text NOT NULL DEFAULT 'python',
     script text NOT NULL,
     timeout_seconds integer NOT NULL CHECK (timeout_seconds BETWEEN 1 AND 3600),
     state text NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'timed_out', 'unknown', 'cancelled')),

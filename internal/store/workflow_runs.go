@@ -33,6 +33,7 @@ type WorkflowTaskRun struct {
 	ID              uuid.UUID       `json:"id"`
 	WorkflowRunID   uuid.UUID       `json:"workflow_run_id"`
 	TaskKey         string          `json:"task_key"`
+	TaskName        string          `json:"task_name"`
 	ScriptVersionID uuid.UUID       `json:"script_version_id"`
 	DependsOn       []string        `json:"depends_on"`
 	InputSnapshot   json.RawMessage `json:"input_snapshot"`
@@ -141,11 +142,11 @@ func (s *Store) StartWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 			state = "queued"
 		}
 		var taskRun WorkflowTaskRun
-		err = tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workflow_run_id,task_key,script_version_id,depends_on,input_snapshot,timeout_seconds,state)
-			VALUES($1,$2,$3,$4,'{}'::jsonb,$5,$6)
-			RETURNING id,workflow_run_id,task_key,script_version_id,depends_on,input_snapshot,timeout_seconds,state,created_at,started_at,finished_at,exit_code,logs,error`,
-			result.ID, task.ID, versionID, dependencies, workflowTaskTimeoutSeconds, state).
-			Scan(&taskRun.ID, &taskRun.WorkflowRunID, &taskRun.TaskKey, &taskRun.ScriptVersionID, &taskRun.DependsOn, &taskRun.InputSnapshot, &taskRun.TimeoutSeconds, &taskRun.State, &taskRun.CreatedAt, &taskRun.StartedAt, &taskRun.FinishedAt, &taskRun.ExitCode, &taskRun.Logs, &taskRun.Error)
+		err = tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,timeout_seconds,state)
+			VALUES($1,$2,$3,$4,$5,'{}'::jsonb,$6,$7)
+			RETURNING id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,timeout_seconds,state,created_at,started_at,finished_at,exit_code,logs,error`,
+			result.ID, task.ID, task.Name, versionID, dependencies, workflowTaskTimeoutSeconds, state).
+			Scan(&taskRun.ID, &taskRun.WorkflowRunID, &taskRun.TaskKey, &taskRun.TaskName, &taskRun.ScriptVersionID, &taskRun.DependsOn, &taskRun.InputSnapshot, &taskRun.TimeoutSeconds, &taskRun.State, &taskRun.CreatedAt, &taskRun.StartedAt, &taskRun.FinishedAt, &taskRun.ExitCode, &taskRun.Logs, &taskRun.Error)
 		if err != nil {
 			return WorkflowRun{}, err
 		}
@@ -170,7 +171,7 @@ func (s *Store) GetWorkflowRun(ctx context.Context, id uuid.UUID) (WorkflowRun, 
 	if err != nil {
 		return WorkflowRun{}, err
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT id,workflow_run_id,task_key,script_version_id,depends_on,input_snapshot,timeout_seconds,state,created_at,started_at,finished_at,exit_code,logs,error
+	rows, err := s.Pool.Query(ctx, `SELECT id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,timeout_seconds,state,created_at,started_at,finished_at,exit_code,logs,error
 		FROM workflow_task_runs WHERE workflow_run_id=$1 ORDER BY created_at,task_key`, id)
 	if err != nil {
 		return WorkflowRun{}, err
@@ -179,7 +180,7 @@ func (s *Store) GetWorkflowRun(ctx context.Context, id uuid.UUID) (WorkflowRun, 
 	result.Tasks = make([]WorkflowTaskRun, 0)
 	for rows.Next() {
 		var task WorkflowTaskRun
-		if err := rows.Scan(&task.ID, &task.WorkflowRunID, &task.TaskKey, &task.ScriptVersionID, &task.DependsOn, &task.InputSnapshot, &task.TimeoutSeconds, &task.State, &task.CreatedAt, &task.StartedAt, &task.FinishedAt, &task.ExitCode, &task.Logs, &task.Error); err != nil {
+		if err := rows.Scan(&task.ID, &task.WorkflowRunID, &task.TaskKey, &task.TaskName, &task.ScriptVersionID, &task.DependsOn, &task.InputSnapshot, &task.TimeoutSeconds, &task.State, &task.CreatedAt, &task.StartedAt, &task.FinishedAt, &task.ExitCode, &task.Logs, &task.Error); err != nil {
 			return WorkflowRun{}, err
 		}
 		result.Tasks = append(result.Tasks, task)

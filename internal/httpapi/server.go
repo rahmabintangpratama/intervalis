@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/auth"
 	"github.com/intervalis/intervalis/internal/config"
 	"github.com/intervalis/intervalis/internal/store"
 )
@@ -45,6 +46,11 @@ type heartbeatRequest struct {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("GET /api/v1/auth/status", s.authStatus)
+	mux.HandleFunc("POST /api/v1/auth/setup", s.authSetup)
+	mux.HandleFunc("POST /api/v1/auth/login", s.authLogin)
+	mux.Handle("POST /api/v1/auth/logout", s.public(http.HandlerFunc(s.authLogout)))
+	mux.Handle("GET /api/v1/auth/me", s.public(http.HandlerFunc(s.authMe)))
 	mux.Handle("POST /api/v1/runs", s.public(http.HandlerFunc(s.createRun)))
 	mux.Handle("GET /api/v1/runtime-images", s.public(http.HandlerFunc(s.runtimeImages)))
 	mux.Handle("GET /api/v1/runs", s.public(http.HandlerFunc(s.listRuns)))
@@ -92,7 +98,45 @@ func requestLimits(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) public(next http.Handler) http.Handler { return bearer(s.Config.PublicToken, next) }
+func (s *Server) public(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setNoStore(w)
+		cookie, err := r.Cookie(sessionCookieName)
+		if err != nil || cookie.Value == "" {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		if s.Store == nil {
+			writeError(w, http.StatusServiceUnavailable, "authentication store is unavailable")
+			return
+		}
+		ctx, cancel := httpTimeout(r, 3*time.Second)
+		defer cancel()
+		session, err := s.Store.GetSession(ctx, auth.HashToken(cookie.Value))
+		if err != nil {
+			if !store.IsNoRows(err) {
+				writeError(w, http.StatusServiceUnavailable, "could not validate session")
+				return
+			}
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		if isUnsafeMethod(r.Method) {
+			if !s.validOrigin(r) {
+				writeError(w, http.StatusForbidden, "request origin is not allowed")
+				return
+			}
+			csrfCookie, cookieErr := r.Cookie(csrfCookieName)
+			csrfHeader := r.Header.Get(csrfHeaderName)
+			if cookieErr != nil || csrfHeader == "" || !constantStringEqual(csrfCookie.Value, csrfHeader) ||
+				!constantStringEqual(auth.HashToken(csrfHeader), session.CSRFHash) {
+				writeError(w, http.StatusForbidden, "valid CSRF token required")
+				return
+			}
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authUserContextKey{}, session.User)))
+	})
+}
 func (s *Server) runner(next http.Handler) http.Handler { return bearer(s.Config.RunnerToken, next) }
 func bearer(token string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

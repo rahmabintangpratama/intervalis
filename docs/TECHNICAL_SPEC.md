@@ -17,6 +17,8 @@ Core entities: Workspace, User/Role, Script, ScriptVersion, RuntimeProfile, Work
 
 Published versions are immutable. Runs snapshot version IDs, digests, non-secret parameters, resolved runtime/image digests, schedule occurrence/data interval, and policy inputs. Secret values stay encrypted and are resolved only for authorized execution; snapshots store references/version identifiers, never plaintext.
 
+Task-run records copy the published task display name and stable task key at creation, so history remains understandable after later draft edits. Pre-migration rows may use their task key as the display name.
+
 Use foreign keys, unique occurrence identity, state constraints where feasible, bounded transactions, and indexes matching claim/reconcile/retention queries. Keep app DB pool/concurrency bounded. Migrations use a controlled DDL identity; runtime role should not be superuser and should receive only necessary privileges.
 
 ## State and queue semantics
@@ -37,7 +39,7 @@ Delivery is at-least-once across relevant failure windows. Fencing protects Inte
 
 Public UI API and private Runner API are separate trust boundaries. Use versioned JSON contracts, request/response validation, size limits, deadlines, explicit errors, request IDs, and authorization on every operation. Private endpoints require per-runner authentication and bind every heartbeat, log, result, cancellation acknowledgement and capacity report to a valid runner/lease/fencing generation. Task outputs are size/type validated.
 
-The current public API includes ad-hoc runs, script/workflow definition CRUD and publication, manual workflow runs, schedule create/list/enable/disable, and scheduled-occurrence history. Schedule occurrences pin an immutable workflow version. Private Runner routes cover status, claim, ownership validation, heartbeat, and completion and validate the configured bearer token, runner identity, lease, and fencing generation. Core serializes claims and enforces one fixed aggregate running task in this V1 build. This is an early single-runner contract; per-runner credential-to-identity registration and a deployment-configured aggregate reservation policy are required before operating multiple independently trusted runners. Workspace authorization/RBAC, cancellation, retry, backfill, schedule editing/history, inputs/outputs, secrets, artifacts and administration routes remain incomplete. Never expose secret plaintext or privileged runner credentials to browser clients.
+The public API uses a one-time setup credential to create the initial administrator, Argon2id password hashes, opaque hashed 12-hour PostgreSQL sessions, `HttpOnly`/`SameSite=Strict` cookies, and a CSRF cookie/header pair with Origin validation for unsafe requests. The legacy public bearer token is not accepted. Runner authentication remains on its separate bearer credential. The current public API also includes ad-hoc runs, script/workflow definition CRUD and publication, manual workflow runs, schedule create/list/enable/disable, and scheduled-occurrence history. Schedule occurrences pin an immutable workflow version. Private Runner routes validate the configured bearer token, runner identity, lease, and fencing generation; this remains a single-runner identity contract. Core serializes claims and enforces one fixed aggregate running task in this V1 build. Multi-user/workspace ownership and RBAC, per-runner credential registration, cancellation, retry, backfill, schedule editing/history, inputs/outputs, secrets, artifacts and administration routes remain incomplete. Never expose secret plaintext or privileged runner credentials to browser clients.
 
 ## Scheduler and calendar
 
@@ -45,7 +47,7 @@ Persist cron expression, IANA timezone, pinned workflow version, policy and curs
 
 ## Execution contract and OCI lifecycle
 
-Runner currently supports Python source from an immutable script version and starts a digest-pinned image with non-root UID, read-only root FS, no network, no added capabilities, bounded PID/CPU/memory/tmpfs/deadline, and capped attached stdout/stderr. Docker's persistent log driver is disabled for task containers. Runtime profiles, multi-language runtimes, JSON input/output mapping, usage reporting, and artifact manifests are not implemented.
+Runner supports Python and Node.js source from immutable script versions and starts a digest-pinned image with an explicitly allowlisted interpreter, non-root UID, read-only root FS, no network, no added capabilities, bounded PID/CPU/memory/tmpfs/deadline, and capped attached stdout/stderr. Docker's persistent log driver is disabled for task containers. This contract passes source through stdin and captures text logs; runtime profiles, JSON input/output mapping, usage reporting, and artifact manifests are not implemented.
 
 Cancellation request is not completion: send termination, wait bounded grace, then force-kill the attempt container and verify it stopped. Persist result before removal; cleanup is idempotent and reconciliation detects orphan containers by labels tied to attempt ID. Startup/pull cost and dependency preparation are observable. Warm caches must remain bounded. No custom executor framework until a second backend is an actual requirement.
 
@@ -57,7 +59,7 @@ V1 uses deterministic defaults, system headroom, one Core-enforced aggregate slo
 
 ## Security
 
-Initial users are trusted internal users, but scripts/dependencies may be faulty or malicious. Control plane and execution plane are separated. Never mount Docker socket into task containers or expose it through Core. Rootful Docker control by Runner is host-administrative; use a dedicated runner host for higher-risk workloads. Validate rootless mode and cgroup delegation before relying on it.
+The current account model has one administrator; workspace isolation and multi-user authorization are not implemented. Scripts/dependencies may be faulty or malicious. Control plane and execution plane are separated. Never mount Docker socket into task containers or expose it through Core. Rootful Docker control by Runner is host-administrative; use a dedicated runner host for higher-risk workloads. Validate rootless mode and cgroup delegation before relying on it.
 
 Enforce workspace authorization server-side, runner enrollment/authentication and rotation, scoped secret access, redaction, audit, image digest pinning, network egress restrictions, non-privileged containers, read-only/ephemeral filesystem, resource/process/deadline limits, artifact authorization, and backup/restore. OCI containers alone are insufficient for hostile multi-tenant isolation.
 

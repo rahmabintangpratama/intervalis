@@ -42,10 +42,17 @@ Owner refinements supersede older frame styling:
 - Remove redundant application footer/status material.
 - Mobile buttons look proportional and compact while preserving accessible target size.
 - Light/dark themes share component behavior and contrast.
+- Task/run counts use correct singular and plural labels. Keep a task's primary name once; IDs are secondary metadata, visually truncated only with full-value access and copy support.
+- Dropdown indicators use fixed placement and balanced trailing padding. Navigation, selected DAG nodes, icons, statuses, and metadata keep stable alignment at narrow widths.
+- Avoid redundant explanatory text, repeated status material, and nested bordered cards that do not communicate a distinct grouping.
 
 ## Interaction, accessibility, quality
 
 Use semantic HTML, keyboard navigation, visible focus, dialog focus trap/return/Escape, labels/errors, screen-reader status updates, reduced-motion support and permission-aware actions. Target WCAG contrast of 4.5:1 normal text and 3:1 large text/non-text controls; test 200% zoom and long identifiers. Review keyboard-only and screen-reader flows.
+
+Do not use blocking JavaScript browser dialogs for application workflows. Use native HTML `<dialog>` semantics where practical with action-specific title, affected resource, concise consequence, explicit cancel/confirm actions, pending duplicate-submit protection, error feedback, focus restoration, keyboard support, and accessible names/descriptions. Expose stable, ordinary DOM controls for browser automation. Use inline errors, banners, or non-blocking notifications for routine outcomes instead of modal alerts.
+
+Authentication screens use the existing operational visual identity. Initial setup collects the one-time deployment token, administrator email, and password confirmation; sign-in uses the same shared field/button patterns. Never persist passwords or display setup/session credentials after submission.
 
 Apply relevant Anti-Slop principles as a filter for generic UI/copy/code, not as the visual direction: the Doop handoff supplies Intervalis direction; automation cannot replace actual rendered review. Avoid dead buttons, invented demo data presented as real, generic gradients, repetitive cards, vague labels, and inaccessible states. Review at the six viewports in both themes and test working interactions. Reference: [anti-slop](https://github.com/miqdadbadjuber/anti-slop).
 
