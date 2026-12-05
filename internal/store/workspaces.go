@@ -8,12 +8,15 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var ErrWorkspaceAccess = errors.New("workspace access denied")
 var ErrWorkspaceOwnerRequired = errors.New("workspace owner permission required")
 var ErrLastWorkspaceOwner = errors.New("cannot remove or demote the last workspace owner")
 var ErrInvalidWorkspaceName = errors.New("workspace name must contain between 1 and 120 characters")
+var ErrWorkspaceNotEmpty = errors.New("workspace must contain no resources before it can be deleted")
+var ErrDefaultWorkspace = errors.New("the default workspace cannot be deleted")
 
 const workspaceMutationAdvisoryLock int64 = 721490384110
 
@@ -176,6 +179,77 @@ func (s *Store) RenameWorkspace(ctx context.Context, workspaceID, actor uuid.UUI
 		return Workspace{}, err
 	}
 	return item, nil
+}
+
+// DeleteWorkspace removes an empty workspace while preserving its audit trail.
+// Memberships are removed with the workspace; workspace-owned resources are never cascaded.
+func (s *Store) DeleteWorkspace(ctx context.Context, workspaceID, actor uuid.UUID, instanceAdmin bool) error {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, workspaceMutationAdvisoryLock); err != nil {
+		return err
+	}
+	var name, slug string
+	err = tx.QueryRow(ctx, `SELECT name,slug FROM workspaces WHERE id=$1 FOR UPDATE`, workspaceID).Scan(&name, &slug)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrWorkspaceAccess
+	}
+	if err != nil {
+		return err
+	}
+	if !instanceAdmin {
+		var role string
+		err = tx.QueryRow(ctx, `SELECT role FROM workspace_memberships WHERE workspace_id=$1 AND user_id=$2 FOR UPDATE`, workspaceID, actor).Scan(&role)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrWorkspaceAccess
+		}
+		if err != nil {
+			return err
+		}
+		if role != "owner" {
+			return ErrWorkspaceOwnerRequired
+		}
+	}
+	if slug == "default" {
+		return ErrDefaultWorkspace
+	}
+	var hasResources bool
+	err = tx.QueryRow(ctx, `SELECT
+		EXISTS(SELECT 1 FROM script_definitions WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM script_versions WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM workflow_definitions WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM workflow_versions WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM schedules WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM schedule_revisions WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM scheduled_occurrences WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM workflow_runs WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM workflow_task_runs WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM execution_attempts WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM execution_artifacts WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM workspace_connections WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM workspace_secrets WHERE workspace_id=$1) OR
+		EXISTS(SELECT 1 FROM workspace_secret_versions WHERE workspace_id=$1)`, workspaceID).Scan(&hasResources)
+	if err != nil {
+		return err
+	}
+	if hasResources {
+		return ErrWorkspaceNotEmpty
+	}
+	workspaceCtx := WithWorkspace(ctx, Workspace{ID: workspaceID, Name: name})
+	if err := insertAudit(workspaceCtx, tx, actor, "workspace.deleted", "workspace", workspaceID.String(), map[string]string{"name": name}); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM workspaces WHERE id=$1`, workspaceID); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+			return ErrWorkspaceNotEmpty
+		}
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) ListWorkspaceMembers(ctx context.Context, workspaceID, actor uuid.UUID, instanceAdmin bool) ([]WorkspaceMember, error) {

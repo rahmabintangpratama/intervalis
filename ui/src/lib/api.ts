@@ -346,6 +346,10 @@ export class IntervalisApi {
     return payload.workspace;
   }
 
+  async deleteWorkspace(id: string): Promise<void> {
+    await this.request<void>(`/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
   async listWorkspaceMembers(workspaceID: string): Promise<WorkspaceMemberRecord[]> {
     const payload = await this.request<{ items?: WorkspaceMemberRecord[] }>(`/workspaces/${encodeURIComponent(workspaceID)}/members`);
     return payload.items ?? [];

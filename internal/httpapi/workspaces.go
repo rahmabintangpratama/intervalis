@@ -13,10 +13,40 @@ func RegisterWorkspaceRoutes(mux *http.ServeMux, s *Server) {
 	mux.Handle("GET /api/v1/workspaces", s.public(http.HandlerFunc(s.listWorkspaces)))
 	mux.Handle("POST /api/v1/workspaces", s.public(http.HandlerFunc(s.createWorkspace)))
 	mux.Handle("PUT /api/v1/workspaces/{id}", s.public(http.HandlerFunc(s.renameWorkspace)))
+	mux.Handle("DELETE /api/v1/workspaces/{id}", s.public(http.HandlerFunc(s.deleteWorkspace)))
 	mux.Handle("POST /api/v1/workspaces/{id}/members", s.public(http.HandlerFunc(s.addWorkspaceMember)))
 	mux.Handle("GET /api/v1/workspaces/{id}/members", s.public(http.HandlerFunc(s.listWorkspaceMembers)))
 	mux.Handle("PUT /api/v1/workspaces/{id}/members/{user_id}", s.public(http.HandlerFunc(s.setWorkspaceMember)))
 	mux.Handle("DELETE /api/v1/workspaces/{id}/members/{user_id}", s.public(http.HandlerFunc(s.removeWorkspaceMember)))
+}
+
+func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
+	workspaceID, ok := parseWorkspacePath(w, r)
+	if !ok {
+		return
+	}
+	actor, ok := currentUser(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 8*time.Second)
+	defer cancel()
+	err := s.Store.DeleteWorkspace(ctx, workspaceID, actor.ID, actor.Role == "admin")
+	switch {
+	case errors.Is(err, store.ErrWorkspaceAccess):
+		writeError(w, http.StatusNotFound, "workspace not found")
+	case errors.Is(err, store.ErrWorkspaceOwnerRequired):
+		writeError(w, http.StatusForbidden, "workspace owner permission required")
+	case errors.Is(err, store.ErrWorkspaceNotEmpty):
+		writeError(w, http.StatusConflict, "workspace must have no scripts, workflows, schedules, runs, connections, secrets, or artifacts before it can be deleted")
+	case errors.Is(err, store.ErrDefaultWorkspace):
+		writeError(w, http.StatusConflict, "the default workspace cannot be deleted")
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "could not delete workspace")
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 func (s *Server) renameWorkspace(w http.ResponseWriter, r *http.Request) {

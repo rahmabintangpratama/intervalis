@@ -223,6 +223,22 @@
     } finally { workspaceSaving = false; }
   }
 
+  async function workspaceDeleted(workspaceID: string) {
+    workspaces = workspaces.filter((item) => item.id !== workspaceID);
+    const next = workspaces[0];
+    selectedWorkspaceID = next?.id ?? '';
+    api.setSelectedWorkspace(next?.id ?? null);
+    workspaceMembersOpen = false;
+    workspaceRevision += 1;
+    runs = [];
+    selectedRun = null;
+    resourceStatus = null;
+    resourceStatusError = '';
+    path = '/runs';
+    history.replaceState({}, '', '/runs');
+    await loadCurrentRoute();
+  }
+
   function follow(event: MouseEvent, destination: string) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -516,7 +532,7 @@
         {#if workspaceCreateOpen}<form class="workspace-create-panel" onsubmit={createWorkspace}><div><label for="workspace-name">New workspace name</label><input id="workspace-name" class="text-input" bind:value={workspaceName} maxlength="120" required /><small>You will be added as its owner.</small></div><div class="workspace-create-actions"><button type="button" class="button quiet" onclick={() => { workspaceCreateOpen = false; workspaceName = ''; }}>Dismiss</button><button type="submit" class="button primary" disabled={workspaceSaving}>{workspaceSaving ? 'Creating…' : 'Create workspace'}</button></div>{#if workspaceError}<p role="alert" class="form-error">{workspaceError}</p>{/if}</form>{/if}
         {#if selectedWorkspaceID}
       {#if activeView === 'workspace-settings' && (activeWorkspaceRole === 'owner' || identity?.role === 'admin')}
-        <WorkspaceSettings {api} workspace={workspaces.find((item) => item.id === selectedWorkspaceID)!} onSaved={(updated) => { workspaces = workspaces.map((item) => item.id === updated.id ? updated : item).sort((left, right) => left.name.localeCompare(right.name)); }} onConnect={expireSession} />
+        <WorkspaceSettings {api} workspace={workspaces.find((item) => item.id === selectedWorkspaceID)!} onSaved={(updated) => { workspaces = workspaces.map((item) => item.id === updated.id ? updated : item).sort((left, right) => left.name.localeCompare(right.name)); }} onDeleted={workspaceDeleted} onConnect={expireSession} />
       {:else if activeView === 'workspace-settings'}
         <section class="feedback error-panel" role="alert"><div><h2>Workspace owner access required</h2><p>Your account cannot change workspace settings.</p></div></section>
       {:else if activeView === 'retention' && identity?.role === 'admin'}
