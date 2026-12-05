@@ -59,6 +59,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PATCH /api/v1/users/{id}", s.public(s.adminOnly(http.HandlerFunc(s.updateUser))))
 	mux.Handle("GET /api/v1/audit-events", s.public(s.adminOnly(http.HandlerFunc(s.listAuditEvents))))
 	mux.Handle("POST /api/v1/runs", s.public(s.operatorOnly(http.HandlerFunc(s.createRun))))
+	mux.Handle("POST /api/v1/runs/{id}/cancel", s.public(s.operatorOnly(http.HandlerFunc(s.cancelRun))))
 	mux.Handle("GET /api/v1/runtime-images", s.public(http.HandlerFunc(s.runtimeImages)))
 	mux.Handle("GET /api/v1/runs", s.public(http.HandlerFunc(s.listRuns)))
 	mux.Handle("GET /api/v1/runs/{id}", s.public(http.HandlerFunc(s.getRun)))
@@ -330,7 +331,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := httpTimeout(r, 5*time.Second)
 	defer cancel()
-	err := s.Store.Heartbeat(ctx, id, req.RunnerID, req.FencingToken, s.Config.LeaseDuration)
+	cancelRequested, err := s.Store.Heartbeat(ctx, id, req.RunnerID, req.FencingToken, s.Config.LeaseDuration)
 	if errors.Is(err, store.ErrNotOwned) {
 		writeError(w, http.StatusConflict, "attempt ownership lost")
 		return
@@ -339,7 +340,43 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "heartbeat failed")
 		return
 	}
+	if cancelRequested {
+		w.Header().Set("X-Intervalis-Cancel", "true")
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid run id")
+		return
+	}
+	actor, ok := r.Context().Value(authUserContextKey{}).(store.AuthUser)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 8*time.Second)
+	defer cancel()
+	state, err := s.Store.RequestCancel(ctx, id, actor.ID)
+	if store.IsNoRows(err) {
+		writeError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if errors.Is(err, store.ErrNotCancelable) {
+		writeError(w, http.StatusConflict, "run is already terminal")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not request cancellation")
+		return
+	}
+	status := http.StatusAccepted
+	if state == "cancelled" {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, map[string]string{"id": id.String(), "state": state})
 }
 
 func (s *Server) ownership(w http.ResponseWriter, r *http.Request) {

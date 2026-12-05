@@ -6,7 +6,7 @@
   import {
     ApiError, type IntervalisApi, type ScriptInput, type ScriptRecord, type ScriptVersion,
     type WorkflowDefinition, type WorkflowRecord, type WorkflowTask, type WorkflowVersion,
-    type ValidationIssue, type WorkflowRunRecord
+    type ValidationIssue, type WorkflowRunRecord, type WorkflowTaskRun
   } from './lib/api';
   import { timeLabel } from './lib/format';
 
@@ -508,6 +508,22 @@
     } finally { confirmationPending = false; }
   }
 
+  function askToCancelTask(taskRun: WorkflowTaskRun) {
+    if (!canOperate || !taskRun.execution_attempt_id) return;
+    requestConfirmation({
+      title: 'Cancel this task attempt?',
+      description: 'Intervalis requests Runner termination. The task remains cancellation requested until the container is stopped and the result is persisted.',
+      resource: taskRun.task_name || taskRun.task_key,
+      consequence: 'Other independent tasks may continue. External side effects cannot be rolled back.',
+      confirmLabel: 'Request cancellation'
+    }, async () => {
+      await api.cancelRun(taskRun.execution_attempt_id!);
+      if (!workflowRun) return;
+      workflowRun = await api.getWorkflowRun(workflowRun.id);
+      scheduleWorkflowRunPoll(workflowRun.id);
+    });
+  }
+
   function scheduleWorkflowRunPoll(id: string) {
     if (workflowRunTimer) clearTimeout(workflowRunTimer);
     if (path !== '/workflow-runs/' + id) return;
@@ -581,7 +597,7 @@
       {:else}<ol class="task-list run-task-list">{#each workflowRun.tasks as taskRun (taskRun.id)}
         <li class="task-card"><div class="task-card-head">
           <div class="task-identity"><strong title={taskRun.task_name || taskRun.task_key}>{taskRun.task_name || taskRun.task_key}</strong></div>
-          <span class="state-text" class:success={taskRun.state === 'succeeded'} class:danger={taskRun.state === 'failed'} class:running={['queued','starting','running'].includes(taskRun.state)}><span class="state-dot"></span>{taskRun.state.replaceAll('_', ' ')}</span>
+          <div class="task-run-actions"><span class="state-text" class:success={taskRun.state === 'succeeded'} class:danger={taskRun.state === 'failed'} class:running={['queued','starting','running','cancel_requested'].includes(taskRun.state)}><span class="state-dot"></span>{taskRun.state.replaceAll('_', ' ')}</span>{#if canOperate && taskRun.execution_attempt_id && ['queued','running'].includes(taskRun.state)}<button class="button quiet compact" onclick={() => askToCancelTask(taskRun)}>Cancel task</button>{/if}</div>
         </div>
           <div class="task-run-identifiers"><span class="run-id-line"><span class="eyebrow">Task key</span><IdentifierValue value={taskRun.task_key} label="task key" /></span><span class="run-id-line"><span class="eyebrow">Task run ID</span><IdentifierValue value={taskRun.id} label="task run ID" /></span><span class="run-id-line"><span class="eyebrow">Script version</span><IdentifierValue value={taskRun.script_version_id} label="script version ID" /></span>{#if taskRun.execution_attempt_id}<span class="run-id-line"><span class="eyebrow">Execution attempt ID</span><IdentifierValue value={taskRun.execution_attempt_id} label="execution attempt ID" /></span>{:else}<span class="run-attempt-pending">No attempt yet</span>{/if}</div>
           <dl class="task-run-meta"><div><dt>Depends on</dt><dd>{(taskRun.depends_on ?? []).join(', ') || 'None'}</dd></div><div><dt>Timeout</dt><dd>{taskRun.timeout_seconds}s</dd></div><div><dt>Started</dt><dd>{timeLabel(taskRun.started_at)}</dd></div><div><dt>Finished</dt><dd>{timeLabel(taskRun.finished_at)}</dd></div>{#if taskRun.exit_code !== undefined && taskRun.exit_code !== null}<div><dt>Exit code</dt><dd>{taskRun.exit_code}</dd></div>{/if}</dl>
@@ -793,6 +809,7 @@
   .task-run-identifiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 7px 14px; margin: 0 0 10px; }
   .run-attempt-pending { align-self: end; color: var(--muted); font-size: 10px; }
   .run-task-list .state-text { justify-self: end; white-space: nowrap; }
+  .task-run-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .task-run-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 10px 14px; margin: 0; border-top: 1px solid var(--line); padding: 10px 0 0; color: var(--muted); font-size: 10px; }
   .task-run-meta > div { min-width: 0; }
   .task-run-meta dt { margin: 0 0 3px; color: var(--muted); font-size: 9px; }

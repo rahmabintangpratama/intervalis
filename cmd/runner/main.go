@@ -399,7 +399,8 @@ func (r *runner) execute(parent context.Context, a store.Attempt) {
 	taskCtx, cancel := context.WithTimeout(parent, time.Duration(a.TimeoutSeconds)*time.Second)
 	defer cancel()
 	heartbeatLost := make(chan error, 1)
-	go r.monitorHeartbeat(taskCtx, cancel, a, heartbeatLost, 8*time.Second, 3*time.Second, 2, 22*time.Second)
+	cancelRequested := make(chan struct{}, 1)
+	go r.monitorHeartbeat(taskCtx, cancel, a, heartbeatLost, 8*time.Second, 3*time.Second, 2, 22*time.Second, cancelRequested)
 	name := fmt.Sprintf("intervalis-%s-%d", id, a.FencingToken)
 	// Remove containers from older owners only after this attempt was reclaimed.
 	entrypoint, runtimeErr := runtimeEntrypoint(a.Runtime)
@@ -420,14 +421,23 @@ func (r *runner) execute(parent context.Context, a store.Attempt) {
 	exit := 0
 	msg := ""
 	var hbErr error
+	wasCancelled := false
 	select {
 	case hbErr = <-heartbeatLost:
+	default:
+	}
+	select {
+	case <-cancelRequested:
+		wasCancelled = true
 	default:
 	}
 	if taskCtx.Err() != nil {
 		if errors.Is(taskCtx.Err(), context.DeadlineExceeded) {
 			state = "timed_out"
 			msg = "execution timeout"
+		} else if wasCancelled {
+			state = "cancelled"
+			msg = "execution cancelled by operator"
 		} else {
 			state = "failed"
 			msg = "runner stopped execution"
@@ -490,7 +500,7 @@ func completionContext(parent context.Context) (context.Context, context.CancelF
 	return context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
 }
 
-func (r *runner) monitorHeartbeat(ctx context.Context, cancel context.CancelFunc, a store.Attempt, lost chan<- error, interval, requestTimeout time.Duration, maxFailures int, maxSilence time.Duration) {
+func (r *runner) monitorHeartbeat(ctx context.Context, cancel context.CancelFunc, a store.Attempt, lost chan<- error, interval, requestTimeout time.Duration, maxFailures int, maxSilence time.Duration, cancelSignals ...chan<- struct{}) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	lastAck := time.Now()
@@ -535,6 +545,16 @@ func (r *runner) monitorHeartbeat(ctx context.Context, cancel context.CancelFunc
 			if resp.StatusCode == http.StatusNoContent {
 				failures = 0
 				lastAck = time.Now()
+				if resp.Header.Get("X-Intervalis-Cancel") == "true" {
+					if len(cancelSignals) > 0 {
+						select {
+						case cancelSignals[0] <- struct{}{}:
+						default:
+						}
+					}
+					cancel()
+					return
+				}
 				continue
 			}
 			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusConflict || (resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests) {

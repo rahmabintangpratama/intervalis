@@ -214,7 +214,7 @@ func completeWorkflowTaskTx(ctx context.Context, tx pgx.Tx, taskRunID uuid.UUID,
 	if err := tx.QueryRow(ctx, `SELECT id FROM workflow_runs WHERE id=$1 FOR UPDATE`, runID).Scan(&runID); err != nil {
 		return err
 	}
-	if state != "succeeded" && state != "failed" && state != "timed_out" && state != "unknown" {
+	if state != "succeeded" && state != "failed" && state != "timed_out" && state != "unknown" && state != "cancelled" {
 		return fmt.Errorf("invalid workflow task terminal state %q", state)
 	}
 	_, err = tx.Exec(ctx, `UPDATE workflow_task_runs SET state=$2,exit_code=$3,logs=$4,error=$5,finished_at=clock_timestamp() WHERE id=$1`, taskRunID, state, exitCode, logs, message)
@@ -319,7 +319,7 @@ func skipBlockedDependentsTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID, fa
 			err := tx.QueryRow(ctx, `SELECT EXISTS (
 				SELECT 1 FROM unnest($2::text[]) AS dependency(task_key)
 				JOIN workflow_task_runs d ON d.workflow_run_id=$1 AND d.task_key=dependency.task_key
-				WHERE d.state IN ('failed','timed_out','unknown','skipped')
+				WHERE d.state IN ('failed','timed_out','unknown','cancelled','skipped')
 			)`, runID, item.dependsOn).Scan(&hasFailedDependency)
 			if err != nil {
 				return err
@@ -341,12 +341,14 @@ func skipBlockedDependentsTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID, fa
 }
 
 func closeWorkflowRunIfTerminalTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) error {
-	var pending, failures, unknown int
+	var pending, failures, unknown, cancelled, skipped int
 	err := tx.QueryRow(ctx, `SELECT
-		count(*) FILTER (WHERE state IN ('waiting','queued','running')),
-		count(*) FILTER (WHERE state IN ('failed','timed_out','skipped')),
-		count(*) FILTER (WHERE state='unknown')
-		FROM workflow_task_runs WHERE workflow_run_id=$1`, runID).Scan(&pending, &failures, &unknown)
+		count(*) FILTER (WHERE state IN ('waiting','queued','running','cancel_requested')),
+		count(*) FILTER (WHERE state IN ('failed','timed_out')),
+		count(*) FILTER (WHERE state='unknown'),
+		count(*) FILTER (WHERE state='cancelled'),
+		count(*) FILTER (WHERE state='skipped')
+		FROM workflow_task_runs WHERE workflow_run_id=$1`, runID).Scan(&pending, &failures, &unknown, &cancelled, &skipped)
 	if err != nil {
 		return err
 	}
@@ -358,7 +360,11 @@ func closeWorkflowRunIfTerminalTx(ctx context.Context, tx pgx.Tx, runID uuid.UUI
 		state = "unknown"
 	} else if failures > 0 {
 		state = "failed"
+	} else if cancelled > 0 {
+		state = "cancelled"
+	} else if skipped > 0 {
+		state = "failed"
 	}
-	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET state=$2,finished_at=COALESCE(finished_at,clock_timestamp()),error=CASE WHEN $2='failed' THEN 'one or more tasks failed or were skipped' WHEN $2='unknown' THEN 'one or more task outcomes are unknown' ELSE error END WHERE id=$1 AND state IN ('queued','running')`, runID, state)
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET state=$2,finished_at=COALESCE(finished_at,clock_timestamp()),error=CASE WHEN $2='failed' THEN 'one or more tasks failed or were skipped' WHEN $2='unknown' THEN 'one or more task outcomes are unknown' WHEN $2='cancelled' THEN 'one or more tasks were cancelled' ELSE error END WHERE id=$1 AND state IN ('queued','running')`, runID, state)
 	return err
 }

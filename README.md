@@ -16,9 +16,10 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. This reposi
 - Atomically claim queued work with a lease and fencing token.
 - Execute Python or Node.js source from stdin in an isolated Docker container with no network, read-only root filesystem, non-root UID, PID/memory/CPU limits, timeout, no persistent Docker log driver, and bounded captured output.
 - Inspect run status and output, including timeout outcomes.
+- Cancel queued ad-hoc runs or individual workflow task attempts immediately, or request termination of a running attempt; a running request remains pending until Runner confirms container termination and persists the result.
 - Serve the compiled frontend from Core with no persistent Node.js process.
 
-Execution uses one aggregate slot by default and represents uncertain outcomes as `unknown` instead of automatically replaying them. All accounts currently share the same instance data; workspaces and workspace isolation are not implemented. Provision accounts only for people trusted with every resource in the instance. Cancellation/retry actions, backfill, task input/output mappings, connections/secrets, artifacts, structured outputs, retention administration, and multi-runner registration also remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
+Execution uses one aggregate slot by default and represents uncertain outcomes as `unknown` instead of automatically replaying them. Cancellation is available for ad-hoc runs and individual workflow task attempts; cancellation of an entire workflow and operator reconciliation actions are not implemented yet. All accounts currently share the same instance data; workspaces and workspace isolation are not implemented. Provision accounts only for people trusted with every resource in the instance. Retry/rerun, backfill, task input/output mappings, connections/secrets, artifacts, structured outputs, retention administration, and multi-runner registration also remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
 
 ## Requirements
 

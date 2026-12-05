@@ -42,6 +42,28 @@ func TestHeartbeatRejectsOwnershipImmediately(t *testing.T) {
 	}
 }
 
+func TestHeartbeatCancellationSignalStopsTaskContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Intervalis-Cancel", "true")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	r := &runner{cfg: config.Config{RunnerAddr: srv.URL, RunnerID: "runner-test", RunnerToken: "runner-token"}, client: srv.Client()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lost := make(chan error, 1)
+	cancelled := make(chan struct{}, 1)
+	go r.monitorHeartbeat(ctx, cancel, store.Attempt{ID: uuid.New(), FencingToken: 1}, lost, 5*time.Millisecond, 50*time.Millisecond, 2, 100*time.Millisecond, cancelled)
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("runner did not receive the cancellation signal")
+	}
+	if ctx.Err() == nil {
+		t.Fatal("cancellation signal did not stop the task context")
+	}
+}
+
 func TestCompletionPersistsAfterRunnerShutdownCancellation(t *testing.T) {
 	var received atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

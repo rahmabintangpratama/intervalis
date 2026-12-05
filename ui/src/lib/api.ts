@@ -207,6 +207,10 @@ export class IntervalisApi {
     return payload.items ?? [];
   }
 
+  async cancelRun(id: string): Promise<{ id: string; state: string }> {
+    return this.request('/runs/' + encodeURIComponent(id) + '/cancel', { method: 'POST', body: '{}' });
+  }
+
   async setup(email: string, password: string, setupToken: string): Promise<void> {
     await this.request('/auth/setup', { method: 'POST', body: JSON.stringify({ email, password, setup_token: setupToken }) });
   }

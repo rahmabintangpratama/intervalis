@@ -20,6 +20,7 @@ import (
 var migrationFiles embed.FS
 
 var ErrNotOwned = errors.New("attempt ownership lost")
+var ErrNotCancelable = errors.New("attempt is already terminal")
 
 type Attempt struct {
 	ID                uuid.UUID  `json:"id"`
@@ -189,8 +190,8 @@ func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (
 	}
 	// An expired lease cannot prove whether external side effects occurred. Mark
 	// it unknown for explicit reconciliation instead of silently replaying it.
-	staleRows, err := tx.Query(ctx, `SELECT id,workflow_task_run_id FROM execution_attempts
-		WHERE state='running' AND lease_until < clock_timestamp()
+	staleRows, err := tx.Query(ctx, `SELECT id,workflow_task_run_id,state FROM execution_attempts
+		WHERE state IN ('running','cancel_requested') AND lease_until < clock_timestamp()
 		ORDER BY lease_until,id FOR UPDATE SKIP LOCKED LIMIT 32`)
 	if err != nil {
 		return Attempt{}, err
@@ -198,11 +199,12 @@ func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (
 	type staleAttempt struct {
 		id     uuid.UUID
 		taskID uuid.NullUUID
+		state  string
 	}
 	stale := make([]staleAttempt, 0)
 	for staleRows.Next() {
 		var item staleAttempt
-		if err := staleRows.Scan(&item.id, &item.taskID); err != nil {
+		if err := staleRows.Scan(&item.id, &item.taskID, &item.state); err != nil {
 			staleRows.Close()
 			return Attempt{}, err
 		}
@@ -214,11 +216,15 @@ func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (
 	}
 	staleRows.Close()
 	for _, item := range stale {
-		if _, err := tx.Exec(ctx, `UPDATE execution_attempts SET state='unknown',error='lease expired; outcome requires reconciliation',finished_at=clock_timestamp(),lease_until=NULL WHERE id=$1 AND state='running'`, item.id); err != nil {
+		message := "lease expired; outcome requires reconciliation"
+		if item.state == "cancel_requested" {
+			message = "cancellation was requested but the Runner lease expired before termination was confirmed; outcome requires reconciliation"
+		}
+		if _, err := tx.Exec(ctx, `UPDATE execution_attempts SET state='unknown',error=$2,finished_at=clock_timestamp(),lease_until=NULL WHERE id=$1 AND state IN ('running','cancel_requested')`, item.id, message); err != nil {
 			return Attempt{}, err
 		}
 		if item.taskID.Valid {
-			if err := completeWorkflowTaskTx(ctx, tx, item.taskID.UUID, "unknown", nil, "", "lease expired; outcome requires reconciliation"); err != nil {
+			if err := completeWorkflowTaskTx(ctx, tx, item.taskID.UUID, "unknown", nil, "", message); err != nil {
 				return Attempt{}, err
 			}
 		}
@@ -227,7 +233,7 @@ func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (
 	err = tx.QueryRow(ctx, `WITH candidate AS (
 		SELECT id FROM execution_attempts
 		WHERE state='queued'
-		AND (SELECT count(*) FROM execution_attempts WHERE state='running') < $3
+		AND (SELECT count(*) FROM execution_attempts WHERE state IN ('running','cancel_requested')) < $3
 		ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
 	), claimed AS (
 		UPDATE execution_attempts AS e SET state='running',runner_id=$1,
@@ -270,20 +276,71 @@ func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (
 	return a, nil
 }
 
-func (s *Store) Heartbeat(ctx context.Context, id uuid.UUID, runner string, fence int64, lease time.Duration) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE execution_attempts SET lease_until=clock_timestamp()+$4::interval WHERE id=$1 AND state='running' AND runner_id=$2 AND fencing_token=$3 AND lease_until >= clock_timestamp()`, id, runner, fence, lease.String())
+func (s *Store) Heartbeat(ctx context.Context, id uuid.UUID, runner string, fence int64, lease time.Duration) (bool, error) {
+	var cancelRequested bool
+	err := s.Pool.QueryRow(ctx, `UPDATE execution_attempts SET lease_until=clock_timestamp()+$4::interval WHERE id=$1 AND state IN ('running','cancel_requested') AND runner_id=$2 AND fencing_token=$3 AND lease_until >= clock_timestamp() RETURNING state='cancel_requested'`, id, runner, fence, lease.String()).Scan(&cancelRequested)
+	if IsNoRows(err) {
+		return false, ErrNotOwned
+	}
+	return cancelRequested, err
+}
+
+// RequestCancel makes queued work terminal immediately and asks a running
+// Runner to terminate at its next ownership heartbeat. It never treats a
+// request as evidence that a running container has stopped.
+func (s *Store) RequestCancel(ctx context.Context, id, actor uuid.UUID) (string, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
-		return err
+		return "", err
 	}
-	if tag.RowsAffected() != 1 {
-		return ErrNotOwned
+	defer tx.Rollback(ctx)
+	var state string
+	var taskID uuid.NullUUID
+	err = tx.QueryRow(ctx, `SELECT state,workflow_task_run_id FROM execution_attempts WHERE id=$1 FOR UPDATE`, id).Scan(&state, &taskID)
+	if err != nil {
+		return "", err
 	}
-	return nil
+	switch state {
+	case "queued":
+		if _, err = tx.Exec(ctx, `UPDATE execution_attempts SET state='cancelled',error='cancelled before execution',finished_at=clock_timestamp() WHERE id=$1 AND state='queued'`, id); err != nil {
+			return "", err
+		}
+		if err = insertAudit(ctx, tx, actor, "execution.cancelled", "execution_attempt", id.String(), map[string]string{"state": "queued"}); err != nil {
+			return "", err
+		}
+		if taskID.Valid {
+			if err = completeWorkflowTaskTx(ctx, tx, taskID.UUID, "cancelled", nil, "", "cancelled before execution"); err != nil {
+				return "", err
+			}
+		}
+		state = "cancelled"
+	case "running":
+		if _, err = tx.Exec(ctx, `UPDATE execution_attempts SET state='cancel_requested' WHERE id=$1 AND state='running'`, id); err != nil {
+			return "", err
+		}
+		if err = insertAudit(ctx, tx, actor, "execution.cancel_requested", "execution_attempt", id.String(), map[string]string{"state": "running"}); err != nil {
+			return "", err
+		}
+		if taskID.Valid {
+			if _, err = tx.Exec(ctx, `UPDATE workflow_task_runs SET state='cancel_requested' WHERE id=$1 AND state='running'`, taskID.UUID); err != nil {
+				return "", err
+			}
+		}
+		state = "cancel_requested"
+	case "cancel_requested":
+		// Idempotent request while Runner is still working through termination.
+	default:
+		return state, ErrNotCancelable
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return state, nil
 }
 
 func (s *Store) OwnsLiveLease(ctx context.Context, id uuid.UUID, runner string, fence int64) (bool, error) {
 	var valid bool
-	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM execution_attempts WHERE id=$1 AND state='running' AND runner_id=$2 AND fencing_token=$3 AND lease_until >= clock_timestamp())`, id, runner, fence).Scan(&valid)
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM execution_attempts WHERE id=$1 AND state IN ('running','cancel_requested') AND runner_id=$2 AND fencing_token=$3 AND lease_until >= clock_timestamp())`, id, runner, fence).Scan(&valid)
 	return valid, err
 }
 
@@ -312,11 +369,12 @@ func (s *Store) Complete(ctx context.Context, id uuid.UUID, runner string, fence
 	if a.State == state && a.RunnerID == runner && a.FencingToken == fence && sameExit && a.Logs == logs && a.Error == msg {
 		return tx.Commit(ctx)
 	}
-	if a.State != "running" || a.RunnerID != runner || a.FencingToken != fence || (!leaseValid && state != "unknown") {
+	validState := a.State == "running" || a.State == "cancel_requested"
+	if !validState || (state == "cancelled" && a.State != "cancel_requested") || a.RunnerID != runner || a.FencingToken != fence || (!leaseValid && state != "unknown") {
 		return ErrNotOwned
 	}
 	_, err = tx.Exec(ctx, `UPDATE execution_attempts SET state=$4,exit_code=$5,logs=$6,error=$7,finished_at=clock_timestamp(),lease_until=NULL
-		WHERE id=$1 AND state='running' AND runner_id=$2 AND fencing_token=$3`, id, runner, fence, state, exitCode, logs, msg)
+		WHERE id=$1 AND state IN ('running','cancel_requested') AND runner_id=$2 AND fencing_token=$3`, id, runner, fence, state, exitCode, logs, msg)
 	if err != nil {
 		return err
 	}
@@ -330,7 +388,7 @@ func (s *Store) Complete(ctx context.Context, id uuid.UUID, runner string, fence
 
 func IsNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
 func ValidateTerminal(state string) bool {
-	return state == "succeeded" || state == "failed" || state == "timed_out" || state == "unknown"
+	return state == "succeeded" || state == "failed" || state == "timed_out" || state == "unknown" || state == "cancelled"
 }
 func (a Attempt) String() string { return fmt.Sprintf("%s (%s)", a.ID, a.State) }
 

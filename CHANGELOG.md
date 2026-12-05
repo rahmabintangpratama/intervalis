@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added operator cancellation for ad-hoc executions with durable cancellation-request state, Runner heartbeat acknowledgment, verified container stop before terminal persistence, queued cancellation, audit events, and unknown-outcome recovery after lease expiry.
 - Added administrator-managed instance accounts with admin/operator/viewer roles, mutation authorization, session revocation on disable/reset, last-administrator safeguards, and an account audit view.
 - Added explicit development, dedicated, and shared resource admission profiles; shared-host admission remains strict while opt-in PSI fallback requires verified capacity and Docker enforcement.
 - Reported Runner admission telemetry and wait-state changes through an authenticated API and a Runs capacity panel, without repeating unchanged idle logs.

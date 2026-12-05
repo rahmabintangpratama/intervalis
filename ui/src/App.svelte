@@ -5,6 +5,7 @@
   import Definitions from './Definitions.svelte';
   import Schedules from './Schedules.svelte';
   import Users from './Users.svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './lib/Icon.svelte';
 
   const api = new IntervalisApi();
@@ -36,6 +37,9 @@
   let createError = '';
   let mobileMenuOpen = false;
   let copied = '';
+  let cancelDialogOpen = false;
+  let cancelPending = false;
+  let cancelError = '';
   let script = 'print("Intervalis task started")\n';
   let image = '';
   let timeoutSeconds = 300;
@@ -211,6 +215,21 @@
       detailError = errorMessage(error);
       if (error instanceof ApiError && error.status === 401) expireSession();
     }
+  }
+
+  async function requestRunCancellation() {
+    if (!selectedRun || cancelPending) return;
+    cancelPending = true;
+    cancelError = '';
+    const id = selectedRun.id;
+    try {
+      await api.cancelRun(id);
+      cancelDialogOpen = false;
+      await loadRun(id);
+    } catch (error) {
+      cancelError = errorMessage(error);
+      if (error instanceof ApiError && error.status === 401) expireSession();
+    } finally { cancelPending = false; }
   }
 
   function errorMessage(error: unknown) { return error instanceof Error ? error.message : 'An unexpected error occurred.'; }
@@ -463,7 +482,7 @@
         </form>
       {:else}
         {#if selectedRun}
-          <div class="page-heading detail-heading"><div><p class="eyebrow">Execution <span class="mono">{selectedRun.id}</span></p><h1>Run detail</h1><p class="page-description">Submitted {timeLabel(selectedRun.created_at)}</p></div><div class="heading-actions"><button class="button quiet" onclick={() => copyText(selectedRun!.id, 'Run ID copied')}>Copy run ID</button><button class="button quiet" onclick={() => navigate('/runs')}>All runs</button></div></div>
+          <div class="page-heading detail-heading"><div><p class="eyebrow">Execution <span class="mono">{selectedRun.id}</span></p><h1>Run detail</h1><p class="page-description">Submitted {timeLabel(selectedRun.created_at)}</p></div><div class="heading-actions">{#if canOperate && ['queued','running'].includes(selectedRun.state)}<button class="button danger" onclick={() => { cancelDialogOpen = true; cancelError = ''; }}>Cancel execution</button>{/if}<button class="button quiet" onclick={() => copyText(selectedRun!.id, 'Run ID copied')}>Copy run ID</button><button class="button quiet" onclick={() => navigate('/runs')}>All runs</button></div></div>
           {#if detailError}<div class="inline-error" role="alert">Latest update failed: {detailError}</div>{/if}
           <section class="detail-summary">
             <div class="summary-state"><span class="eyebrow">Current state</span><span class="state-text large" class:success={selectedRun.state === 'succeeded'} class:danger={selectedRun.state === 'failed'} class:running={['queued','starting','running'].includes(selectedRun.state)}><span class="state-dot"></span>{stateLabel(selectedRun.state)}</span></div>
@@ -494,5 +513,18 @@
     <a href="/schedules" class:current={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><Icon name="calendar" size="sm" /><span>Schedule</span></a>
     {#if canOperate}<a href="/runs/new" class:current={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><Icon name="plus" size="sm" /><span>New run</span></a>{/if}
   </nav>
+  <ConfirmDialog
+    open={cancelDialogOpen}
+    title="Cancel this execution?"
+    description="Intervalis will request termination from the Runner. The run remains in cancellation requested state until the container is stopped and the terminal result is persisted."
+    resource={selectedRun?.id ?? ''}
+    consequence="External side effects already performed by the script cannot be rolled back."
+    confirmLabel="Request cancellation"
+    destructive={true}
+    pending={cancelPending}
+    error={cancelError}
+    oncancel={() => { if (!cancelPending) cancelDialogOpen = false; }}
+    onconfirm={() => void requestRunCancellation()}
+  />
 </div>
 {/if}

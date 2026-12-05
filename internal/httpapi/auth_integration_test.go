@@ -167,6 +167,16 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if denied := request(http.MethodGet, "/api/v1/audit-events", "", viewerSession); denied.Code != http.StatusForbidden {
 		t.Fatalf("viewer could inspect administrative audit events: %d %s", denied.Code, denied.Body.String())
 	}
+	cancellable, err := st.Create(ctx, "python@sha256:"+strings.Repeat("a", 64), "print('cancel me')", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if denied := request(http.MethodPost, "/api/v1/runs/"+cancellable.ID.String()+"/cancel", "{}", viewerSession, viewerCSRF); denied.Code != http.StatusForbidden {
+		t.Fatalf("viewer could cancel execution: %d %s", denied.Code, denied.Body.String())
+	}
+	if cancelled := request(http.MethodPost, "/api/v1/runs/"+cancellable.ID.String()+"/cancel", "{}", session, csrf); cancelled.Code != http.StatusOK || !strings.Contains(cancelled.Body.String(), `"state":"cancelled"`) {
+		t.Fatalf("operator could not cancel queued execution: %d %s", cancelled.Code, cancelled.Body.String())
+	}
 	if disabled := request(http.MethodPatch, "/api/v1/users/"+viewerPayload.User.ID.String(), `{"is_active":false}`, session, csrf); disabled.Code != http.StatusOK {
 		t.Fatalf("administrator could not disable a viewer: %d %s", disabled.Code, disabled.Body.String())
 	}
