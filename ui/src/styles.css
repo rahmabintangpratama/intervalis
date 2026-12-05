@@ -116,6 +116,9 @@ button { color: inherit; }
 .resource-status-values .resource-wait { grid-column: 1 / -1; padding-top: 9px; border-top: 1px solid var(--line); }
 .resource-status-message { margin: 10px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; }
 .resource-status-updated { margin: 8px 0 0; text-align: right; }
+.resource-runner-diagnostic { min-width: 0; margin-top: 14px; padding-top: 13px; border-top: 1px solid var(--line); }
+.resource-runner-diagnostic h3 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin: 0; font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.resource-runner-diagnostic .muted-value { color: var(--muted); font-family: var(--mono); font-size: 10px; font-weight: 400; }
 .warning-text { color: var(--warning); }
 .error-text { color: var(--danger); }
 .eyebrow { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.45; }

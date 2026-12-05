@@ -15,6 +15,7 @@
   import Retention from './Retention.svelte';
   import Runners from './Runners.svelte';
   import RuntimeProfiles from './RuntimeProfiles.svelte';
+  import Resources from './Resources.svelte';
 
   const api = new IntervalisApi();
   let path = window.location.pathname.replace(/\/$/, '') || '/runs';
@@ -65,10 +66,10 @@
   let healthTimer: ReturnType<typeof setInterval> | undefined;
 
   $: runId = path.startsWith('/runs/') && path !== '/runs/new' ? decodeURIComponent(path.slice(6)) : '';
-  $: activeView = path.startsWith('/admin/retention') ? 'retention' : path.startsWith('/admin/users') ? 'users' : path.startsWith('/admin/runners') ? 'runners' : path.startsWith('/admin/runtime-profiles') ? 'runtime-profiles' : path === '/workspace/audit' ? 'audit' : path.startsWith('/connections') ? 'connections' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
+  $: activeView = path.startsWith('/admin/retention') ? 'retention' : path.startsWith('/admin/resources') ? 'resources' : path.startsWith('/admin/users') ? 'users' : path.startsWith('/admin/runners') ? 'runners' : path.startsWith('/admin/runtime-profiles') ? 'runtime-profiles' : path === '/workspace/audit' ? 'audit' : path.startsWith('/connections') ? 'connections' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
   $: activeWorkspaceRole = workspaces.find((item) => item.id === selectedWorkspaceID)?.role ?? '';
   $: canOperate = activeWorkspaceRole === 'owner' || activeWorkspaceRole === 'editor';
-  $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : activeView === 'retention' ? 'Retention' : activeView === 'users' ? 'Users and access' : activeView === 'runners' ? 'Runners' : activeView === 'runtime-profiles' ? 'Runtime profiles' : activeView === 'audit' ? 'Audit history' : activeView === 'connections' ? 'Connections' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
+  $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : activeView === 'resources' ? 'Resource policy' : activeView === 'retention' ? 'Retention' : activeView === 'users' ? 'Users and access' : activeView === 'runners' ? 'Runners' : activeView === 'runtime-profiles' ? 'Runtime profiles' : activeView === 'audit' ? 'Audit history' : activeView === 'connections' ? 'Connections' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
   onMount(() => {
     isDark = localStorage.getItem('intervalis-theme') === 'dark';
     applyTheme();
@@ -457,7 +458,7 @@
       <a href="/schedules" class:active={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><span class="nav-indicator" aria-hidden="true"></span>Schedules</a>
       <a href="/connections" class:active={activeView === 'connections'} aria-current={activeView === 'connections' ? 'page' : undefined} onclick={(event) => follow(event, '/connections')}><span class="nav-indicator" aria-hidden="true"></span>Connections</a>
       <a href="/workspace/audit" class:active={activeView === 'audit'} aria-current={activeView === 'audit' ? 'page' : undefined} onclick={(event) => follow(event, '/workspace/audit')}><span class="nav-indicator" aria-hidden="true"></span>Audit history</a>
-      {#if identity?.role === 'admin'}<p class="nav-group-label definition-nav-label">Administration</p><a href="/admin/users" class:active={activeView === 'users'} aria-current={activeView === 'users' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/users')}><span class="nav-indicator" aria-hidden="true"></span>Users and access</a><a href="/admin/runners" class:active={activeView === 'runners'} aria-current={activeView === 'runners' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/runners')}><span class="nav-indicator" aria-hidden="true"></span>Runners</a><a href="/admin/runtime-profiles" class:active={activeView === 'runtime-profiles'} aria-current={activeView === 'runtime-profiles' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/runtime-profiles')}><span class="nav-indicator" aria-hidden="true"></span>Runtime profiles</a><a href="/admin/retention" class:active={activeView === 'retention'} aria-current={activeView === 'retention' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/retention')}><span class="nav-indicator" aria-hidden="true"></span>Retention</a>{/if}
+      {#if identity?.role === 'admin'}<p class="nav-group-label definition-nav-label">Administration</p><a href="/admin/users" class:active={activeView === 'users'} aria-current={activeView === 'users' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/users')}><span class="nav-indicator" aria-hidden="true"></span>Users and access</a><a href="/admin/runners" class:active={activeView === 'runners'} aria-current={activeView === 'runners' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/runners')}><span class="nav-indicator" aria-hidden="true"></span>Runners</a><a href="/admin/runtime-profiles" class:active={activeView === 'runtime-profiles'} aria-current={activeView === 'runtime-profiles' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/runtime-profiles')}><span class="nav-indicator" aria-hidden="true"></span>Runtime profiles</a><a href="/admin/resources" class:active={activeView === 'resources'} aria-current={activeView === 'resources' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/resources')}><span class="nav-indicator" aria-hidden="true"></span>Resource policy</a><a href="/admin/retention" class:active={activeView === 'retention'} aria-current={activeView === 'retention' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/retention')}><span class="nav-indicator" aria-hidden="true"></span>Retention</a>{/if}
     </nav>
     <div class="sidebar-bottom">
       <div class="connection-state"><span class="connected"></span><span>{identity?.email}</span></div>
@@ -491,7 +492,7 @@
         <a href="/schedules" onclick={(event) => follow(event, '/schedules')}>Schedules</a>
         <a href="/connections" onclick={(event) => follow(event, '/connections')}>Connections</a>
         <a href="/workspace/audit" onclick={(event) => follow(event, '/workspace/audit')}>Audit history</a>
-        {#if identity?.role === 'admin'}<a href="/admin/users" onclick={(event) => follow(event, '/admin/users')}>Users and access</a><a href="/admin/runners" onclick={(event) => follow(event, '/admin/runners')}>Runners</a><a href="/admin/runtime-profiles" onclick={(event) => follow(event, '/admin/runtime-profiles')}>Runtime profiles</a><a href="/admin/retention" onclick={(event) => follow(event, '/admin/retention')}>Retention</a>{/if}
+        {#if identity?.role === 'admin'}<a href="/admin/users" onclick={(event) => follow(event, '/admin/users')}>Users and access</a><a href="/admin/runners" onclick={(event) => follow(event, '/admin/runners')}>Runners</a><a href="/admin/runtime-profiles" onclick={(event) => follow(event, '/admin/runtime-profiles')}>Runtime profiles</a><a href="/admin/resources" onclick={(event) => follow(event, '/admin/resources')}>Resource policy</a><a href="/admin/retention" onclick={(event) => follow(event, '/admin/retention')}>Retention</a>{/if}
         <button onclick={() => { mobileMenuOpen = false; void signOut(); }}>Sign out</button>
         <button onclick={toggleTheme}>{isDark ? 'Use light theme' : 'Use dark theme'}</button>
       </nav>
@@ -519,7 +520,9 @@
         <Runners {api} onConnect={expireSession} />
       {:else if activeView === 'runtime-profiles' && identity?.role === 'admin'}
         <RuntimeProfiles {api} onConnect={expireSession} {allowedImages} />
-      {:else if activeView === 'runners' || activeView === 'runtime-profiles'}
+      {:else if activeView === 'resources' && identity?.role === 'admin'}
+        <Resources {api} onConnect={expireSession} />
+      {:else if activeView === 'runners' || activeView === 'runtime-profiles' || activeView === 'resources'}
         <section class="feedback error-panel" role="alert"><div><h2>Administrator access required</h2><p>Your account cannot manage instance execution settings.</p></div></section>
       {:else if activeView === 'audit'}
         <WorkspaceAudit {api} onConnect={expireSession} />

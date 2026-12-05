@@ -133,6 +133,10 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if me.Code != http.StatusOK || !strings.Contains(me.Body.String(), `"role":"admin"`) {
 		t.Fatalf("authenticated profile failed: %d %s", me.Code, me.Body.String())
 	}
+	resourcePolicy := request(http.MethodGet, "/api/v1/system/resource-policy", "", session)
+	if resourcePolicy.Code != http.StatusOK || !strings.Contains(resourcePolicy.Body.String(), `"editable":false`) {
+		t.Fatalf("administrator resource policy read failed: %d %s", resourcePolicy.Code, resourcePolicy.Body.String())
+	}
 	createdWorkspace := request(http.MethodPost, "/api/v1/workspaces", `{"name":"Restricted workspace"}`, session, csrf)
 	if createdWorkspace.Code != http.StatusCreated {
 		t.Fatalf("administrator could not create a workspace: %d %s", createdWorkspace.Code, createdWorkspace.Body.String())
@@ -174,6 +178,9 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	}
 	if viewerSession == nil || viewerCSRF == nil {
 		t.Fatal("viewer login did not issue session and CSRF cookies")
+	}
+	if forbidden := request(http.MethodGet, "/api/v1/system/resource-policy", "", viewerSession); forbidden.Code != http.StatusForbidden {
+		t.Fatalf("non-administrator resource policy read returned %d, expected 403", forbidden.Code)
 	}
 	foreignWorkspaceRead := httptest.NewRequest(http.MethodGet, "/api/v1/scripts", nil)
 	foreignWorkspaceRead.Header.Set("X-Intervalis-Workspace-ID", workspacePayload.Workspace.ID.String())

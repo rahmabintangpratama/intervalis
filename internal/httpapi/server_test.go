@@ -129,6 +129,15 @@ func TestPublicResourceStatusRequiresSession(t *testing.T) {
 	}
 }
 
+func TestResourcePolicyRequiresAdministratorSession(t *testing.T) {
+	s := &Server{Config: config.Config{ExecutionEnabled: true}}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/system/resource-policy", nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("resource policy without session returned %d", w.Code)
+	}
+}
+
 func TestResourceStatusMarksOldRunnerReportStale(t *testing.T) {
 	s := &Server{Config: config.Config{ExecutionEnabled: true}, resourceStatus: &runnerResourceStatus{
 		RunnerID: "runner-local", Profile: "shared", Telemetry: "healthy", UpdatedAt: time.Now().Add(-time.Minute),

@@ -85,6 +85,18 @@ export interface ResourceStatus {
   effective_cpu_cores?: number;
   updated_at?: string;
 }
+export interface ResourcePolicy {
+  execution_enabled: boolean; editable: boolean; policy_version: string;
+  policy: {
+    memory_headroom_bytes: number; memory_headroom_fraction: number; cpu_headroom_cores: number;
+    default_attempt_memory_bytes: number; default_attempt_cpu_cores: number;
+    max_attempt_memory_bytes: number; max_attempt_cpu_cores: number;
+    max_aggregate_memory_bytes: number; max_aggregate_cpu_cores: number; max_concurrent_tasks: number;
+    max_host_load_per_cpu: number; max_memory_psi_some_avg10: number; max_memory_psi_full_avg10: number;
+    max_cpu_psi_some_avg10: number; max_io_psi_some_avg10: number;
+    require_host_memory_pressure: boolean; require_host_cpu_pressure: boolean; require_host_io_pressure: boolean;
+  };
+}
 
 export interface ScriptVersion {
   id: string; script_id: string; version: number; runtime: string; image: string;
@@ -318,6 +330,10 @@ export class IntervalisApi {
 
   getResourceStatus(): Promise<ResourceStatus> {
     return this.request('/system/resources');
+  }
+
+  getResourcePolicy(): Promise<ResourcePolicy> {
+    return this.request('/system/resource-policy');
   }
 
   async listUsers(): Promise<ManagedUser[]> {
