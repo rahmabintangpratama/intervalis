@@ -140,7 +140,7 @@ REVOKE ALL ON DATABASE intervalis FROM PUBLIC;
 GRANT CONNECT ON DATABASE intervalis TO intervalis;
 ```
 
-The current Core performs its initial schema migration as this database owner. It does not require a superuser role. Use a dedicated Intervalis database and role; do not reuse another application's database credentials.
+The current Core retries transient PostgreSQL startup connection failures with increasing delays for up to 15 seconds, then performs its initial schema migration as this database owner. It does not require a superuser role. Use a dedicated Intervalis database and role; do not reuse another application's database credentials.
 
 ## Native systemd deployment
 

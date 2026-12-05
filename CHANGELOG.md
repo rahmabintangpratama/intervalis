@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Core retries transient PostgreSQL connection failures with bounded backoff during its 15-second startup window, avoiding unnecessary process restarts when the database becomes ready shortly after Core.
 - Added script/workflow rollback by copying any selected published version into a new immutable-history draft; confirmation explains that published versions and existing runs are unchanged, and workspace, source-version, and existing-draft conflicts are enforced.
 - Added bounded schedule calendar exclusions with strict local-date validation, timezone-aware previews, scheduler/backfill skip records, per-local-date summaries for dense intervals, and distinct backfill results; edits preserve materialized occurrence history.
 - Strengthened both empty-target restore guards to reject user schemas, functions, types, extensions, and other tracked database objects. Standalone restore now applies the database archive transactionally without source role ACLs. Both restore paths now use a shared streaming artifact validator with per-file, file-count, and total expanded-size limits plus private staging; PAX/GNU extension headers are rejected before metadata buffering, with synthetic archive regressions for rejection and cleanup. Added a CPU/memory-bounded disposable PostgreSQL 10/17 regression harness. Corrected member-management accessibility labels and responsive layout at 1024 px, and made the mobile navigation scrollable above its bottom bar.

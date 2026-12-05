@@ -24,9 +24,11 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	st, err := store.Open(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
+	st, err := openStoreWithRetry(ctx, func(ctx context.Context) (*store.Store, error) {
+		return store.Open(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
+	}, logger)
 	if err != nil {
-		logger.Error("database connection failed", "error", err)
+		logger.Error("database connection failed during startup", "error", err)
 		os.Exit(1)
 	}
 	st.SecretEncryptionKeyID = cfg.SecretEncryptionKeyID
