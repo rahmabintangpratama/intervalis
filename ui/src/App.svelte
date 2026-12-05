@@ -7,6 +7,7 @@
   import Users from './Users.svelte';
   import WorkspaceMembers from './WorkspaceMembers.svelte';
   import WorkspaceAudit from './WorkspaceAudit.svelte';
+  import Connections from './Connections.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './lib/Icon.svelte';
   import VisibilityInput from './VisibilityInput.svelte';
@@ -36,6 +37,7 @@
   let runs: RunRecord[] = [];
   let resourceStatus: ResourceStatus | null = null;
   let resourceStatusError = '';
+  let resourceStatusLoading = false;
   let nextRunCursor: string | null = null;
   let loadingMore = false;
   let allowedImages: string[] = [];
@@ -59,10 +61,10 @@
   let healthTimer: ReturnType<typeof setInterval> | undefined;
 
   $: runId = path.startsWith('/runs/') && path !== '/runs/new' ? decodeURIComponent(path.slice(6)) : '';
-  $: activeView = path.startsWith('/admin/users') ? 'users' : path === '/workspace/audit' ? 'audit' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
+  $: activeView = path.startsWith('/admin/users') ? 'users' : path === '/workspace/audit' ? 'audit' : path.startsWith('/connections') ? 'connections' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
   $: activeWorkspaceRole = workspaces.find((item) => item.id === selectedWorkspaceID)?.role ?? '';
   $: canOperate = activeWorkspaceRole === 'owner' || activeWorkspaceRole === 'editor';
-  $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : activeView === 'users' ? 'Users and access' : activeView === 'audit' ? 'Audit history' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
+  $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : activeView === 'users' ? 'Users and access' : activeView === 'audit' ? 'Audit history' : activeView === 'connections' ? 'Connections' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
   onMount(() => {
     isDark = localStorage.getItem('intervalis-theme') === 'dark';
     applyTheme();
@@ -235,11 +237,15 @@
   }
 
   async function refreshResourceStatus() {
+    if (resourceStatusLoading) return;
+    resourceStatusLoading = true;
     resourceStatusError = '';
     try { resourceStatus = await api.getResourceStatus(); }
     catch (error) {
       resourceStatusError = errorMessage(error);
       if (error instanceof ApiError && error.status === 401) expireSession();
+    } finally {
+      resourceStatusLoading = false;
     }
   }
 
@@ -445,6 +451,7 @@
       <a href="/workflows" class:active={path.startsWith('/workflows')} aria-current={path.startsWith('/workflows') ? 'page' : undefined} onclick={(event) => follow(event, '/workflows')}><span class="nav-indicator" aria-hidden="true"></span>Workflows</a>
       <a href="/scripts" class:active={path.startsWith('/scripts')} aria-current={path.startsWith('/scripts') ? 'page' : undefined} onclick={(event) => follow(event, '/scripts')}><span class="nav-indicator" aria-hidden="true"></span>Scripts</a>
       <a href="/schedules" class:active={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><span class="nav-indicator" aria-hidden="true"></span>Schedules</a>
+      <a href="/connections" class:active={activeView === 'connections'} aria-current={activeView === 'connections' ? 'page' : undefined} onclick={(event) => follow(event, '/connections')}><span class="nav-indicator" aria-hidden="true"></span>Connections</a>
       <a href="/workspace/audit" class:active={activeView === 'audit'} aria-current={activeView === 'audit' ? 'page' : undefined} onclick={(event) => follow(event, '/workspace/audit')}><span class="nav-indicator" aria-hidden="true"></span>Audit history</a>
       {#if identity?.role === 'admin'}<p class="nav-group-label definition-nav-label">Administration</p><a href="/admin/users" class:active={activeView === 'users'} aria-current={activeView === 'users' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/users')}><span class="nav-indicator" aria-hidden="true"></span>Users and access</a>{/if}
     </nav>
@@ -478,6 +485,7 @@
         <a href="/workflows" onclick={(event) => follow(event, '/workflows')}>Workflows</a>
         <a href="/scripts" onclick={(event) => follow(event, '/scripts')}>Scripts</a>
         <a href="/schedules" onclick={(event) => follow(event, '/schedules')}>Schedules</a>
+        <a href="/connections" onclick={(event) => follow(event, '/connections')}>Connections</a>
         <a href="/workspace/audit" onclick={(event) => follow(event, '/workspace/audit')}>Audit history</a>
         {#if identity?.role === 'admin'}<a href="/admin/users" onclick={(event) => follow(event, '/admin/users')}>Users and access</a>{/if}
         <button onclick={() => { mobileMenuOpen = false; void signOut(); }}>Sign out</button>
@@ -501,6 +509,8 @@
         <section class="feedback error-panel" role="alert"><div><h2>Administrator access required</h2><p>Your account cannot manage instance users.</p></div></section>
       {:else if activeView === 'audit'}
         <WorkspaceAudit {api} onConnect={expireSession} />
+      {:else if activeView === 'connections'}
+        <Connections {api} {canOperate} onConnect={expireSession} {authRevision} />
       {:else if activeView === 'definitions'}
         {#if !canOperate && path.endsWith('/new')}<section class="feedback error-panel" role="alert"><div><h2>Operator access required</h2><p>Your account can inspect definitions but cannot create them.</p></div></section>
         {:else}<Definitions {api} {path} {navigate} onConnect={expireSession} {authRevision} {canOperate} />{/if}
@@ -513,17 +523,18 @@
           <div class="heading-actions"><button class="button quiet" onclick={refreshRuns} disabled={loading}>Refresh</button>{#if canOperate}<button class="button primary" onclick={() => navigate('/runs/new')}>New execution</button>{/if}</div>
         </div>
         <section class="resource-status" aria-labelledby="resource-status-title">
-          <div class="resource-status-heading"><div><h2 id="resource-status-title">Runner capacity</h2><p>Resource admission for queued task attempts.</p></div><button class="button quiet compact" onclick={refreshResourceStatus}>Refresh status</button></div>
+          <div class="resource-status-heading"><div><h2 id="resource-status-title">Runner capacity</h2><p>Resource admission for queued task attempts.</p></div><button class="button quiet compact" onclick={refreshResourceStatus} disabled={resourceStatusLoading}>{resourceStatusLoading ? 'Refreshing…' : 'Refresh status'}</button></div>
           {#if resourceStatusError}<p class="resource-status-message error-text" role="alert">{resourceStatusError}</p>
           {:else if !resourceStatus}<p class="resource-status-message">Waiting for a Runner resource report.</p>
           {:else if !resourceStatus.available}<p class="resource-status-message">{resourceStatus.execution_enabled ? 'Runner has not reported capacity yet.' : 'Execution is disabled in Core; no task will be admitted.'}</p>
           {:else}
             <div class="resource-status-values">
+              {#if resourceStatus.runner_id}<div><span>Runner</span><strong>{resourceStatus.runner_id}</strong></div>{/if}
               <div><span>Profile</span><strong>{resourceStatus.profile}</strong></div>
               <div><span>Telemetry</span><strong class:warning-text={resourceStatus.telemetry !== 'healthy'}>{resourceStatus.stale ? 'stale' : resourceStatus.telemetry}</strong></div>
               <div><span>Memory available to tasks</span><strong>{resourceBytes(resourceStatus.effective_memory_free_bytes)}</strong></div>
               <div><span>CPU capacity</span><strong>{typeof resourceStatus.effective_cpu_cores === 'number' ? `${resourceStatus.effective_cpu_cores.toFixed(2)} cores` : 'Unavailable'}</strong></div>
-              <div class="resource-wait"><span>Admission</span><strong>{!resourceStatus.execution_enabled ? 'Execution disabled' : resourceStatus.stale ? 'Runner report stale' : resourceStatus.wait_reason ? resourceStatus.wait_reason.replaceAll('_', ' ') : 'Capacity available for admission'}</strong></div>
+              <div class="resource-wait"><span>Admission</span><strong>{!resourceStatus.execution_enabled ? 'Execution disabled' : resourceStatus.stale ? 'Runner report stale' : resourceStatus.wait_reason ? resourceStatus.wait_reason.replaceAll('_', ' ') : 'No wait reason reported'}</strong></div>
             </div>
             {#if !resourceStatus.execution_enabled}<p class="resource-status-message warning-text">Core execution is disabled. The Runner report is informational; queued tasks will not start.</p>
             {:else if resourceStatus.stale || resourceStatus.telemetry !== 'healthy'}<p class="resource-status-message warning-text">Telemetry is {resourceStatus.stale ? 'stale' : resourceStatus.telemetry}; admission remains governed by the Runner policy.</p>{/if}

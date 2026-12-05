@@ -30,6 +30,8 @@
   let scriptDetail: ScriptRecord | null = null;
   let workflowDetail: WorkflowRecord | null = null;
   let workflowRun: WorkflowRunRecord | null = null;
+  let rerunWorkflowVersions: WorkflowVersion[] = [];
+  let rerunVersionId = '';
   let workflowRunTimer: ReturnType<typeof setTimeout> | undefined;
   let selectedScriptVersionId = '';
   let selectedWorkflowVersionId = '';
@@ -114,6 +116,11 @@
     try {
       if (kind === 'workflow-runs') {
         workflowRun = await api.getWorkflowRun(id);
+        const rerunWorkflow = await api.getWorkflow(workflowRun.workflow_id);
+        workflowDetail = rerunWorkflow;
+        rerunWorkflowVersions = (rerunWorkflow.versions ?? []).filter((version) => !!version.published_at);
+        rerunVersionId = rerunWorkflowVersions.some((version) => version.id === workflowRun?.workflow_version_id)
+          ? workflowRun.workflow_version_id : (rerunWorkflowVersions[0]?.id ?? '');
         scheduleWorkflowRunPoll(id);
       } else if (kind === 'scripts') {
         if (!id && !newPage) scripts = await api.listScripts();
@@ -489,6 +496,27 @@
     });
   }
 
+  function askToRerunWorkflow() {
+    if (!workflowRun || !rerunVersionId || !['succeeded', 'failed', 'unknown'].includes(workflowRun.state)) return;
+    const selected = rerunWorkflowVersions.find((version) => version.id === rerunVersionId);
+    if (!selected) return;
+    requestConfirmation({
+      title: 'Rerun workflow?',
+      description: 'This creates a new run and preserves the original JSON inputs.',
+      resource: (workflowDetail?.name ?? 'Workflow') + ' · v' + selected.version,
+      consequence: 'The selected published version will be pinned to the new run. External side effects from the previous run may repeat.',
+      confirmLabel: 'Create rerun'
+    }, async () => {
+      saving = true;
+      error = '';
+      success = '';
+      try {
+        const run = await api.rerunWorkflowRun(workflowRun!.id, selected.id);
+        navigate('/workflow-runs/' + encodeURIComponent(run.id));
+      } finally { saving = false; }
+    });
+  }
+
   function requestConfirmation(details: Confirmation, action: () => Promise<void>) {
     if (confirmationPending || saving) return;
     confirmation = details;
@@ -609,12 +637,13 @@
 
   {#if loading}<div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading {resource}</span></div>
   {:else if resource === 'workflow-runs' && workflowRun}
-    <div class="definition-detail-heading run-detail-heading"><div class="run-identifiers"><div><span class="eyebrow">Workflow run</span><IdentifierValue value={workflowRun.id} label="workflow run ID" /></div><p class="detail-subtitle">Created {timeLabel(workflowRun.created_at)}</p><div><span class="eyebrow">Workflow version</span><IdentifierValue value={workflowRun.workflow_version_id} label="workflow version ID" /></div></div><div class="definition-actions">{#if canOperate && ['queued','running'].includes(workflowRun.state)}<button class="button danger" onclick={askToCancelWorkflowRun}>Cancel workflow</button>{/if}<button class="button quiet" onclick={refreshWorkflowRun}>Refresh</button><button class="button quiet" onclick={() => navigate('/workflows')}>All workflows</button></div></div>
+    <div class="definition-detail-heading run-detail-heading"><div class="run-identifiers"><div><span class="eyebrow">Workflow run</span><IdentifierValue value={workflowRun.id} label="workflow run ID" /></div><p class="detail-subtitle">Created {timeLabel(workflowRun.created_at)}</p><div><span class="eyebrow">Workflow version</span><IdentifierValue value={workflowRun.workflow_version_id} label="workflow version ID" /></div>{#if workflowRun.rerun_of_id}<div><span class="eyebrow">Rerun of</span><IdentifierValue value={workflowRun.rerun_of_id} label="source workflow run ID" /></div>{/if}</div><div class="definition-actions">{#if canOperate && ['queued','running'].includes(workflowRun.state)}<button class="button danger" onclick={askToCancelWorkflowRun}>Cancel workflow</button>{/if}<button class="button quiet" onclick={refreshWorkflowRun}>Refresh</button><button class="button quiet" onclick={() => navigate('/workflows')}>All workflows</button></div></div>
     <section class="run-summary">
       <div><span class="eyebrow">Workflow run state</span><span class="state-text large" class:success={workflowRun.state === 'succeeded'} class:danger={workflowRun.state === 'failed'} class:running={['queued','running','cancel_requested'].includes(workflowRun.state)}><span class="state-dot"></span>{workflowRun.state.replaceAll('_', ' ')}</span></div>
       <div><span class="eyebrow">Started</span><span>{timeLabel(workflowRun.started_at)}</span></div>
       <div><span class="eyebrow">Finished</span><span>{timeLabel(workflowRun.finished_at)}</span></div>
     </section>
+    {#if canOperate && ['succeeded','failed','unknown'].includes(workflowRun.state)}<section class="definition-panel rerun-panel"><div class="definition-panel-heading"><div><h2>Rerun workflow</h2><p>Reuse this run's inputs and choose the exact published workflow version.</p></div></div><div class="rerun-controls"><div class="field"><label for="rerun-workflow-version">Published version</label><div class="select-control-wrap"><select id="rerun-workflow-version" class="text-input select-control" bind:value={rerunVersionId} disabled={!rerunWorkflowVersions.length}><option value="" disabled>Select a published version</option>{#each rerunWorkflowVersions as version (version.id)}<option value={version.id}>v{version.version}{version.id === workflowRun.workflow_version_id ? ' · original version' : ''}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div></div><button class="button primary" onclick={askToRerunWorkflow} disabled={saving || !rerunVersionId}>{saving ? 'Creating…' : 'Rerun'}</button></div>{#if workflowRun.state === 'unknown'}<p class="field-hint">This previous run has an unknown outcome. Rerunning may repeat external work that already occurred.</p>{/if}</section>{/if}
     {#if workflowRun.error}<section class="run-error"><h2>Workflow error</h2><pre>{workflowRun.error}</pre></section>{/if}
     <section class="definition-panel run-task-panel"><div class="definition-panel-heading"><h2>Task runs</h2><span class="task-count">{taskCountLabel(workflowRun.tasks?.length ?? 0)}</span></div>
       {#if !workflowRun.tasks?.length}<div class="graph-empty">No task runs.</div>
@@ -737,6 +766,10 @@
 {/if}
 
 <style>
+  .rerun-controls { display: flex; align-items: end; gap: 12px; max-width: 680px; }
+  .rerun-controls .field { flex: 1; min-width: 0; }
+  .rerun-panel .field-hint { margin: 12px 0 0; }
+  @media (max-width: 560px) { .rerun-controls { align-items: stretch; flex-direction: column; } }
   .definition-center { width: 100%; }
   .definition-center .page-heading { margin-bottom: 24px; }
   .definition-empty { display: grid; justify-items: start; gap: 10px; max-width: 600px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 22px; }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"strings"
@@ -17,6 +18,7 @@ type Config struct {
 	RunnerToken           string
 	RunnerID              string
 	SetupToken            string
+	SecretEncryptionKey   []byte
 	AllowedOrigins        []string
 	SessionCookieSecure   bool
 	AllowedImages         []string
@@ -31,6 +33,14 @@ type Config struct {
 }
 
 func LoadCore() (Config, error) {
+	var secretKey []byte
+	if encoded := strings.TrimSpace(os.Getenv("INTERVALIS_SECRET_KEY")); encoded != "" {
+		var err error
+		secretKey, err = base64.StdEncoding.DecodeString(encoded)
+		if err != nil || len(secretKey) != 32 {
+			return Config{}, fmt.Errorf("INTERVALIS_SECRET_KEY must be base64 encoding of exactly 32 random bytes")
+		}
+	}
 	c := Config{
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
 		ListenAddr:          env("CORE_LISTEN_ADDR", ":8080"),
@@ -39,6 +49,7 @@ func LoadCore() (Config, error) {
 		RunnerToken:         os.Getenv("INTERVALIS_RUNNER_TOKEN"),
 		RunnerID:            env("RUNNER_ID", "runner-1"),
 		SetupToken:          os.Getenv("INTERVALIS_SETUP_TOKEN"),
+		SecretEncryptionKey: secretKey,
 		AllowedOrigins:      split(os.Getenv("INTERVALIS_ALLOWED_ORIGINS")),
 		SessionCookieSecure: env("INTERVALIS_COOKIE_SECURE", "true") != "false",
 		AllowedImages:       split(os.Getenv("INTERVALIS_ALLOWED_IMAGES")),

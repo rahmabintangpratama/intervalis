@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -55,6 +56,7 @@ func TestLoadCoreRequiresRunnerCredentialAndDefaultsCookieSecurity(t *testing.T)
 	t.Setenv("INTERVALIS_ALLOWED_IMAGES", "python:3.12-alpine@sha256:"+strings.Repeat("a", 64))
 	t.Setenv("DEV_ALLOW_MUTABLE_IMAGES", "")
 	t.Setenv("INTERVALIS_EXECUTION_ENABLED", "")
+	t.Setenv("INTERVALIS_SECRET_KEY", "")
 	c, err := LoadCore()
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +75,26 @@ func TestLoadCoreRequiresRunnerCredentialAndDefaultsCookieSecurity(t *testing.T)
 	t.Setenv("INTERVALIS_RUNNER_TOKEN", "")
 	if _, err := LoadCore(); err == nil {
 		t.Fatal("expected runner token validation error")
+	}
+}
+
+func TestLoadCoreLoadsOnlyAValidSecretEncryptionKey(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://intervalis:secret@localhost/intervalis")
+	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
+	t.Setenv("INTERVALIS_ALLOWED_IMAGES", "python:3.12-alpine@sha256:"+strings.Repeat("a", 64))
+	key := []byte(strings.Repeat("k", 32))
+	t.Setenv("INTERVALIS_SECRET_KEY", base64.StdEncoding.EncodeToString(key))
+	c, err := LoadCore()
+	if err != nil || string(c.SecretEncryptionKey) != string(key) {
+		t.Fatalf("valid secret encryption key was not loaded: %v", err)
+	}
+	t.Setenv("INTERVALIS_SECRET_KEY", "plain-text-is-not-a-key")
+	if _, err := LoadCore(); err == nil {
+		t.Fatal("invalid secret encryption key was accepted")
+	}
+	t.Setenv("INTERVALIS_SECRET_KEY", base64.StdEncoding.EncodeToString([]byte("short")))
+	if _, err := LoadCore(); err == nil {
+		t.Fatal("short secret encryption key was accepted")
 	}
 }
 

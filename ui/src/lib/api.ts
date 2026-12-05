@@ -39,6 +39,12 @@ export interface AuthStatus { setup_required: boolean }
 export interface SessionUser { id: string; email: string; role: 'admin' | 'operator' | 'viewer' | string }
 export interface WorkspaceRecord { id: string; name: string; role: 'owner' | 'editor' | 'viewer' | string }
 export interface WorkspaceMemberRecord { user_id: string; email: string; role: 'owner' | 'editor' | 'viewer' | string; created_at: string }
+export interface WorkspaceConnectionRecord {
+  id: string; workspace_id: string; name: string; description: string; enabled: boolean; created_at: string; updated_at: string;
+}
+export interface WorkspaceSecretRecord {
+  id: string; connection_id: string; name: string; current_version: number; enabled: boolean; created_at: string; updated_at: string;
+}
 export interface ManagedUser { id: string; email: string; role: 'admin' | 'operator' | 'viewer'; is_active: boolean; created_at: string; updated_at: string }
 export interface AuditEvent { id: string; workspace_id?: string; actor_user_id?: string; actor_email?: string; action: string; target_type: string; target_id: string; details: Record<string, unknown>; created_at: string }
 export interface ResourceStatus {
@@ -87,7 +93,7 @@ export interface WorkflowTaskRun {
   exit_code?: number | null; logs: string; error?: string;
 }
 export interface WorkflowRunRecord {
-  id: string; workflow_version_id: string; state: string; input_snapshot: unknown;
+  id: string; workflow_id: string; workflow_version_id: string; rerun_of_id?: string; state: string; input_snapshot: unknown;
   created_at: string; started_at?: string | null; finished_at?: string | null;
   error?: string; tasks?: WorkflowTaskRun[];
 }
@@ -190,7 +196,7 @@ export class IntervalisApi {
   }
 
   private isWorkspaceScoped(path: string): boolean {
-    return /^\/(runs|scripts|workflows|workflow-versions|workflow-runs|schedules|workspace\/audit-events)(\/|\?|$)/.test(path);
+    return /^\/(runs|scripts|workflows|workflow-versions|workflow-runs|schedules|connections|workspace\/audit-events)(\/|\?|$)/.test(path);
   }
 
   private cookie(name: string): string {
@@ -218,6 +224,46 @@ export class IntervalisApi {
   async listWorkspaceMembers(workspaceID: string): Promise<WorkspaceMemberRecord[]> {
     const payload = await this.request<{ items?: WorkspaceMemberRecord[] }>(`/workspaces/${encodeURIComponent(workspaceID)}/members`);
     return payload.items ?? [];
+  }
+
+  async listConnections(): Promise<WorkspaceConnectionRecord[]> {
+    const payload = await this.request<{ items?: WorkspaceConnectionRecord[] }>('/connections');
+    return payload.items ?? [];
+  }
+
+  async createConnection(input: { name: string; description: string }): Promise<WorkspaceConnectionRecord> {
+    const payload = await this.request<{ connection: WorkspaceConnectionRecord }>('/connections', {
+      method: 'POST', body: JSON.stringify(input)
+    });
+    return payload.connection;
+  }
+
+  async setConnectionEnabled(id: string, enabled: boolean): Promise<WorkspaceConnectionRecord> {
+    const payload = await this.request<{ connection: WorkspaceConnectionRecord }>('/connections/' + encodeURIComponent(id), {
+      method: 'PATCH', body: JSON.stringify({ enabled })
+    });
+    return payload.connection;
+  }
+
+  async listConnectionSecrets(id: string): Promise<WorkspaceSecretRecord[]> {
+    const payload = await this.request<{ items?: WorkspaceSecretRecord[] }>('/connections/' + encodeURIComponent(id) + '/secrets');
+    return payload.items ?? [];
+  }
+
+  async putConnectionSecret(id: string, name: string, value: string): Promise<WorkspaceSecretRecord> {
+    const payload = await this.request<{ secret: WorkspaceSecretRecord }>(
+      '/connections/' + encodeURIComponent(id) + '/secrets/' + encodeURIComponent(name),
+      { method: 'PUT', body: JSON.stringify({ value }) }
+    );
+    return payload.secret;
+  }
+
+  async setConnectionSecretEnabled(id: string, name: string, enabled: boolean): Promise<WorkspaceSecretRecord> {
+    const payload = await this.request<{ secret: WorkspaceSecretRecord }>(
+      '/connections/' + encodeURIComponent(id) + '/secrets/' + encodeURIComponent(name),
+      { method: 'PATCH', body: JSON.stringify({ enabled }) }
+    );
+    return payload.secret;
   }
 
   addWorkspaceMember(workspaceID: string, email: string, role: string): Promise<void> {
@@ -361,6 +407,11 @@ export class IntervalisApi {
   }
   getWorkflowRun(id: string): Promise<WorkflowRunRecord> {
     return this.request('/workflow-runs/' + encodeURIComponent(id));
+  }
+  rerunWorkflowRun(id: string, workflowVersionId: string): Promise<WorkflowRunRecord> {
+    return this.request('/workflow-runs/' + encodeURIComponent(id) + '/rerun', {
+      method: 'POST', body: JSON.stringify({ workflow_version_id: workflowVersionId })
+    });
   }
   cancelWorkflowRun(id: string): Promise<{ id: string; state: string }> {
     return this.request('/workflow-runs/' + encodeURIComponent(id) + '/cancel', { method: 'POST', body: '{}' });

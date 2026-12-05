@@ -4,6 +4,9 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added workspace-scoped reusable connections and immutable AES-GCM-encrypted secret versions with metadata-only APIs, audited rotations, and enable/disable controls. Attempt-scoped Runner delivery and key rotation procedures remain incomplete.
+- Added operator retry for failed/timed-out workflow task attempts and explicit unknown-outcome reconciliation with controlled audit evidence codes, pinned execution versions, and descendant recovery.
+- Added workflow reruns with preserved input snapshots, explicit published-version selection, same-workflow lineage constraints, audit history, and UI confirmation for possible repeated side effects.
 - Exposed stored workspace audit event details through keyboard-accessible disclosures and fixed clipped workspace controls in the responsive mobile header.
 - Added bounded structured workflow inputs, declared task parameter and output schemas, workflow/task output mappings, Runner delivery and capture, schema-validated persisted outputs, dependency resolution, and run detail inspection. Disposable PostgreSQL tests cover data flow, invalid and missing outputs, bounded input, and idempotent completion.
 - Added an accessible shared show/hide control for setup tokens, sign-in and account passwords, password confirmation, and administrator password resets.

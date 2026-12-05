@@ -14,10 +14,46 @@ type startWorkflowRequest struct {
 	Input json.RawMessage `json:"input"`
 }
 
+type rerunWorkflowRequest struct {
+	WorkflowVersionID uuid.UUID `json:"workflow_version_id"`
+}
+
 func RegisterWorkflowRunRoutes(mux *http.ServeMux, s *Server) {
 	mux.Handle("POST /api/v1/workflow-versions/{id}/runs", s.workspaceEditor(http.HandlerFunc(s.startWorkflowRun)))
 	mux.Handle("GET /api/v1/workflow-runs/{id}", s.workspaceSelected(http.HandlerFunc(s.getWorkflowRun)))
 	mux.Handle("POST /api/v1/workflow-runs/{id}/cancel", s.workspaceEditor(http.HandlerFunc(s.cancelWorkflowRun)))
+	mux.Handle("POST /api/v1/workflow-runs/{id}/rerun", s.workspaceEditor(http.HandlerFunc(s.rerunWorkflowRun)))
+}
+
+func (s *Server) rerunWorkflowRun(w http.ResponseWriter, r *http.Request) {
+	sourceID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid workflow run id")
+		return
+	}
+	var req rerunWorkflowRequest
+	if err := decode(r, &req); err != nil || req.WorkflowVersionID == uuid.Nil {
+		writeError(w, http.StatusBadRequest, "select a published workflow version for this rerun")
+		return
+	}
+	actor, ok := r.Context().Value(authUserContextKey{}).(store.AuthUser)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 10*time.Second)
+	defer cancel()
+	result, err := s.Store.RerunWorkflow(ctx, sourceID, req.WorkflowVersionID, actor.ID)
+	switch {
+	case store.IsNoRows(err):
+		writeError(w, http.StatusNotFound, "workflow run or selected published version not found")
+	case errors.Is(err, store.ErrWorkflowRunNotTerminal):
+		writeError(w, http.StatusConflict, "workflow run must finish before rerun")
+	case err != nil:
+		writeStoreError(w, err, "could not rerun workflow")
+	default:
+		writeJSON(w, http.StatusAccepted, result)
+	}
 }
 
 func (s *Server) cancelWorkflowRun(w http.ResponseWriter, r *http.Request) {
