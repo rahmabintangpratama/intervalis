@@ -15,10 +15,21 @@
   let downloadError = '';
   let refreshTimer: ReturnType<typeof setInterval> | undefined;
   let requestInFlight = false;
+  let requestAttemptID = '';
+  let requestSequence = 0;
+  let activeAttemptID = '';
   let mounted = true;
 
-  onMount(() => {
+  $: if (attemptID && attemptID !== activeAttemptID) {
+    activeAttemptID = attemptID;
+    artifacts = [];
+    error = '';
+    downloadError = '';
+    downloadingID = '';
     void loadArtifacts();
+  }
+
+  onMount(() => {
     refreshTimer = setInterval(() => {
       if (refreshWhileActive) void loadArtifacts(true);
     }, 3000);
@@ -29,20 +40,26 @@
   });
 
   async function loadArtifacts(background = false) {
-    if (requestInFlight) return;
+    const requestedAttemptID = attemptID;
+    if (!requestedAttemptID || (requestInFlight && requestAttemptID === requestedAttemptID)) return;
+    const requestID = ++requestSequence;
     requestInFlight = true;
+    requestAttemptID = requestedAttemptID;
     if (!background) { loading = true; error = ''; }
     try {
-      const items = await api.listAttemptArtifacts(attemptID);
-      if (mounted) artifacts = items;
+      const items = await api.listAttemptArtifacts(requestedAttemptID);
+      if (mounted && requestID === requestSequence && requestedAttemptID === attemptID) artifacts = items;
     } catch (value) {
-      if (mounted) {
+      if (mounted && requestID === requestSequence && requestedAttemptID === attemptID) {
         error = value instanceof Error ? value.message : 'Artifacts could not be loaded.';
         if (value instanceof ApiError && value.status === 401) onConnect();
       }
     } finally {
-      requestInFlight = false;
-      if (mounted) loading = false;
+      if (requestID === requestSequence) {
+        requestInFlight = false;
+        requestAttemptID = '';
+        if (mounted) loading = false;
+      }
     }
   }
 

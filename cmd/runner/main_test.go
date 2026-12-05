@@ -308,6 +308,10 @@ func TestTaskWrappersOCI(t *testing.T) {
 			if startOutput, err := start.CombinedOutput(); err != nil {
 				t.Fatalf("start disposable OCI task container: %v: %s", err, strings.TrimSpace(string(startOutput)))
 			}
+			runnerForArtifactCheck := &runner{}
+			if err := runnerForArtifactCheck.checkArtifactArchiveSupport(ctx, name); err != nil {
+				t.Fatalf("check archive support in disposable %s image: %v", tc.runtime, err)
+			}
 			execArgs := []string{"exec", "-i", name, entrypoint}
 			execArgs = append(execArgs, wrapper...)
 			cmd := exec.CommandContext(ctx, "docker", execArgs...)

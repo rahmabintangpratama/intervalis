@@ -715,7 +715,10 @@ const maxArtifactCount = 20
 const maxArtifactSize = 16 << 20
 
 func (r *runner) checkArtifactArchiveSupport(ctx context.Context, containerName string) error {
-	cmd := exec.CommandContext(ctx, "docker", "exec", containerName, "tar", "-cf", "-", "-T", "/dev/null")
+	// Use the same portable option order as collection below. Alpine images
+	// commonly provide BusyBox tar, which supports the archive operation but
+	// does not implement GNU tar's -T file-list option.
+	cmd := exec.CommandContext(ctx, "docker", "exec", containerName, "tar", "-C", "/tmp", "-cf", "/dev/null", ".")
 	if err := cmd.Run(); err != nil {
 		return errors.New("pinned runtime image must provide tar for bounded artifact handling")
 	}
