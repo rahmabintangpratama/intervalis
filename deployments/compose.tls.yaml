@@ -1,0 +1,15 @@
+services:
+  core:
+    environment:
+      CORE_TLS_CERT_FILE: /run/intervalis/tls/core.crt
+      CORE_TLS_KEY_FILE: /run/intervalis/tls/core.key
+    volumes:
+      - ${INTERVALIS_TLS_CERT_HOST_PATH:?Set INTERVALIS_TLS_CERT_HOST_PATH}:/run/intervalis/tls/core.crt:ro
+      - ${INTERVALIS_TLS_KEY_HOST_PATH:?Set INTERVALIS_TLS_KEY_HOST_PATH}:/run/intervalis/tls/core.key:ro
+
+  runner:
+    environment:
+      CORE_URL: https://core:8080
+      SSL_CERT_FILE: /run/intervalis/tls/ca.crt
+    volumes:
+      - ${INTERVALIS_TLS_CA_HOST_PATH:?Set INTERVALIS_TLS_CA_HOST_PATH}:/run/intervalis/tls/ca.crt:ro

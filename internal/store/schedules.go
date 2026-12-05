@@ -377,11 +377,12 @@ func (s *Store) SetScheduleEnabled(ctx context.Context, id uuid.UUID, enabled bo
 
 func (s *Store) ListScheduledOccurrences(ctx context.Context, scheduleID uuid.UUID, limit int) ([]ScheduledOccurrence, error) {
 	var scheduleExists bool
-	query, args := `SELECT EXISTS(SELECT 1 FROM schedules WHERE id=$1)`, []any{scheduleID}
+	query, args := `SELECT EXISTS(SELECT 1 FROM schedules WHERE id=$1`, []any{scheduleID}
 	if workspace, scoped := workspaceID(ctx); scoped {
 		query += ` AND workspace_id=$2`
 		args = append(args, workspace)
 	}
+	query += `)`
 	if err := s.Pool.QueryRow(ctx, query, args...).Scan(&scheduleExists); err != nil {
 		return nil, err
 	}

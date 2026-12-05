@@ -11,6 +11,7 @@
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './lib/Icon.svelte';
   import VisibilityInput from './VisibilityInput.svelte';
+  import AttemptArtifacts from './AttemptArtifacts.svelte';
 
   const api = new IntervalisApi();
   let path = window.location.pathname.replace(/\/$/, '') || '/runs';
@@ -613,6 +614,7 @@
             {:else if ['queued','starting','running','cancel_requested'].includes(selectedRun.state)}<div class="log-waiting" role="status"><span class="spinner" aria-hidden="true"></span><span>Waiting for task output</span></div>
             {:else}<div class="log-empty">No output was recorded for this attempt.</div>{/if}
           </section>
+          <AttemptArtifacts api={api} attemptID={selectedRun.id} refreshWhileActive={['queued', 'starting', 'running', 'cancel_requested'].includes(selectedRun.state)} onConnect={expireSession} />
           {#if copied}<div class="sr-status" role="status">{copied}</div>{/if}
         {:else if detailError}
           <section class="feedback error-panel" role="alert"><Icon className="feedback-icon" name="alert-triangle" size="sm" /><div><h2>Execution could not be loaded</h2><p>{detailError}</p><p class="hint">Core API: <code>GET /api/v1/runs/&#123;id&#125;</code></p></div><button class="button quiet" onclick={() => loadRun(runId)}>Try again</button></section>

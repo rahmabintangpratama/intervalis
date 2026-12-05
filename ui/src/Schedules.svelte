@@ -44,7 +44,11 @@
   let previewInputKey = '';
   let backfillFromLocal = localInputAt(new Date(Date.now() - 24 * 60 * 60_000), timezone);
   let backfillThroughLocal = localInputAt(new Date(), timezone);
-  let backfillConfirmation: { from: Date; through: Date } | null = null;
+  let backfillPreview: { from: Date; through: Date; items: string[]; overLimit: boolean } | null = null;
+  let backfillPreviewLoading = false;
+  let backfillPreviewError = '';
+  let backfillPreviewKey = '';
+  let backfillConfirmation: { from: Date; through: Date; items: string[] } | null = null;
   let backfillPending = false;
   let backfillError = '';
 
@@ -54,6 +58,14 @@
   $: mode = isNew ? 'new' : resourceId ? 'detail' : 'list';
   $: selectedSchedule = schedules.find((item) => item.id === resourceId) ?? null;
   $: title = mode === 'new' ? 'New schedule' : mode === 'detail' ? 'Schedule details' : 'Schedules';
+  $: backfillInputKey = JSON.stringify([selectedSchedule?.id, backfillFromLocal, backfillThroughLocal]);
+  $: if (backfillPreviewKey && backfillPreviewKey !== backfillInputKey) {
+    backfillPreview = null;
+    backfillPreviewKey = '';
+    backfillPreviewError = '';
+    backfillError = '';
+    backfillConfirmation = null;
+  }
   $: schedulePreviewKey = JSON.stringify([kind, cronExpression, intervalSeconds, timezone, startsAtLocal, onceAtLocal]);
   $: if (previewInputKey && previewInputKey !== schedulePreviewKey) {
     previewInputKey = '';
@@ -273,23 +285,120 @@
     } finally { saving = false; }
   }
 
-  function askBackfill() {
+  function validateBackfillRange(): { from: Date; through: Date } | null {
     backfillError = '';
     const from = new Date(backfillFromLocal);
     const through = new Date(backfillThroughLocal);
     if (!Number.isFinite(from.valueOf()) || !Number.isFinite(through.valueOf()) || through <= from) {
       backfillError = 'Choose a valid local time range with an end after its start.';
-      return;
+      return null;
     }
     if (through.valueOf() - from.valueOf() > 31 * 24 * 60 * 60_000) {
       backfillError = 'A backfill range can cover at most 31 days.';
+      return null;
+    }
+    return { from, through };
+  }
+
+  async function loadBackfillPreview() {
+    if (!selectedSchedule || backfillPreviewLoading) return;
+    const range = validateBackfillRange();
+    if (!range) return;
+    backfillPreview = null;
+    backfillPreviewError = '';
+    backfillConfirmation = null;
+    const inputKey = backfillInputKey;
+    backfillPreviewLoading = true;
+    try {
+      const items = await previewBackfillOccurrences(selectedSchedule, range.from, range.through);
+      if (inputKey === backfillInputKey) {
+        backfillPreview = { ...range, items: items.slice(0, 100), overLimit: items.length > 100 };
+        backfillPreviewKey = inputKey;
+      }
+    } catch (value) {
+      if (inputKey === backfillInputKey) backfillPreviewError = errorText(value);
+      if (value instanceof ApiError && value.status === 401) onConnect();
+    } finally { backfillPreviewLoading = false; }
+  }
+
+  async function previewBackfillOccurrences(schedule: ScheduleRecord, from: Date, through: Date): Promise<string[]> {
+    const kind = schedule.kind as SchedulePreviewInput['kind'];
+    const scheduleStart = new Date(schedule.starts_at);
+    const intervalMs = kind === 'interval' ? (schedule.interval_seconds ?? 0) * 1000 : 0;
+    if (!Number.isFinite(scheduleStart.valueOf())) throw new Error('The schedule start time is unavailable.');
+    if (kind === 'interval' && (!Number.isFinite(intervalMs) || intervalMs < 1000)) {
+      throw new Error('The schedule interval is unavailable.');
+    }
+
+    let startsAt: Date;
+    if (kind === 'once') {
+      startsAt = scheduleStart;
+    } else if (kind === 'interval') {
+      const first = scheduleStart.valueOf() >= from.valueOf()
+        ? scheduleStart.valueOf()
+        : scheduleStart.valueOf() + Math.ceil((from.valueOf() - scheduleStart.valueOf()) / intervalMs) * intervalMs;
+      startsAt = new Date(first);
+    } else {
+      // Backfill includes a cron instant at `from`; the preview API starts strictly after `starts_at`.
+      startsAt = new Date(Math.max(scheduleStart.valueOf(), from.valueOf() - 1));
+    }
+
+    const result: string[] = [];
+    let done = false;
+    while (!done && result.length <= 100) {
+      const count = Math.min(20, 101 - result.length);
+      const request: SchedulePreviewInput = {
+        kind, timezone: schedule.timezone, starts_at: startsAt.toISOString(), count
+      };
+      if (kind === 'cron') request.cron_expression = schedule.cron_expression ?? '';
+      if (kind === 'interval') request.interval_seconds = schedule.interval_seconds ?? 0;
+      if (kind === 'once') request.once_at = schedule.once_at ?? schedule.starts_at;
+      const batch = await api.previewSchedule(request);
+      if (!batch.length) break;
+      let advanced = false;
+      for (const occurrence of batch) {
+        const instant = new Date(occurrence);
+        if (!Number.isFinite(instant.valueOf())) throw new Error('The schedule preview returned an invalid occurrence time.');
+        if (instant >= through) { done = true; break; }
+        if (instant >= from) {
+          result.push(instant.toISOString());
+          advanced = true;
+          if (result.length > 100) { done = true; break; }
+        }
+      }
+      if (kind === 'once' || done || batch.length < count) break;
+      const last = new Date(batch[batch.length - 1]);
+      if (!advanced && last < from) {
+        startsAt = kind === 'interval' ? new Date(last.valueOf() + intervalMs) : last;
+      } else {
+        startsAt = kind === 'interval' ? new Date(last.valueOf() + intervalMs) : last;
+      }
+      if (!Number.isFinite(startsAt.valueOf()) || startsAt <= last && kind === 'interval') {
+        throw new Error('The schedule preview could not advance through the selected range.');
+      }
+    }
+    return result;
+  }
+
+  function askBackfill() {
+    const range = validateBackfillRange();
+    if (!range || !selectedSchedule) return;
+    if (!backfillPreview || backfillPreviewKey !== backfillInputKey || backfillPreview.overLimit) {
+      backfillError = backfillPreview?.overLimit
+        ? 'The selected range contains more than 100 nominal occurrences. Narrow the range before creating a backfill.'
+        : 'Preview the selected range before reviewing the backfill.';
       return;
     }
-    backfillConfirmation = { from, through };
+    backfillConfirmation = { ...range, items: backfillPreview.items };
   }
 
   async function confirmBackfill() {
     if (!backfillConfirmation || !selectedSchedule || backfillPending) return;
+    if (backfillPreviewKey !== backfillInputKey || backfillConfirmation.items.length !== backfillPreview?.items.length) {
+      backfillError = 'The selected range changed. Preview it again before creating the backfill.';
+      backfillConfirmation = null;
+      return;
+    }
     backfillPending = true;
     backfillError = '';
     try {
@@ -386,7 +495,7 @@
     <section class="schedule-panel schedule-policy-detail"><div class="schedule-panel-heading"><div><h2>Execution policy</h2><p>These policies determine how delayed and overlapping occurrences are handled.</p></div></div>
       <div class="schedule-policy-grid"><div><span class="eyebrow">Misfire</span><strong>{selectedSchedule.misfire_policy === 'catch_up' ? 'Catch up' : 'Skip'}</strong><span>{selectedSchedule.misfire_grace_seconds}s grace · {selectedSchedule.catchup_limit} catch-up limit</span></div><div><span class="eyebrow">Overlap</span><strong>{selectedSchedule.overlap_policy === 'forbid' ? 'Forbid' : 'Allow bounded overlap'}</strong><span>{selectedSchedule.overlap_policy === 'forbid' ? 'Maximum 1 active occurrence' : `${selectedSchedule.max_concurrent} active occurrences maximum`}</span></div></div>
     </section>
-    {#if canOperate}<section class="schedule-panel backfill-panel"><div class="schedule-panel-heading"><div><h2>Historical backfill</h2><p>Materialize nominal occurrences for an explicit past range. This does not move the live schedule cursor.</p></div></div><div class="schedule-grid"><div class="schedule-field"><label for="backfill-from">Start · your local time (inclusive)</label><input id="backfill-from" class="text-input" type="datetime-local" bind:value={backfillFromLocal} required /></div><div class="schedule-field"><label for="backfill-through">End · your local time (exclusive)</label><input id="backfill-through" class="text-input" type="datetime-local" bind:value={backfillThroughLocal} required /></div></div><p class="backfill-note">Range is [start, end), up to 31 days and 100 nominal occurrences per request. Existing occurrence identities are skipped. Current overlap limits apply.</p><button class="button quiet" onclick={askBackfill} disabled={backfillPending || saving}>Review backfill</button>{#if backfillError}<p class="preview-error" role="alert">{backfillError}</p>{/if}</section>{/if}
+    {#if canOperate}<section class="schedule-panel backfill-panel"><div class="schedule-panel-heading"><div><h2>Historical backfill</h2><p>Materialize nominal occurrences for an explicit past range. This does not move the live schedule cursor.</p></div></div><div class="schedule-grid"><div class="schedule-field"><label for="backfill-from">Start · your local time (inclusive)</label><input id="backfill-from" class="text-input" type="datetime-local" bind:value={backfillFromLocal} required /></div><div class="schedule-field"><label for="backfill-through">End · your local time (exclusive)</label><input id="backfill-through" class="text-input" type="datetime-local" bind:value={backfillThroughLocal} required /></div></div><p class="backfill-note">Range is [start, end), up to 31 days and 100 nominal occurrences per request. Existing occurrence identities are skipped. Current overlap limits apply.</p><div class="backfill-actions"><button class="button quiet" onclick={loadBackfillPreview} disabled={backfillPending || saving || backfillPreviewLoading}>{backfillPreviewLoading ? 'Calculating…' : 'Preview range'}</button><button class="button primary" onclick={askBackfill} disabled={backfillPending || saving || backfillPreviewLoading || !backfillPreview || backfillPreviewKey !== backfillInputKey || backfillPreview.overLimit}>{backfillPreview?.overLimit ? 'Narrow range to continue' : 'Review backfill'}</button></div>{#if backfillError}<p class="preview-error" role="alert">{backfillError}</p>{/if}{#if backfillPreviewError}<p class="preview-error" role="alert">{backfillPreviewError}</p>{/if}{#if backfillPreview && backfillPreviewKey === backfillInputKey}<section class="backfill-preview" aria-labelledby="backfill-preview-title" aria-live="polite"><div class="backfill-preview-heading"><h3 id="backfill-preview-title">Nominal occurrence preview</h3><span>{backfillPreview.overLimit ? 'More than 100' : backfillPreview.items.length} {backfillPreview.items.length === 1 ? 'occurrence' : 'occurrences'}</span></div><p>All listed times are inside the selected half-open range. Existing occurrence IDs and overlap limits are checked transactionally at submission; available capacity can still affect execution.</p>{#if backfillPreview.overLimit}<p class="preview-error">This range exceeds the 100-occurrence limit. Narrow it and preview again.</p>{/if}{#if !backfillPreview.items.length}<p class="backfill-empty">No nominal occurrences fall within this range.</p>{:else}<ol class="backfill-occurrence-list">{#each backfillPreview.items as item, index (`${item}-${index}`)}<li><span>Occurrence {index + 1}</span><time datetime={item}>{dateInTimezone(item, selectedSchedule.timezone)}</time></li>{/each}</ol>{/if}</section>{/if}</section>{/if}
     <section class="schedule-panel occurrence-panel"><div class="schedule-panel-heading"><div><h2>Occurrences</h2><p>Recent scheduled times and their materialized outcome.</p></div><span class="eyebrow">{occurrences.length} records</span></div>
       {#if !occurrences.length}<div class="schedule-empty compact-empty"><h2>No occurrences recorded</h2><p>The Core schedule loop records an occurrence when its scheduled time is due.</p></div>
       {:else}<div class="occurrence-list">{#each occurrences as occurrence (occurrence.id)}<article class="occurrence-row"><div><strong>{dateInTimezone(occurrence.occurrence_at, selectedSchedule.timezone)}</strong><span class="mono occurrence-id">{occurrence.id}</span></div><span class="state-text" class:success={occurrence.state === 'queued'} class:danger={occurrence.state === 'skipped'}><span class="state-dot"></span>{occurrence.state}</span>{#if occurrence.reason}<p class="occurrence-reason">{occurrence.reason}</p>{/if}{#if occurrence.workflow_run_id}<a class="occurrence-run mono" href={'/workflow-runs/' + occurrence.workflow_run_id} onclick={(event) => { event.preventDefault(); navigate('/workflow-runs/' + encodeURIComponent(occurrence.workflow_run_id!)); }}>Workflow run {occurrence.workflow_run_id}</a>{/if}</article>{/each}</div>{/if}
@@ -399,9 +508,9 @@
 <ConfirmDialog
   open={backfillConfirmation !== null}
   title="Backfill this schedule range?"
-  description="Intervalis will create durable occurrence records and workflow runs for nominal schedule times in the selected historical range. The operation is bounded and repeated requests are idempotent."
+  description="Intervalis will create durable occurrence records and workflow runs for each of the nominal times shown in the preview. The operation is bounded and repeated requests are idempotent."
   resource={selectedSchedule?.name ?? ''}
-  consequence={backfillConfirmation ? `${backfillConfirmation.from.toLocaleString()} to ${backfillConfirmation.through.toLocaleString()}. Existing overlap and concurrency limits can skip occurrences.` : ''}
+  consequence={backfillConfirmation ? `${backfillConfirmation.items.length} nominal ${backfillConfirmation.items.length === 1 ? 'occurrence' : 'occurrences'} from ${backfillConfirmation.from.toLocaleString()} inclusive to ${backfillConfirmation.through.toLocaleString()} exclusive. Existing occurrence identities and overlap limits are checked transactionally; the preview does not predict runner capacity.` : ''}
   confirmLabel="Create backfill runs"
   pending={backfillPending}
   error={backfillError}
@@ -470,6 +579,18 @@
   .backfill-panel .schedule-panel-heading { width: 100%; margin-bottom: 0; }
   .backfill-panel .schedule-grid { width: 100%; }
   .backfill-note { margin: 0; max-width: 760px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+  .backfill-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .backfill-preview { display: grid; width: 100%; min-width: 0; gap: 10px; border: 1px solid var(--line); border-radius: var(--control-radius); background: color-mix(in srgb, var(--ink) 1.5%, var(--surface)); padding: 13px; }
+  .backfill-preview-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .backfill-preview-heading h3 { margin: 0; font-size: 12px; font-weight: 600; }
+  .backfill-preview-heading span { color: var(--muted); font-size: 11px; }
+  .backfill-preview > p { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+  .backfill-preview > p.preview-error { color: var(--danger); }
+  .backfill-empty { padding: 8px 0; }
+  .backfill-occurrence-list { display: grid; max-height: 260px; gap: 0; overflow: auto; margin: 0; padding: 0; list-style: none; }
+  .backfill-occurrence-list li { display: flex; min-width: 0; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 8px 0; font-size: 11px; }
+  .backfill-occurrence-list li span { color: var(--muted); }
+  .backfill-occurrence-list time { text-align: right; }
   .occurrence-panel { margin-bottom: 18px; }
   .occurrence-list { display: grid; gap: 8px; }
   .occurrence-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px 15px; border: 1px solid var(--line); border-radius: var(--control-radius); background: color-mix(in srgb, var(--ink) 1.5%, var(--surface)); padding: 12px; }

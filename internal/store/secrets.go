@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/workflow"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -20,10 +22,102 @@ var (
 	ErrSecretEncryptionKey = errors.New("secret encryption key is unavailable or invalid")
 	ErrInvalidSecret       = errors.New("invalid secret")
 	ErrSecretDisabled      = errors.New("connection is disabled")
+	ErrSecretTransport     = errors.New("TLS is required to deliver workflow secrets to a Runner")
 )
 
 const secretEncryptionKeyID = "v1"
 const maxSecretValueBytes = 32 * 1024
+const maxSecretBindingsPerTask = 32
+
+type SecretReference struct {
+	SecretID uuid.UUID `json:"secret_id"`
+	Version  int       `json:"version"`
+}
+
+// resolveWorkflowSecretReferencesTx snapshots current versions for a task. Only
+// identifiers and version numbers are persisted in task history.
+func resolveWorkflowSecretReferencesTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, bindings map[string]workflow.SecretBinding) (json.RawMessage, error) {
+	if len(bindings) == 0 {
+		return json.RawMessage(`{}`), nil
+	}
+	if len(bindings) > maxSecretBindingsPerTask {
+		return nil, ErrInvalidSecret
+	}
+	refs := make(map[string]SecretReference, len(bindings))
+	for envName, binding := range bindings {
+		connectionID, err := uuid.Parse(binding.ConnectionID)
+		if err != nil {
+			return nil, ErrInvalidSecret
+		}
+		var ref SecretReference
+		err = tx.QueryRow(ctx, `SELECT s.id,s.current_version FROM workspace_secrets s
+			JOIN workspace_connections c ON c.workspace_id=s.workspace_id AND c.id=s.connection_id
+			WHERE s.workspace_id=$1 AND c.id=$2 AND s.secret_key=$3 AND c.enabled AND s.enabled`, workspace, connectionID, binding.SecretName).Scan(&ref.SecretID, &ref.Version)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("task secret binding %q references an unavailable enabled workspace secret", envName)
+		}
+		if err != nil {
+			return nil, err
+		}
+		refs[envName] = ref
+	}
+	encoded, err := json.Marshal(refs)
+	if err != nil || len(encoded) > 16*1024 {
+		return nil, ErrInvalidSecret
+	}
+	return encoded, nil
+}
+
+// resolveAttemptSecretValuesTx decrypts only the pinned versions for the active
+// claim, and holds shared locks so a concurrent disable cannot race delivery.
+func resolveAttemptSecretValuesTx(ctx context.Context, tx pgx.Tx, workspace, taskRunID uuid.UUID, key []byte) (map[string]string, error) {
+	var raw json.RawMessage
+	if err := tx.QueryRow(ctx, `SELECT secret_refs FROM workflow_task_runs WHERE workspace_id=$1 AND id=$2`, workspace, taskRunID).Scan(&raw); err != nil {
+		return nil, err
+	}
+	refs := make(map[string]SecretReference)
+	if err := json.Unmarshal(raw, &refs); err != nil {
+		return nil, ErrInvalidSecret
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	if len(key) != 32 {
+		return nil, ErrSecretEncryptionKey
+	}
+	values := make(map[string]string, len(refs))
+	for envName, ref := range refs {
+		if !workflow.ValidEnvironmentName(envName) || ref.SecretID == uuid.Nil || ref.Version < 1 {
+			return nil, ErrInvalidSecret
+		}
+		var connectionID uuid.UUID
+		var secretName, keyID string
+		var nonce, ciphertext []byte
+		err := tx.QueryRow(ctx, `SELECT s.connection_id,s.secret_key,v.encryption_key_id,v.nonce,v.ciphertext
+			FROM workflow_task_runs task
+			JOIN workspace_secrets s ON s.workspace_id=task.workspace_id AND s.id=$3 AND s.enabled
+			JOIN workspace_connections c ON c.workspace_id=s.workspace_id AND c.id=s.connection_id AND c.enabled
+			JOIN workspace_secret_versions v ON v.workspace_id=s.workspace_id AND v.secret_id=s.id AND v.version=$4
+			WHERE task.workspace_id=$1 AND task.id=$2
+			FOR SHARE OF s,c`, workspace, taskRunID, ref.SecretID, ref.Version).Scan(&connectionID, &secretName, &keyID, &nonce, &ciphertext)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrSecretDisabled
+		}
+		if err != nil {
+			return nil, err
+		}
+		if keyID != secretEncryptionKeyID {
+			return nil, ErrSecretEncryptionKey
+		}
+		plaintext, err := decryptSecretVersion(key, nonce, ciphertext, secretAAD(workspace, ref.SecretID, connectionID, secretName, ref.Version))
+		if err != nil {
+			return nil, ErrSecretEncryptionKey
+		}
+		values[envName] = string(plaintext)
+		clear(plaintext)
+	}
+	return values, nil
+}
 
 var secretNamePattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,127}$`)
 

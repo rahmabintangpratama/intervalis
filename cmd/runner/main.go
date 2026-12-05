@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -9,10 +10,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +34,7 @@ type runner struct {
 	cfg                    config.Config
 	client                 *http.Client
 	logger                 *slog.Logger
+	heartbeatInterval      time.Duration
 	waitReason             string
 	lastTelemetry          resource.TelemetryState
 	lastWaitReason         resource.WaitReason
@@ -63,6 +68,10 @@ type completion struct {
 	Logs         string          `json:"logs"`
 	Error        string          `json:"error"`
 	Outputs      json.RawMessage `json:"outputs,omitempty"`
+}
+type claimResponse struct {
+	Attempt      *store.Attempt    `json:"attempt"`
+	SecretValues map[string]string `json:"secret_values,omitempty"`
 }
 type heartbeat struct {
 	RunnerID     string `json:"runner_id"`
@@ -185,11 +194,21 @@ func (r *runner) poll(ctx context.Context) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("claim returned HTTP %d", resp.StatusCode)
 	}
-	var a store.Attempt
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&a); err != nil {
+	var payload []byte
+	payload, err = io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
 		return err
 	}
-	r.execute(ctx, a)
+	var claim claimResponse
+	var attempt store.Attempt
+	if err := json.Unmarshal(payload, &claim); err == nil && claim.Attempt != nil {
+		attempt = *claim.Attempt
+	} else if err := json.Unmarshal(payload, &attempt); err != nil {
+		clear(payload)
+		return errors.New("claim response was invalid")
+	}
+	clear(payload)
+	r.execute(ctx, attempt, claim.SecretValues)
 	r.waitReason = ""
 	return nil
 }
@@ -402,35 +421,58 @@ func (r *runner) wait(ctx context.Context, reason string) {
 	sleep(ctx, r.cfg.PollInterval)
 }
 
-func (r *runner) execute(parent context.Context, a store.Attempt) {
+func (r *runner) execute(parent context.Context, a store.Attempt, secretValues map[string]string) {
+	defer clearSecretValues(secretValues)
 	id := a.ID.String()
 	taskCtx, cancel := context.WithTimeout(parent, time.Duration(a.TimeoutSeconds)*time.Second)
 	defer cancel()
 	heartbeatLost := make(chan error, 1)
 	cancelRequested := make(chan struct{}, 1)
-	go r.monitorHeartbeat(taskCtx, cancel, a, heartbeatLost, 8*time.Second, 3*time.Second, 2, 22*time.Second, cancelRequested)
+	heartbeatInterval := r.heartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = 8 * time.Second
+	}
+	go r.monitorHeartbeat(taskCtx, cancel, a, heartbeatLost, heartbeatInterval, 3*time.Second, 2, 22*time.Second, cancelRequested)
 	name := fmt.Sprintf("intervalis-%s-%d", id, a.FencingToken)
 	// Remove containers from older owners only after this attempt was reclaimed.
 	entrypoint, wrapper, runtimeErr := runtimeWrapper(a.Runtime)
-	envelope, inputErr := marshalTaskEnvelope(a.Script, a.InputSnapshot)
+	envelope, inputErr := marshalTaskEnvelopeWithSecrets(a.Script, a.InputSnapshot, secretValues)
+	defer clear(envelope)
 	output := &cappedBuffer{max: r.cfg.MaxLogBytes + 96*1024}
-	args := []string{"run", "--pull=missing", "--log-driver=none", "--name", name, "--label", "intervalis.managed=true", "--label", "intervalis.attempt=" + id, "--label", fmt.Sprintf("intervalis.fencing=%d", a.FencingToken), "--label", "intervalis.runner=" + r.cfg.RunnerID, "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=64", "--memory=128m", "--memory-swap=128m", "--cpus=0.10", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_TASK_LOG_LIMIT=" + strconv.Itoa(r.cfg.MaxLogBytes), "--interactive", "--entrypoint=" + entrypoint, a.Image}
-	args = append(args, wrapper...)
+	idleArgs, idleErr := runtimeIdleArguments(a.Runtime)
 	var err error
 	containerMayExist := false
+	taskRan := false
 	if runtimeErr != nil {
 		err = runtimeErr
 		output.Write([]byte(runtimeErr.Error()))
+	} else if idleErr != nil {
+		err = idleErr
+		output.Write([]byte(idleErr.Error()))
 	} else if inputErr != nil {
 		err = inputErr
 		output.Write([]byte("invalid task input payload"))
 	} else {
 		containerMayExist = true
-		cmd := exec.CommandContext(taskCtx, "docker", args...)
-		cmd.Stdin = bytes.NewReader(envelope)
-		cmd.Stdout = output
-		cmd.Stderr = output
-		err = cmd.Run()
+		args := []string{"run", "--detach", "--pull=missing", "--log-driver=none", "--name", name, "--label", "intervalis.managed=true", "--label", "intervalis.attempt=" + id, "--label", fmt.Sprintf("intervalis.fencing=%d", a.FencingToken), "--label", "intervalis.runner=" + r.cfg.RunnerID, "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=64", "--memory=128m", "--memory-swap=128m", "--cpus=0.10", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_SECRETS_FILE=" + taskSecretsFilePath, "--env", "INTERVALIS_TASK_LOG_LIMIT=" + strconv.Itoa(r.cfg.MaxLogBytes), "--env", "INTERVALIS_ARTIFACT_DIR=" + taskArtifactDirPath, "--entrypoint=" + entrypoint, a.Image}
+		args = append(args, idleArgs...)
+		startOutput, startErr := exec.CommandContext(taskCtx, "docker", args...).CombinedOutput()
+		if startErr != nil {
+			err = fmt.Errorf("could not start constrained task container: %s", strings.TrimSpace(string(startOutput)))
+			output.Write([]byte(err.Error()))
+		} else if supportErr := r.checkArtifactArchiveSupport(taskCtx, name); supportErr != nil {
+			err = supportErr
+			output.Write([]byte(supportErr.Error()))
+		} else {
+			taskRan = true
+			execArgs := []string{"exec", "-i", name, entrypoint}
+			execArgs = append(execArgs, wrapper...)
+			cmd := exec.CommandContext(taskCtx, "docker", execArgs...)
+			cmd.Stdin = bytes.NewReader(envelope)
+			cmd.Stdout = output
+			cmd.Stderr = output
+			err = cmd.Run()
+		}
 	}
 	state := "succeeded"
 	exit := 0
@@ -470,9 +512,38 @@ func (r *runner) execute(parent context.Context, a store.Attempt) {
 			exit = 127
 		}
 	}
+	redactedCapture := redactSecrets(output.rawString(), secretValues)
+	logs, outputs, outputErr := extractTaskOutputs(redactedCapture, a.OutputSchema, r.cfg.MaxLogBytes)
+	if outputErr == nil && containsSecretValue(string(outputs), secretValues) {
+		outputErr = errors.New("task output contains a configured secret value")
+		outputs = nil
+	}
+	state, msg, exit = applyOutputContractResult(state, msg, exit, taskRan, outputErr)
+	if outputs == nil {
+		outputs = json.RawMessage(`{}`)
+	}
+	if state == "succeeded" && taskRan && outputErr == nil {
+		uploadCtx, uploadCancel := context.WithTimeout(taskCtx, 60*time.Second)
+		if uploadErr := r.copyAndUploadArtifacts(uploadCtx, a, name); uploadErr != nil {
+			state = "unknown"
+			msg = "artifact upload could not be confirmed; operator reconciliation required"
+		}
+		uploadCancel()
+	}
+	// The stopped task container remains running with its bounded tmpfs mounted
+	// until artifacts have been collected and persisted.
+	select {
+	case hbErr = <-heartbeatLost:
+		state = "unknown"
+		msg = "attempt ownership could not be confirmed after artifact collection; operator reconciliation required"
+	case <-cancelRequested:
+		if state == "succeeded" {
+			state = "unknown"
+			msg = "cancellation was requested while artifact collection was in progress; operator reconciliation required"
+		}
+	default:
+	}
 	cancel()
-	// A timed-out Docker CLI can leave its container running. Persist no terminal
-	// result until the Engine confirms that this fenced container is stopped.
 	var stopErr error
 	if containerMayExist {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -481,17 +552,9 @@ func (r *runner) execute(parent context.Context, a store.Attempt) {
 	}
 	if stopErr != nil {
 		state = "unknown"
-		msg = "container termination could not be confirmed; operator reconciliation required: " + stopErr.Error()
+		msg = "container termination could not be confirmed; operator reconciliation required"
 	}
-	logs, outputs, outputErr := extractTaskOutputs(output.rawString(), a.OutputSchema, r.cfg.MaxLogBytes)
-	if outputErr != nil && stopErr == nil && containerMayExist {
-		state = "failed"
-		msg = "task output did not match the declared output contract"
-		exit = 1
-	}
-	if outputs == nil {
-		outputs = json.RawMessage(`{}`)
-	}
+	msg = redactSecrets(msg, secretValues)
 	var exitPtr *int
 	if state != "unknown" && state != "timed_out" {
 		exitPtr = &exit
@@ -529,16 +592,23 @@ func runtimeEntrypoint(runtime string) (string, error) {
 const taskOutputMarker = "\n__INTERVALIS_OUTPUT_V1__"
 const taskInputFilePath = "/tmp/intervalis-input.json"
 const taskOutputFilePath = "/tmp/intervalis-output.json"
+const taskSecretsFilePath = "/tmp/intervalis-secrets.json"
+const taskArtifactDirPath = "/tmp/intervalis-artifacts"
 const maxTaskInputSnapshot = 32 * 1024
 const maxTaskOutputSnapshot = 64 * 1024
 const maxTaskExecutionEnvelope = 1024 * 1024
 
 type taskExecutionEnvelope struct {
-	Source string          `json:"source"`
-	Input  json.RawMessage `json:"input"`
+	Source  string            `json:"source"`
+	Input   json.RawMessage   `json:"input"`
+	Secrets map[string]string `json:"secrets,omitempty"`
 }
 
 func marshalTaskEnvelope(source string, input json.RawMessage) ([]byte, error) {
+	return marshalTaskEnvelopeWithSecrets(source, input, nil)
+}
+
+func marshalTaskEnvelopeWithSecrets(source string, input json.RawMessage, secrets map[string]string) ([]byte, error) {
 	if len(input) == 0 {
 		input = json.RawMessage(`{}`)
 	}
@@ -549,7 +619,25 @@ func marshalTaskEnvelope(source string, input json.RawMessage) ([]byte, error) {
 	if err := json.Unmarshal(input, &object); err != nil || object == nil {
 		return nil, errors.New("task input must be a JSON object")
 	}
-	encoded, err := json.Marshal(taskExecutionEnvelope{Source: source, Input: input})
+	if len(secrets) > 32 {
+		return nil, errors.New("task secret bindings exceed the configured limit")
+	}
+	secretCopy := make(map[string]string, len(secrets))
+	secretBytes := 0
+	for name, value := range secrets {
+		if !workflow.ValidEnvironmentName(name) || value == "" || len(value) > 32*1024 {
+			clearSecretValues(secretCopy)
+			return nil, errors.New("task secret payload is invalid")
+		}
+		secretBytes += len(value)
+		if secretBytes > 32*1024 {
+			clearSecretValues(secretCopy)
+			return nil, errors.New("task secret payload exceeds the configured size limit")
+		}
+		secretCopy[name] = value
+	}
+	encoded, err := json.Marshal(taskExecutionEnvelope{Source: source, Input: input, Secrets: secretCopy})
+	clearSecretValues(secretCopy)
 	if err != nil {
 		return nil, errors.New("task input could not be encoded")
 	}
@@ -557,6 +645,35 @@ func marshalTaskEnvelope(source string, input json.RawMessage) ([]byte, error) {
 		return nil, errors.New("task execution payload exceeds the configured size limit")
 	}
 	return encoded, nil
+}
+
+func clearSecretValues(values map[string]string) {
+	for name := range values {
+		values[name] = ""
+	}
+}
+
+func redactSecrets(value string, secrets map[string]string) string {
+	values := make([]string, 0, len(secrets))
+	for _, secret := range secrets {
+		if secret != "" {
+			values = append(values, secret)
+		}
+	}
+	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	for _, secret := range values {
+		value = strings.ReplaceAll(value, secret, "[REDACTED]")
+	}
+	return value
+}
+
+func containsSecretValue(value string, secrets map[string]string) bool {
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(value, secret) {
+			return true
+		}
+	}
+	return false
 }
 
 func runtimeWrapper(runtime string) (string, []string, error) {
@@ -574,9 +691,156 @@ func runtimeWrapper(runtime string) (string, []string, error) {
 	}
 }
 
+func runtimeIdleArguments(runtime string) ([]string, error) {
+	switch runtime {
+	case "python":
+		return []string{"-c", "import time; time.sleep(86400)"}, nil
+	case "node":
+		return []string{"-e", "setInterval(()=>{},3600000)"}, nil
+	default:
+		return nil, fmt.Errorf("unsupported runtime %q", runtime)
+	}
+}
+
+func applyOutputContractResult(state, message string, exit int, taskRan bool, outputErr error) (string, string, int) {
+	// Preserve cancellation, timeout and unknown evidence when Docker exec is
+	// interrupted before it can emit the trusted output frame.
+	if outputErr != nil && taskRan && (state == "succeeded" || state == "failed") {
+		return "failed", "task output did not match the declared output contract", 1
+	}
+	return state, message, exit
+}
+
+const maxArtifactCount = 20
+const maxArtifactSize = 16 << 20
+
+func (r *runner) checkArtifactArchiveSupport(ctx context.Context, containerName string) error {
+	cmd := exec.CommandContext(ctx, "docker", "exec", containerName, "tar", "-cf", "-", "-T", "/dev/null")
+	if err := cmd.Run(); err != nil {
+		return errors.New("pinned runtime image must provide tar for bounded artifact handling")
+	}
+	return nil
+}
+
+func (r *runner) copyAndUploadArtifacts(ctx context.Context, a store.Attempt, containerName string) error {
+	// Docker's copy API omits files from tmpfs mounts. Stream a tar archive from
+	// inside the live constrained task container instead; only bounded bytes
+	// cross into Runner memory and no host directory is mounted into the task.
+	cmd := exec.CommandContext(ctx, "docker", "exec", containerName, "tar", "-C", taskArtifactDirPath, "-cf", "-", ".")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderr cappedBuffer
+	stderr.max = 4096
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	parseErr := r.uploadArtifactArchive(ctx, a, stdout)
+	if parseErr != nil {
+		_ = cmd.Process.Kill()
+	}
+	waitErr := cmd.Wait()
+	if parseErr != nil {
+		return parseErr
+	}
+	if waitErr != nil {
+		return fmt.Errorf("artifact archive collection failed: %s", redactSecrets(strings.TrimSpace(stderr.rawString()), a.SecretValues))
+	}
+	return nil
+}
+
+func (r *runner) uploadArtifactArchive(ctx context.Context, a store.Attempt, source io.Reader) error {
+	tr := tar.NewReader(io.LimitReader(source, maxArtifactSize+int64(maxArtifactCount*1024)+1))
+	count := 0
+	var total int64
+	names := map[string]bool{}
+	for {
+		header, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("invalid artifact archive")
+		}
+		name := path.Clean(strings.TrimPrefix(header.Name, "./"))
+		if name == "." {
+			continue
+		}
+		if path.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") {
+			return errors.New("artifact archive contains an unsafe path")
+		}
+		if header.Typeflag == tar.TypeDir {
+			continue
+		}
+		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
+			return errors.New("artifact archive contains a non-regular file")
+		}
+		if header.Size < 1 || header.Size > maxArtifactSize || total+header.Size > maxArtifactSize {
+			return errors.New("artifact archive exceeds the bounded size")
+		}
+		filename := path.Base(name)
+		if filename == "." || filename == ".." || len(filename) > 255 || names[filename] {
+			return errors.New("artifact archive contains an invalid or duplicate filename")
+		}
+		if containsSecretValue(filename, a.SecretValues) {
+			return errors.New("artifact filename contains a configured secret value")
+		}
+		count++
+		if count > maxArtifactCount {
+			return errors.New("artifact archive exceeds the file count limit")
+		}
+		names[filename] = true
+		total += header.Size
+		contentType := mime.TypeByExtension(path.Ext(filename))
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		fileBytes, readErr := io.ReadAll(io.LimitReader(tr, header.Size))
+		if readErr != nil || int64(len(fileBytes)) != header.Size {
+			return errors.New("artifact archive file was truncated")
+		}
+		if containsSecretValue(string(fileBytes), a.SecretValues) {
+			return errors.New("artifact contains a configured secret value")
+		}
+		if err := r.uploadArtifact(ctx, a, filename, contentType, bytes.NewReader(fileBytes), header.Size); err != nil {
+			return err
+		}
+	}
+}
+
+func (r *runner) uploadArtifact(ctx context.Context, a store.Attempt, filename, contentType string, body io.Reader, size int64) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/internal/v1/attempts/%s/artifacts", strings.TrimRight(r.cfg.RunnerAddr, "/"), a.ID), io.NopCloser(io.LimitReader(body, size)))
+	if err != nil {
+		return err
+	}
+	req.ContentLength = size
+	req.Header.Set("Authorization", "Bearer "+r.cfg.RunnerToken)
+	req.Header.Set("X-Intervalis-Runner-ID", r.cfg.RunnerID)
+	req.Header.Set("X-Intervalis-Fencing-Token", strconv.FormatInt(a.FencingToken, 10))
+	req.Header.Set("X-Intervalis-Filename", filename)
+	req.Header.Set("Content-Type", contentType)
+	uploadClient := *r.client
+	uploadClient.Timeout = 45 * time.Second
+	resp, err := uploadClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("artifact upload rejected with status %d", resp.StatusCode)
+	}
+	return nil
+}
+
 const pythonTaskWrapper = `import base64,json,os,subprocess,sys
 e=json.load(sys.stdin.buffer)
 with open(os.environ['INTERVALIS_INPUT_FILE'],'wb') as f: f.write(json.dumps(e['input'],separators=(',',':')).encode())
+sf=os.open(os.environ['INTERVALIS_SECRETS_FILE'],os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+with os.fdopen(sf,'wb') as f: f.write(json.dumps(e.get('secrets',{}),separators=(',',':')).encode())
+os.makedirs(os.environ['INTERVALIS_ARTIFACT_DIR'],mode=0o700,exist_ok=True)
 s='/tmp/intervalis-task.py'
 with open(s,'wb') as f: f.write(e['source'].encode())
 p=subprocess.Popen([sys.executable,s],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
@@ -596,7 +860,7 @@ if len(o)>65536: o=b''
 sys.stdout.write('\n__INTERVALIS_OUTPUT_V1__'+base64.b64encode(o).decode()+'\n')
 sys.exit(p.wait())`
 
-const nodeTaskWrapper = `const fs=require('fs'),cp=require('child_process');let b='';process.stdin.setEncoding('utf8');process.stdin.on('data',x=>{b+=x});process.stdin.on('end',()=>{const e=JSON.parse(b);fs.writeFileSync(process.env.INTERVALIS_INPUT_FILE,JSON.stringify(e.input));const s='/tmp/intervalis-task.js';fs.writeFileSync(s,e.source);const p=cp.spawn(process.execPath,[s],{stdio:['ignore','pipe','pipe']});let used=0,limit=Math.max(0,Number(process.env.INTERVALIS_TASK_LOG_LIMIT)||65536),truncated=false;const log=x=>{const room=Math.max(0,limit-used),y=x.subarray(0,room);if(y.length){process.stdout.write(y);used+=y.length}if(y.length<x.length)truncated=true};p.stdout.on('data',log);p.stderr.on('data',log);p.on('error',()=>{process.exitCode=127});p.on('close',code=>{if(truncated)process.stdout.write('\n[output truncated]');let o=Buffer.from('{}');try{o=fs.readFileSync(process.env.INTERVALIS_OUTPUT_FILE);if(o.length>65536)o=Buffer.alloc(0)}catch{}process.stdout.write('\n__INTERVALIS_OUTPUT_V1__'+o.toString('base64')+'\n');process.exitCode=code||0})})`
+const nodeTaskWrapper = `const fs=require('fs'),cp=require('child_process');let b='';process.stdin.setEncoding('utf8');process.stdin.on('data',x=>{b+=x});process.stdin.on('end',()=>{const e=JSON.parse(b);fs.writeFileSync(process.env.INTERVALIS_INPUT_FILE,JSON.stringify(e.input));fs.writeFileSync(process.env.INTERVALIS_SECRETS_FILE,JSON.stringify(e.secrets||{}),{mode:0o600});fs.mkdirSync(process.env.INTERVALIS_ARTIFACT_DIR,{recursive:true,mode:0o700});const s='/tmp/intervalis-task.js';fs.writeFileSync(s,e.source);const p=cp.spawn(process.execPath,[s],{stdio:['ignore','pipe','pipe']});let used=0,limit=Math.max(0,Number(process.env.INTERVALIS_TASK_LOG_LIMIT)||65536),truncated=false;const log=x=>{const room=Math.max(0,limit-used),y=x.subarray(0,room);if(y.length){process.stdout.write(y);used+=y.length}if(y.length<x.length)truncated=true};p.stdout.on('data',log);p.stderr.on('data',log);p.on('error',()=>{process.exitCode=127});p.on('close',code=>{if(truncated)process.stdout.write('\n[output truncated]');let o=Buffer.from('{}');try{o=fs.readFileSync(process.env.INTERVALIS_OUTPUT_FILE);if(o.length>65536)o=Buffer.alloc(0)}catch{}process.stdout.write('\n__INTERVALIS_OUTPUT_V1__'+o.toString('base64')+'\n');process.exitCode=code||0})})`
 
 func extractTaskOutputs(captured string, schema json.RawMessage, maxLogs int) (string, json.RawMessage, error) {
 	marker := strings.LastIndex(captured, taskOutputMarker)

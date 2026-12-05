@@ -34,6 +34,10 @@ export interface RunPage {
   items: RunRecord[];
   nextCursor: string | null;
 }
+export interface ArtifactRecord {
+  id: string; attempt_id: string; filename: string; media_type: string;
+  size_bytes: number; sha256: string; created_at: string;
+}
 
 export interface AuthStatus { setup_required: boolean }
 export interface SessionUser { id: string; email: string; role: 'admin' | 'operator' | 'viewer' | string }
@@ -76,6 +80,7 @@ export interface ScriptInput {
 export interface WorkflowTask {
   id: string; name: string; script_version_id: string; depends_on?: string[];
   inputs?: Record<string, unknown>;
+  secrets?: Record<string, { connection_id: string; secret_name: string }>;
 }
 export interface WorkflowDefinition { tasks: WorkflowTask[] }
 export interface WorkflowVersion {
@@ -196,7 +201,7 @@ export class IntervalisApi {
   }
 
   private isWorkspaceScoped(path: string): boolean {
-    return /^\/(runs|scripts|workflows|workflow-versions|workflow-runs|schedules|connections|workspace\/audit-events)(\/|\?|$)/.test(path);
+    return /^\/(runs|attempts|scripts|workflows|workflow-versions|workflow-runs|schedules|connections|workspace\/audit-events)(\/|\?|$)/.test(path);
   }
 
   private cookie(name: string): string {
@@ -358,6 +363,35 @@ export class IntervalisApi {
 
   getRun(id: string): Promise<RunRecord> {
     return this.request(`/runs/${encodeURIComponent(id)}`);
+  }
+
+  async listAttemptArtifacts(attemptID: string): Promise<ArtifactRecord[]> {
+    const payload = await this.request<ArtifactRecord[] | { items?: ArtifactRecord[] }>(`/attempts/${encodeURIComponent(attemptID)}/artifacts`);
+    return Array.isArray(payload) ? payload : payload.items ?? [];
+  }
+
+  async downloadAttemptArtifact(attemptID: string, artifactID: string): Promise<Blob> {
+    if (!this.selectedWorkspaceID) throw new ApiError('Choose a workspace before accessing its resources.', 409);
+    const headers = new Headers({ Accept: 'application/octet-stream' });
+    headers.set('X-Intervalis-Workspace-ID', this.selectedWorkspaceID);
+    let response: Response;
+    try {
+      response = await fetch(`${this.base}/attempts/${encodeURIComponent(attemptID)}/artifacts/${encodeURIComponent(artifactID)}`, { headers, credentials: 'include' });
+    } catch {
+      throw new ApiError('Core could not be reached. Check the service and network connection.');
+    }
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      let message = response.statusText;
+      if (detail && detail.length < 2048) {
+        try {
+          const payload = JSON.parse(detail) as { error?: unknown };
+          if (typeof payload.error === 'string') message = payload.error;
+        } catch { message = detail; }
+      }
+      throw new ApiError(message || `Request failed (${response.status})`, response.status);
+    }
+    return response.blob();
   }
 
   async listScripts(): Promise<ScriptRecord[]> {

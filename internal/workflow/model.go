@@ -20,6 +20,14 @@ type Task struct {
 	ScriptVersionID string                     `json:"script_version_id"`
 	DependsOn       []string                   `json:"depends_on,omitempty"`
 	Inputs          map[string]json.RawMessage `json:"inputs,omitempty"`
+	Secrets         map[string]SecretBinding   `json:"secrets,omitempty"`
+}
+
+// SecretBinding maps one task environment variable name to a workspace secret.
+// The secret value is never part of a workflow definition.
+type SecretBinding struct {
+	ConnectionID string `json:"connection_id"`
+	SecretName   string `json:"secret_name"`
 }
 
 type Issue struct {
@@ -105,6 +113,20 @@ func validate(def Definition, checkCycles bool) []Issue {
 				}
 			}
 		}
+		if len(task.Secrets) > 32 {
+			issues = append(issues, Issue{TaskID: task.ID, Field: "secrets", Message: "cannot contain more than 32 bindings"})
+		}
+		for envName, binding := range task.Secrets {
+			if !ValidEnvironmentName(envName) {
+				issues = append(issues, Issue{TaskID: task.ID, Field: "secrets." + envName, Message: "environment variable name must use uppercase letters, digits, and underscores and start with a letter or underscore"})
+			}
+			if strings.TrimSpace(binding.ConnectionID) == "" {
+				issues = append(issues, Issue{TaskID: task.ID, Field: "secrets." + envName + ".connection_id", Message: "is required"})
+			}
+			if !validSecretName(binding.SecretName) {
+				issues = append(issues, Issue{TaskID: task.ID, Field: "secrets." + envName + ".secret_name", Message: "must use an uppercase secret name"})
+			}
+		}
 	}
 
 	if checkCycles && len(issues) == 0 {
@@ -122,6 +144,31 @@ func validate(def Definition, checkCycles bool) []Issue {
 		return issues[i].Message < issues[j].Message
 	})
 	return issues
+}
+
+func ValidEnvironmentName(value string) bool {
+	if len(value) == 0 || len(value) > 128 {
+		return false
+	}
+	for i, r := range value {
+		if r == '_' || r >= 'A' && r <= 'Z' || i > 0 && r >= '0' && r <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validSecretName(value string) bool {
+	if len(value) == 0 || len(value) > 128 || value[0] < 'A' || value[0] > 'Z' {
+		return false
+	}
+	for _, r := range value[1:] {
+		if r != '_' && (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 // TopologicalOrder returns a stable order among simultaneously runnable tasks.

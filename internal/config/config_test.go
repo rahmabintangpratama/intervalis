@@ -57,6 +57,8 @@ func TestLoadCoreRequiresRunnerCredentialAndDefaultsCookieSecurity(t *testing.T)
 	t.Setenv("DEV_ALLOW_MUTABLE_IMAGES", "")
 	t.Setenv("INTERVALIS_EXECUTION_ENABLED", "")
 	t.Setenv("INTERVALIS_SECRET_KEY", "")
+	t.Setenv("CORE_TLS_CERT_FILE", "")
+	t.Setenv("CORE_TLS_KEY_FILE", "")
 	c, err := LoadCore()
 	if err != nil {
 		t.Fatal(err)
@@ -75,6 +77,26 @@ func TestLoadCoreRequiresRunnerCredentialAndDefaultsCookieSecurity(t *testing.T)
 	t.Setenv("INTERVALIS_RUNNER_TOKEN", "")
 	if _, err := LoadCore(); err == nil {
 		t.Fatal("expected runner token validation error")
+	}
+}
+
+func TestCoreTLSCertificateAndKeyMustBeConfiguredTogether(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://intervalis:secret@localhost/intervalis")
+	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
+	t.Setenv("INTERVALIS_ALLOWED_IMAGES", "python:3.12-alpine@sha256:"+strings.Repeat("a", 64))
+	t.Setenv("CORE_TLS_CERT_FILE", "/run/intervalis/tls/cert.pem")
+	t.Setenv("CORE_TLS_KEY_FILE", "")
+	if _, err := LoadCore(); err == nil || !strings.Contains(err.Error(), "must be configured together") {
+		t.Fatalf("a certificate without its key was accepted: %v", err)
+	}
+	t.Setenv("CORE_TLS_CERT_FILE", "")
+	t.Setenv("CORE_TLS_KEY_FILE", "/run/intervalis/tls/key.pem")
+	if _, err := LoadCore(); err == nil || !strings.Contains(err.Error(), "must be configured together") {
+		t.Fatalf("a key without its certificate was accepted: %v", err)
+	}
+	t.Setenv("CORE_TLS_CERT_FILE", "/run/intervalis/tls/cert.pem")
+	if c, err := LoadCore(); err != nil || c.CoreTLSCertFile == "" || c.CoreTLSKeyFile == "" {
+		t.Fatalf("configured Core TLS paths were not loaded: %+v err=%v", c, err)
 	}
 }
 

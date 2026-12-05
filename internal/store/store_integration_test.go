@@ -8,6 +8,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Run against a fresh disposable PostgreSQL database with:
@@ -19,11 +22,28 @@ func TestPostgresClaimsAndFencing(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	s, err := Open(ctx, url, 16)
+	rootConfig, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Pool.Close()
+	rootPool, err := pgxpool.NewWithConfig(ctx, rootConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootPool.Close()
+	schema := "claim_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := rootPool.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = rootPool.Exec(context.Background(), `DROP SCHEMA `+schema+` CASCADE`) }()
+	schemaConfig := rootConfig.Copy()
+	schemaConfig.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, schemaConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	s := &Store{Pool: pool, MaxConcurrentTasks: 16}
 	if err := s.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}

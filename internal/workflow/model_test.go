@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -141,5 +142,35 @@ func TestValidateRejectsTaskLimit(t *testing.T) {
 	def := Definition{Tasks: make([]Task, MaxTasks+1)}
 	if issues := Validate(def); len(issues) == 0 {
 		t.Fatal("expected task-count issue")
+	}
+}
+
+func TestValidateTaskSecretBindings(t *testing.T) {
+	base := Definition{Tasks: []Task{{ID: "task", Name: "Task", ScriptVersionID: "version", Secrets: map[string]SecretBinding{
+		"API_TOKEN": {ConnectionID: "a0000000-0000-4000-8000-000000000001", SecretName: "API_TOKEN"},
+	}}}}
+	if issues := Validate(base); len(issues) != 0 {
+		t.Fatalf("valid secret binding rejected: %#v", issues)
+	}
+	for _, tc := range []struct {
+		name    string
+		envName string
+		binding SecretBinding
+	}{
+		{"bad environment", "bad-name", SecretBinding{ConnectionID: "a0000000-0000-4000-8000-000000000001", SecretName: "API_TOKEN"}},
+		{"bad secret name", "API_TOKEN", SecretBinding{ConnectionID: "a0000000-0000-4000-8000-000000000001", SecretName: "token"}},
+	} {
+		def := Definition{Tasks: []Task{{ID: "task", Name: "Task", ScriptVersionID: "version", Secrets: map[string]SecretBinding{tc.envName: tc.binding}}}}
+		issues := Validate(def)
+		if len(issues) == 0 {
+			t.Fatalf("accepted %s binding", tc.name)
+		}
+	}
+	tooMany := make(map[string]SecretBinding)
+	for i := 0; i < 33; i++ {
+		tooMany[fmt.Sprintf("SECRET_%02d", i)] = SecretBinding{ConnectionID: "a0000000-0000-4000-8000-000000000001", SecretName: "API_TOKEN"}
+	}
+	if issues := Validate(Definition{Tasks: []Task{{ID: "task", Name: "Task", ScriptVersionID: "version", Secrets: tooMany}}}); len(issues) == 0 {
+		t.Fatal("accepted more than 32 secret bindings")
 	}
 }

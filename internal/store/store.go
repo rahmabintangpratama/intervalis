@@ -27,24 +27,25 @@ var ErrNotCancelable = errors.New("attempt is already terminal")
 var ErrInvalidTaskOutput = errors.New("invalid task output")
 
 type Attempt struct {
-	ID                uuid.UUID       `json:"id"`
-	Image             string          `json:"image"`
-	Runtime           string          `json:"runtime"`
-	Script            string          `json:"script"`
-	TimeoutSeconds    int             `json:"timeout_seconds"`
-	State             string          `json:"state"`
-	CreatedAt         time.Time       `json:"created_at"`
-	StartedAt         *time.Time      `json:"started_at,omitempty"`
-	FinishedAt        *time.Time      `json:"finished_at,omitempty"`
-	RunnerID          string          `json:"runner_id,omitempty"`
-	FencingToken      int64           `json:"fencing_token"`
-	AttemptNumber     int             `json:"attempt_number"`
-	ExitCode          *int            `json:"exit_code,omitempty"`
-	Logs              string          `json:"logs"`
-	Error             string          `json:"error,omitempty"`
-	WorkflowTaskRunID uuid.UUID       `json:"-"`
-	InputSnapshot     json.RawMessage `json:"input_snapshot,omitempty"`
-	OutputSchema      json.RawMessage `json:"output_schema,omitempty"`
+	ID                uuid.UUID         `json:"id"`
+	Image             string            `json:"image"`
+	Runtime           string            `json:"runtime"`
+	Script            string            `json:"script"`
+	TimeoutSeconds    int               `json:"timeout_seconds"`
+	State             string            `json:"state"`
+	CreatedAt         time.Time         `json:"created_at"`
+	StartedAt         *time.Time        `json:"started_at,omitempty"`
+	FinishedAt        *time.Time        `json:"finished_at,omitempty"`
+	RunnerID          string            `json:"runner_id,omitempty"`
+	FencingToken      int64             `json:"fencing_token"`
+	AttemptNumber     int               `json:"attempt_number"`
+	ExitCode          *int              `json:"exit_code,omitempty"`
+	Logs              string            `json:"logs"`
+	Error             string            `json:"error,omitempty"`
+	WorkflowTaskRunID uuid.UUID         `json:"-"`
+	InputSnapshot     json.RawMessage   `json:"input_snapshot,omitempty"`
+	OutputSchema      json.RawMessage   `json:"output_schema,omitempty"`
+	SecretValues      map[string]string `json:"-"`
 }
 
 type Store struct {
@@ -200,6 +201,13 @@ func scanAttempt(row pgx.Row) (Attempt, error) {
 }
 
 func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (Attempt, error) {
+	return s.ClaimSecure(ctx, runner, lease, nil, false)
+}
+
+// ClaimSecure claims work and decrypts only its pinned task secrets when the
+// caller has an authenticated TLS transport. Secret values stay out of the
+// Attempt's JSON representation.
+func (s *Store) ClaimSecure(ctx context.Context, runner string, lease time.Duration, secretKey []byte, allowSecretDelivery bool) (Attempt, error) {
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return Attempt{}, err
@@ -312,6 +320,7 @@ func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (
 	err = tx.QueryRow(ctx, `WITH candidate AS (
 		SELECT id FROM execution_attempts
 		WHERE state='queued'
+		AND ($4 OR workflow_task_run_id IS NULL OR NOT EXISTS (SELECT 1 FROM workflow_task_runs st WHERE st.id=execution_attempts.workflow_task_run_id AND st.secret_refs <> '{}'::jsonb))
 		AND (SELECT count(*) FROM execution_attempts WHERE state IN ('running','cancel_requested')) < $3
 		ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
 	), claimed AS (
@@ -327,17 +336,38 @@ func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (
 		COALESCE(wtr.id,'00000000-0000-0000-0000-000000000000'::uuid),COALESCE(wtr.input_snapshot,'{}'::jsonb),COALESCE(sv.outputs,'{}'::jsonb)
 	FROM claimed c
 	LEFT JOIN workflow_task_runs wtr ON wtr.id=c.workflow_task_run_id
-	LEFT JOIN script_versions sv ON sv.id=wtr.script_version_id`, runner, lease.String(), maxConcurrent).
+		LEFT JOIN script_versions sv ON sv.id=wtr.script_version_id`, runner, lease.String(), maxConcurrent, allowSecretDelivery).
 		Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.WorkflowTaskRunID, &a.InputSnapshot, &a.OutputSchema)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) && len(stale) > 0 {
-			if commitErr := tx.Commit(ctx); commitErr != nil {
-				return Attempt{}, commitErr
+		if errors.Is(err, pgx.ErrNoRows) {
+			var hasQueuedSecretWork bool
+			if !allowSecretDelivery {
+				if checkErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM execution_attempts e JOIN workflow_task_runs t ON t.id=e.workflow_task_run_id WHERE e.state='queued' AND t.secret_refs <> '{}'::jsonb AND (SELECT count(*) FROM execution_attempts WHERE state IN ('running','cancel_requested')) < $1)`, maxConcurrent).Scan(&hasQueuedSecretWork); checkErr != nil {
+					return Attempt{}, checkErr
+				}
+			}
+			if len(stale) > 0 {
+				if commitErr := tx.Commit(ctx); commitErr != nil {
+					return Attempt{}, commitErr
+				}
+			} else if !hasQueuedSecretWork {
+				return Attempt{}, err
+			}
+			if hasQueuedSecretWork {
+				return Attempt{}, ErrSecretTransport
 			}
 		}
 		return Attempt{}, err
 	}
 	if a.WorkflowTaskRunID != uuid.Nil {
+		var workspace uuid.UUID
+		if err := tx.QueryRow(ctx, `SELECT workspace_id FROM workflow_task_runs WHERE id=$1`, a.WorkflowTaskRunID).Scan(&workspace); err != nil {
+			return Attempt{}, err
+		}
+		a.SecretValues, err = resolveAttemptSecretValuesTx(ctx, tx, workspace, a.WorkflowTaskRunID, secretKey)
+		if err != nil {
+			return Attempt{}, err
+		}
 		tag, err := tx.Exec(ctx, `UPDATE workflow_task_runs SET state='running',started_at=COALESCE(started_at,clock_timestamp()) WHERE id=$1 AND state IN ('queued','running')`, a.WorkflowTaskRunID)
 		if err != nil {
 			return Attempt{}, err

@@ -207,11 +207,15 @@ func (s *Store) startWorkflow(ctx context.Context, workflowVersionID uuid.UUID, 
 				return WorkflowRun{}, &WorkflowRunInputError{Message: fmt.Sprintf("task %q: %v", task.ID, err)}
 			}
 		}
+		secretRefs, err := resolveWorkflowSecretReferencesTx(ctx, tx, workspace, task.Secrets)
+		if err != nil {
+			return WorkflowRun{}, &WorkflowRunInputError{Message: fmt.Sprintf("task %q has an unavailable secret binding", task.ID)}
+		}
 		var taskRun WorkflowTaskRun
-		err = tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workspace_id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,input_mapping,timeout_seconds,state)
-			VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10)
+		err = tx.QueryRow(ctx, `INSERT INTO workflow_task_runs(workspace_id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,input_mapping,timeout_seconds,state,secret_refs)
+			VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11::jsonb)
 			RETURNING id,workflow_run_id,task_key,task_name,script_version_id,depends_on,input_snapshot,input_mapping,output_snapshot,timeout_seconds,state,created_at,started_at,finished_at,exit_code,logs,error`,
-			workspace, result.ID, task.ID, task.Name, versionID, dependencies, inputValues, inputMapping, workflowTaskTimeoutSeconds, state).
+			workspace, result.ID, task.ID, task.Name, versionID, dependencies, inputValues, inputMapping, workflowTaskTimeoutSeconds, state, secretRefs).
 			Scan(&taskRun.ID, &taskRun.WorkflowRunID, &taskRun.TaskKey, &taskRun.TaskName, &taskRun.ScriptVersionID, &taskRun.DependsOn, &taskRun.InputSnapshot, &taskRun.InputMapping, &taskRun.OutputSnapshot, &taskRun.TimeoutSeconds, &taskRun.State, &taskRun.CreatedAt, &taskRun.StartedAt, &taskRun.FinishedAt, &taskRun.ExitCode, &taskRun.Logs, &taskRun.Error)
 		if err != nil {
 			return WorkflowRun{}, err

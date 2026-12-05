@@ -34,7 +34,10 @@ func main() {
 		logger.Error("database migration failed", "error", err)
 		os.Exit(1)
 	}
-	srv := &http.Server{Addr: cfg.ListenAddr, Handler: (&httpapi.Server{Store: st, Config: cfg}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
+	// Bounded artifact uploads may reach 16 MiB. Keep the body size capped in
+	// the API and allow a slow but healthy upload to finish without raising the
+	// header or idle connection deadlines.
+	srv := &http.Server{Addr: cfg.ListenAddr, Handler: (&httpapi.Server{Store: st, Config: cfg}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 2 * time.Minute, WriteTimeout: 2 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	stop, stopCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopCancel()
 	go func() {
@@ -45,7 +48,14 @@ func main() {
 	}()
 	logger.Info("core listening", "address", cfg.ListenAddr)
 	go runScheduler(stop, st, logger)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	var serveErr error
+	if cfg.CoreTLSCertFile != "" {
+		logger.Info("core TLS listener enabled")
+		serveErr = srv.ListenAndServeTLS(cfg.CoreTLSCertFile, cfg.CoreTLSKeyFile)
+	} else {
+		serveErr = srv.ListenAndServe()
+	}
+	if err := serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("http server failed", "error", err)
 		os.Exit(1)
 	}

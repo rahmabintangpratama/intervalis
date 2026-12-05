@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/intervalis/intervalis/internal/auth"
 	"github.com/intervalis/intervalis/internal/config"
 	"github.com/intervalis/intervalis/internal/store"
+	"github.com/intervalis/intervalis/internal/workflow"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -128,5 +130,67 @@ func TestConnectionSecretAPIIsScopedAndNeverReturnsValuesPostgres(t *testing.T) 
 	}
 	if strings.Contains(string(ciphertext), secretValue) {
 		t.Fatal("plaintext appeared in the database ciphertext")
+	}
+	workspaceCtx := store.WithWorkspace(ctx, store.Workspace{ID: workspace.ID, Role: "owner"})
+	image := "python@sha256:" + strings.Repeat("a", 64)
+	script, err := st.CreateScript(workspaceCtx, store.ScriptInput{Name: "tls-secret-claim-script", Runtime: "python", Image: image, Source: "print('claim test')"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptVersion, err := st.PublishScript(workspaceCtx, script.ID, []string{image})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflowRecord, err := st.CreateWorkflow(workspaceCtx, store.WorkflowInput{Name: "tls-secret-claim-workflow", Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "task", Name: "Task", ScriptVersionID: scriptVersion.ID.String(), Secrets: map[string]workflow.SecretBinding{"API_TOKEN": {ConnectionID: connectionPayload.Connection.ID.String(), SecretName: "API_TOKEN"}}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflowVersion, err := st.PublishWorkflow(workspaceCtx, workflowRecord.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflowRun, err := st.StartWorkflow(workspaceCtx, workflowVersion.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Config.RunnerToken, srv.Config.RunnerID, srv.Config.ExecutionEnabled = "synthetic-runner-token", "synthetic-runner", true
+	handler = srv.Handler()
+	claimRequest := func(target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, target, nil)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("Authorization", "Bearer synthetic-runner-token")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	}
+	plainClaim := claimRequest("http://intervalis.example/internal/v1/claim")
+	if plainClaim.Code != http.StatusServiceUnavailable || !strings.Contains(plainClaim.Body.String(), "TLS is required") {
+		t.Fatalf("plaintext secret claim returned %d: %s", plainClaim.Code, plainClaim.Body.String())
+	}
+	var queuedState string
+	if err := pool.QueryRow(ctx, `SELECT state FROM workflow_task_runs WHERE workflow_run_id=$1`, workflowRun.ID).Scan(&queuedState); err != nil || queuedState != "queued" {
+		t.Fatalf("plaintext claim changed queued task state to %q: %v", queuedState, err)
+	}
+	tlsServer := httptest.NewTLSServer(handler)
+	defer tlsServer.Close()
+	tlsRequest, err := http.NewRequest(http.MethodPost, tlsServer.URL+"/internal/v1/claim", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsRequest.Header.Set("Authorization", "Bearer synthetic-runner-token")
+	tlsResponse, err := tlsServer.Client().Do(tlsRequest)
+	if err != nil {
+		t.Fatalf("direct TLS claim failed: %v", err)
+	}
+	tlsBody, readErr := io.ReadAll(tlsResponse.Body)
+	_ = tlsResponse.Body.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if tlsResponse.StatusCode != http.StatusOK || tlsResponse.Header.Get("Cache-Control") != "no-store" || strings.Contains(string(tlsBody), `"attempt":{"secret_values"`) {
+		t.Fatalf("TLS claim status/cache/shape invalid: %d %q %s", tlsResponse.StatusCode, tlsResponse.Header.Get("Cache-Control"), tlsBody)
+	}
+	if !strings.Contains(string(tlsBody), `"secret_values":{"API_TOKEN":"`+secretValue+`"}`) {
+		t.Fatalf("TLS claim omitted expected private secret envelope: %s", tlsBody)
 	}
 }

@@ -3,6 +3,7 @@
   import ConfirmDialog from './ConfirmDialog.svelte';
   import IdentifierValue from './IdentifierValue.svelte';
   import Icon from './lib/Icon.svelte';
+  import AttemptArtifacts from './AttemptArtifacts.svelte';
   import {
     ApiError, type IntervalisApi, type ScriptInput, type ScriptRecord, type ScriptVersion,
     type WorkflowDefinition, type WorkflowRecord, type WorkflowTask, type WorkflowVersion,
@@ -44,6 +45,7 @@
   let workflowDescription = '';
   let tasks: WorkflowTask[] = [];
   let taskInputsText: Record<string, string> = {};
+  let taskSecretsText: Record<string, string> = {};
   let workflowRunInputText = '{}';
   let savedScriptSnapshot = '';
   let savedWorkflowSnapshot = '';
@@ -72,7 +74,7 @@
   $: scriptReadOnly = !!activeScriptVersion?.published_at;
   $: workflowReadOnly = !!activeWorkflowVersion?.published_at;
   $: scriptDirty = mode === 'detail' && !scriptReadOnly && JSON.stringify({ form, paramsText, outputsText }) !== savedScriptSnapshot;
-  $: workflowDirty = mode === 'detail' && !workflowReadOnly && JSON.stringify({ tasks, taskInputsText }) !== savedWorkflowSnapshot;
+  $: workflowDirty = mode === 'detail' && !workflowReadOnly && JSON.stringify({ tasks, taskInputsText, taskSecretsText }) !== savedWorkflowSnapshot;
   $: if (scriptDirty) success = '';
   $: if (workflowDirty) { success = ''; validationIssues = []; issues = []; }
   $: workflowHasMappedInputs = !!activeWorkflowVersion?.definition.tasks.some((task) => Object.keys(task.inputs ?? {}).length > 0);
@@ -203,7 +205,8 @@
       inputs: task.inputs ?? {}
     }));
     taskInputsText = Object.fromEntries(tasks.map((task) => [task.id, JSON.stringify(task.inputs ?? {}, null, 2)]));
-    savedWorkflowSnapshot = JSON.stringify({ tasks, taskInputsText });
+    taskSecretsText = Object.fromEntries((definition.tasks ?? []).map((task) => [task.id, JSON.stringify(task.secrets ?? {}, null, 2)]));
+    savedWorkflowSnapshot = JSON.stringify({ tasks, taskInputsText, taskSecretsText });
   }
 
   function parseJSONField(value: string, label: string): unknown {
@@ -324,6 +327,7 @@
     const task: WorkflowTask = { id: 'task_' + suffix, name: 'Task ' + suffix, script_version_id: '', depends_on: [], inputs: {} };
     tasks = [...tasks, task];
     taskInputsText = { ...taskInputsText, [task.id]: '{}' };
+    taskSecretsText = { ...taskSecretsText, [task.id]: '{}' };
   }
 
   function updateTask(index: number, changes: Partial<WorkflowTask>) {
@@ -345,6 +349,11 @@
       delete inputs[previousId];
       taskInputsText = inputs;
     }
+    if (nextId !== previousId && taskSecretsText[previousId] !== undefined) {
+      const secrets = { ...taskSecretsText, [nextId]: taskSecretsText[previousId] };
+      delete secrets[previousId];
+      taskSecretsText = secrets;
+    }
   }
 
   function removeTask(index: number) {
@@ -358,6 +367,9 @@
     const inputs = { ...taskInputsText };
     delete inputs[removedId];
     taskInputsText = inputs;
+    const secrets = { ...taskSecretsText };
+    delete secrets[removedId];
+    taskSecretsText = secrets;
   }
 
   function toggleDependency(taskIndex: number, dependencyId: string, checked: boolean) {
@@ -367,13 +379,15 @@
   }
 
   function workflowDefinition(): WorkflowDefinition {
-    return {
+    const payload = {
       tasks: tasks.map((task) => ({
         ...task,
         depends_on: task.depends_on?.length ? task.depends_on : undefined,
-        inputs: parseJSONObject(taskInputsText[task.id] ?? '{}', 'Inputs for ' + task.id)
+        inputs: parseJSONObject(taskInputsText[task.id] ?? '{}', 'Inputs for ' + task.id),
+        secrets: parseJSONObject(taskSecretsText[task.id] ?? '{}', 'Secret bindings for ' + task.id)
       }))
     };
+    return payload as unknown as WorkflowDefinition;
   }
 
   function validateDefinition(): ValidationIssue[] {
@@ -393,6 +407,18 @@
       }
       try { parseJSONObject(taskInputsText[task.id] ?? '{}', 'Inputs for ' + task.id); }
       catch (value) { found.push({ task_id: task.id, field: 'inputs', message: errorText(value) }); }
+      try {
+        const bindings = parseJSONObject(taskSecretsText[task.id] ?? '{}', 'Secret bindings for ' + task.id);
+        if (Object.keys(bindings).length > 32) throw new Error('A task can bind at most 32 secrets.');
+        if (JSON.stringify(bindings).length > 16 * 1024) throw new Error('Secret bindings exceed 16 KiB.');
+        for (const [envName, binding] of Object.entries(bindings)) {
+          if (!/^[A-Z_][A-Z0-9_]{0,127}$/.test(envName)) throw new Error('Secret binding names must be valid uppercase environment variables.');
+          if (!binding || typeof binding !== 'object' || Array.isArray(binding)) throw new Error(envName + ' must contain a connection ID and secret name.');
+          const value = binding as Record<string, unknown>;
+          if (typeof value.connection_id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.connection_id)) throw new Error(envName + ' needs a valid connection ID.');
+          if (typeof value.secret_name !== 'string' || !/^[A-Z][A-Z0-9_]{0,127}$/.test(value.secret_name)) throw new Error(envName + ' needs an uppercase secret name, such as API_TOKEN.');
+        }
+      } catch (value) { found.push({ task_id: task.id, field: 'secrets', message: errorText(value) }); }
     }
     for (const task of tasks) {
       for (const dependency of task.depends_on ?? []) {
@@ -658,6 +684,7 @@
           {#if taskRun.output_snapshot && Object.keys(taskRun.output_snapshot as Record<string, unknown>).length}<details class="task-logs"><summary><span>Structured outputs</span><Icon name="chevron-down" size="sm" /></summary><pre>{JSON.stringify(taskRun.output_snapshot, null, 2)}</pre></details>{/if}
           {#if taskRun.error}<div class="run-error compact-error"><h3>Task error</h3><pre>{taskRun.error}</pre></div>{/if}
           {#if taskRun.logs}<details class="task-logs"><summary><span>Task output</span><Icon name="chevron-down" size="sm" /></summary><pre>{taskRun.logs}</pre></details>{/if}
+          {#if taskRun.execution_attempt_id}<AttemptArtifacts api={api} attemptID={taskRun.execution_attempt_id} refreshWhileActive={['queued', 'starting', 'running', 'cancel_requested'].includes(taskRun.state)} onConnect={onConnect} />{/if}
         </li>
       {/each}</ol>{/if}
     </section>
@@ -736,6 +763,7 @@
                 <div class="field full"><label for={'task-script-' + index}>Published script version</label><div class="select-control-wrap"><select id={'task-script-' + index} class="text-input select-control" value={task.script_version_id} disabled={workflowReadOnly || !canOperate || scriptVersions.length === 0} onchange={(event) => updateTask(index, { script_version_id: event.currentTarget.value })}><option value="">Choose a published version</option>{#each scriptVersions as option (option.id)}<option value={option.id}>{option.label} · {option.runtime} · {option.image}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !scriptVersions.length}<small>No published script versions found. <a href="/scripts" onclick={(event) => { event.preventDefault(); navigate('/scripts'); }}>Open scripts</a> to publish one.</small>{/if}</div>
                 <fieldset class="field full dependency-field" disabled={workflowReadOnly || !canOperate}><legend>Depends on</legend>{#if tasks.length < 2}<small>Add another task to connect dependencies.</small>{:else}<div class="dependency-options">{#each tasks as option (option.id)}{#if option.id !== task.id}<label class="check-option"><input type="checkbox" checked={(task.depends_on ?? []).includes(option.id)} onchange={(event) => toggleDependency(index, option.id, event.currentTarget.checked)} /><span>{option.name || option.id}</span></label>{/if}{/each}</div>{/if}</fieldset>
                 <div class="field full"><label for={'task-inputs-' + index}>Input mapping (JSON object)</label><textarea id={'task-inputs-' + index} class="code-editor json-editor" value={taskInputsText[task.id] ?? '{}'} readonly={workflowReadOnly || !canOperate} spellcheck="false" oninput={(event) => { taskInputsText = { ...taskInputsText, [task.id]: event.currentTarget.value }; error = ''; success = ''; validationIssues = []; issues = []; }}></textarea><small>Use JSON literals or a reference such as {`{"$ref":{"scope":"workflow","path":"region"}}`}. Task output references require that task in Depends on.</small></div>
+                <div class="field full"><label for={'task-secrets-' + index}>Secret bindings (JSON object)</label><textarea id={'task-secrets-' + index} class="code-editor json-editor" value={taskSecretsText[task.id] ?? '{}'} readonly={workflowReadOnly || !canOperate} spellcheck="false" oninput={(event) => { taskSecretsText = { ...taskSecretsText, [task.id]: event.currentTarget.value }; error = ''; success = ''; validationIssues = []; issues = []; }}></textarea><small>Map environment names to stored secret references only, for example {`{"API_TOKEN":{"connection_id":"<connection-id>","secret_name":"API_TOKEN"}}`}. Copy the connection ID from <a href="/connections" onclick={(event) => { event.preventDefault(); navigate('/connections'); }}>Connections</a>. Values are never entered here; Core resolves the pinned version and Runner delivers it over TLS.</small></div>
                 <div class="task-edge-summary"><span class="eyebrow">Incoming edges</span><span>{(task.depends_on ?? []).length ? (task.depends_on ?? []).join(', ') : 'None, task is eligible at workflow start'}</span></div>
               </div>
             </li>

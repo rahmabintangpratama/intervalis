@@ -1,9 +1,12 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,13 +26,172 @@ import (
 	"github.com/intervalis/intervalis/internal/store"
 )
 
+func TestArtifactArchiveUploadsRegularFileWithFencedIdentity(t *testing.T) {
+	var uploads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/v1/attempts/"+testAttemptID+"/artifacts" {
+			t.Errorf("unexpected upload request: %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer runner-token" || r.Header.Get("X-Intervalis-Runner-ID") != "runner-a" || r.Header.Get("X-Intervalis-Fencing-Token") != "7" {
+			t.Errorf("missing runner fence headers: %#v", r.Header)
+		}
+		if r.Header.Get("X-Intervalis-Filename") != "result.json" || r.Header.Get("Content-Type") != "application/json" || r.ContentLength != int64(len(`{"ok":true}`)) {
+			t.Errorf("unexpected file metadata: %#v length=%d", r.Header, r.ContentLength)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != `{"ok":true}` {
+			t.Errorf("unexpected artifact body %q err=%v", body, err)
+		}
+		uploads.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+	var archive bytes.Buffer
+	tw := tar.NewWriter(&archive)
+	contents := []byte(`{"ok":true}`)
+	if err := tw.WriteHeader(&tar.Header{Name: "intervalis-artifacts/result.json", Mode: 0600, Size: int64(len(contents)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(contents); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := &runner{cfg: config.Config{RunnerAddr: srv.URL, RunnerToken: "runner-token", RunnerID: "runner-a"}, client: srv.Client()}
+	attempt := store.Attempt{ID: uuid.MustParse(testAttemptID), FencingToken: 7}
+	if err := r.uploadArtifactArchive(context.Background(), attempt, &archive); err != nil {
+		t.Fatal(err)
+	}
+	if uploads.Load() != 1 {
+		t.Fatalf("uploads=%d want 1", uploads.Load())
+	}
+}
+
+func TestArtifactArchiveRejectsTraversalSymlinksAndSecrets(t *testing.T) {
+	r := &runner{}
+	for _, header := range []tar.Header{
+		{Name: "../escape.txt", Mode: 0600, Size: 1, Typeflag: tar.TypeReg},
+		{Name: "intervalis-artifacts/link", Mode: 0777, Linkname: "/etc/passwd", Typeflag: tar.TypeSymlink},
+		{Name: "intervalis-artifacts/secret.txt", Mode: 0600, Size: int64(len("synthetic-secret")), Typeflag: tar.TypeReg},
+	} {
+		var archive bytes.Buffer
+		tw := tar.NewWriter(&archive)
+		if err := tw.WriteHeader(&header); err != nil {
+			t.Fatal(err)
+		}
+		if header.Size > 0 {
+			_, _ = tw.Write([]byte("synthetic-secret"))
+		}
+		_ = tw.Close()
+		attempt := store.Attempt{ID: uuid.New(), SecretValues: map[string]string{"TOKEN": "synthetic-secret"}}
+		if err := r.uploadArtifactArchive(context.Background(), attempt, &archive); err == nil {
+			t.Fatalf("accepted unsafe artifact header %#v", header)
+		}
+	}
+}
+
+func TestArtifactUploadFailureCompletesAsUnknown(t *testing.T) {
+	var completionBody completion
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/v1/attempts/" + testAttemptID + "/artifacts":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/internal/v1/attempts/" + testAttemptID + "/complete":
+			if err := json.NewDecoder(r.Body).Decode(&completionBody); err != nil {
+				t.Errorf("decode completion: %v", err)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	var archive bytes.Buffer
+	tw := tar.NewWriter(&archive)
+	data := []byte("artifact")
+	if err := tw.WriteHeader(&tar.Header{Name: "artifacts/file.txt", Mode: 0600, Size: int64(len(data)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archivePath := filepath.Join(t.TempDir(), "artifacts.tar")
+	if err := os.WriteFile(archivePath, archive.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dockerPath := filepath.Join(t.TempDir(), "docker")
+	script := "#!/bin/sh\ncase \"$1\" in\nrun) echo fake-container ;;\nexec) if [ \"$3\" = tar ]; then if [ \"$4\" = -cf ]; then exit 0; else cat \"$INTERVALIS_TEST_ARTIFACT_TAR\"; fi; else printf 'safe log\\n__INTERVALIS_OUTPUT_V1__e30=\\n'; fi ;;\nstop) exit 0 ;;\ninspect) echo false ;;\nrm) exit 0 ;;\n*) exit 2 ;;\nesac\n"
+	if err := os.WriteFile(dockerPath, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(dockerPath)+":"+os.Getenv("PATH"))
+	t.Setenv("INTERVALIS_TEST_ARTIFACT_TAR", archivePath)
+	r := &runner{cfg: config.Config{RunnerAddr: srv.URL, RunnerToken: "token", RunnerID: "runner-a", PollInterval: time.Millisecond, MaxLogBytes: 1024}, client: srv.Client(), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	attempt := store.Attempt{ID: uuid.MustParse(testAttemptID), Image: "python@sha256:" + strings.Repeat("a", 64), Script: "print('ok')", Runtime: "python", TimeoutSeconds: 3, FencingToken: 7, OutputSchema: json.RawMessage(`{}`)}
+	r.execute(context.Background(), attempt, nil)
+	if completionBody.State != "unknown" || !strings.Contains(completionBody.Error, "artifact upload could not be confirmed") {
+		t.Fatalf("upload failure was not preserved as unknown: %#v", completionBody)
+	}
+}
+
+func TestOutputMarkerFailurePreservesTerminalEvidence(t *testing.T) {
+	markerErr := errors.New("output marker missing")
+	for _, state := range []string{"cancelled", "timed_out", "unknown"} {
+		gotState, gotMessage, gotExit := applyOutputContractResult(state, "execution ended before output marker", 0, true, markerErr)
+		if gotState != state || gotMessage != "execution ended before output marker" || gotExit != 0 {
+			t.Fatalf("output-marker failure overwrote %s evidence: state=%s message=%q exit=%d", state, gotState, gotMessage, gotExit)
+		}
+	}
+	state, message, exit := applyOutputContractResult("succeeded", "", 0, true, markerErr)
+	if state != "failed" || message != "task output did not match the declared output contract" || exit != 1 {
+		t.Fatalf("missing output marker did not fail successful task: %s %q %d", state, message, exit)
+	}
+}
+
+func TestCancellationBeforeOutputMarkerStaysCancelled(t *testing.T) {
+	var completionBody completion
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			w.Header().Set("X-Intervalis-Cancel", "true")
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasSuffix(r.URL.Path, "/complete"):
+			if err := json.NewDecoder(r.Body).Decode(&completionBody); err != nil {
+				t.Errorf("decode completion: %v", err)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	dockerPath := filepath.Join(t.TempDir(), "docker")
+	script := "#!/bin/sh\ncase \"$1\" in\nrun) echo fake-container ;;\nexec) if [ \"$3\" = tar ]; then exit 0; else exec sleep 5; fi ;;\nstop) exit 0 ;;\ninspect) echo false ;;\nrm) exit 0 ;;\n*) exit 2 ;;\nesac\n"
+	if err := os.WriteFile(dockerPath, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(dockerPath)+":"+os.Getenv("PATH"))
+	r := &runner{cfg: config.Config{RunnerAddr: srv.URL, RunnerToken: "token", RunnerID: "runner-a", PollInterval: time.Millisecond, MaxLogBytes: 1024}, client: srv.Client(), heartbeatInterval: 5 * time.Millisecond, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	attempt := store.Attempt{ID: uuid.MustParse(testAttemptID), Image: "python@sha256:" + strings.Repeat("a", 64), Script: "print('must not run')", Runtime: "python", TimeoutSeconds: 10, FencingToken: 7, OutputSchema: json.RawMessage(`{}`)}
+	r.execute(context.Background(), attempt, nil)
+	if completionBody.State != "cancelled" || completionBody.Error != "execution cancelled by operator" {
+		t.Fatalf("output marker absence overwrote cancellation evidence: %#v", completionBody)
+	}
+}
+
+const testAttemptID = "00000000-0000-0000-0000-000000000001"
+
 func TestTaskEnvelopeBoundsAndRequiresJSONObject(t *testing.T) {
-	encoded, err := marshalTaskEnvelope("print('ok')", json.RawMessage(`{"count":3}`))
+	encoded, err := marshalTaskEnvelopeWithSecrets("print('ok')", json.RawMessage(`{"count":3}`), map[string]string{"API_TOKEN": "synthetic-secret"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var envelope taskExecutionEnvelope
-	if err := json.Unmarshal(encoded, &envelope); err != nil || envelope.Source != "print('ok')" || string(envelope.Input) != `{"count":3}` {
+	if err := json.Unmarshal(encoded, &envelope); err != nil || envelope.Source != "print('ok')" || string(envelope.Input) != `{"count":3}` || envelope.Secrets["API_TOKEN"] != "synthetic-secret" {
 		t.Fatalf("unexpected task envelope: %#v err=%v", envelope, err)
 	}
 	for _, input := range []json.RawMessage{json.RawMessage(`[]`), json.RawMessage(`null`), json.RawMessage(`{"bad":`)} {
@@ -39,6 +201,29 @@ func TestTaskEnvelopeBoundsAndRequiresJSONObject(t *testing.T) {
 	}
 	if _, err := marshalTaskEnvelope("source", json.RawMessage(`{"x":"`+strings.Repeat("a", maxTaskInputSnapshot)+`"}`)); err == nil {
 		t.Fatal("accepted oversized input snapshot")
+	}
+	if _, err := marshalTaskEnvelopeWithSecrets("source", json.RawMessage(`{}`), map[string]string{"bad-name": "secret"}); err == nil {
+		t.Fatal("accepted invalid secret environment name")
+	}
+	if _, err := marshalTaskEnvelopeWithSecrets("source", json.RawMessage(`{}`), map[string]string{"API_TOKEN": strings.Repeat("x", 32*1024), "OTHER_TOKEN": "y"}); err == nil {
+		t.Fatal("accepted oversized aggregate secret payload")
+	}
+}
+
+func TestSecretRedactionPrecedesLogTruncationAndBlocksStructuredOutput(t *testing.T) {
+	secret := "synthetic-secret-value"
+	raw := strings.Repeat("a", 40) + secret + strings.Repeat("b", 100)
+	redacted := redactSecrets(raw, map[string]string{"API_TOKEN": secret})
+	logs, _, err := extractTaskOutputs(redacted+taskOutputMarker+base64.StdEncoding.EncodeToString([]byte(`{}`)), json.RawMessage(`{}`), 48)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs, secret) || !strings.Contains(logs, "[REDACTE") {
+		t.Fatalf("secret was not redacted before truncation: %q", logs)
+	}
+	outputs := `{"token":"synthetic-secret-value"}`
+	if !containsSecretValue(outputs, map[string]string{"API_TOKEN": secret}) {
+		t.Fatal("structured output containing a secret was not rejected")
 	}
 }
 
@@ -77,11 +262,11 @@ func TestRuntimeWrappersUseOnlyBoundedTmpfsPaths(t *testing.T) {
 			t.Fatalf("runtimeWrapper(%q) = %q %v, %v", runtime, entrypoint, wrapper, err)
 		}
 		joined := strings.Join(wrapper, " ")
-		if !strings.Contains(joined, "INTERVALIS_INPUT_FILE") || !strings.Contains(joined, "INTERVALIS_OUTPUT_FILE") || !strings.Contains(joined, taskOutputMarker[1:]) {
+		if !strings.Contains(joined, "INTERVALIS_INPUT_FILE") || !strings.Contains(joined, "INTERVALIS_OUTPUT_FILE") || !strings.Contains(joined, "INTERVALIS_SECRETS_FILE") || !strings.Contains(joined, "INTERVALIS_ARTIFACT_DIR") || !strings.Contains(joined, taskOutputMarker[1:]) {
 			t.Fatalf("runtime %q wrapper lacks structured input/output protocol: %s", runtime, joined)
 		}
 	}
-	if taskInputFilePath != "/tmp/intervalis-input.json" || taskOutputFilePath != "/tmp/intervalis-output.json" {
+	if taskInputFilePath != "/tmp/intervalis-input.json" || taskOutputFilePath != "/tmp/intervalis-output.json" || taskSecretsFilePath != "/tmp/intervalis-secrets.json" || taskArtifactDirPath != "/tmp/intervalis-artifacts" {
 		t.Fatal("structured input/output paths must remain inside the bounded task tmpfs")
 	}
 }
@@ -95,8 +280,8 @@ func TestTaskWrappersOCI(t *testing.T) {
 		image   string
 		source  string
 	}{
-		{"python", "python:3.12-alpine", "import json,os\ni=json.load(open(os.environ['INTERVALIS_INPUT_FILE']))\nprint('input',i['value'])\nprint('x'*100000)\njson.dump({'result':i['value']+1},open(os.environ['INTERVALIS_OUTPUT_FILE'],'w'))"},
-		{"node", "node:22-alpine", "const fs=require('fs'),i=JSON.parse(fs.readFileSync(process.env.INTERVALIS_INPUT_FILE));console.log('input',i.value);console.log('x'.repeat(100000));fs.writeFileSync(process.env.INTERVALIS_OUTPUT_FILE,JSON.stringify({result:i.value+1}))"},
+		{"python", "python:3.12-alpine", "import json,os\ni=json.load(open(os.environ['INTERVALIS_INPUT_FILE']))\ns=json.load(open(os.environ['INTERVALIS_SECRETS_FILE']))\nprint('input',i['value'])\nprint('token',s['API_TOKEN'])\nprint('x'*100000)\njson.dump({'result':i['value']+1},open(os.environ['INTERVALIS_OUTPUT_FILE'],'w'))\nopen(os.path.join(os.environ['INTERVALIS_ARTIFACT_DIR'],'result.txt'),'w').write('artifact from python')"},
+		{"node", "node:22-alpine", "const fs=require('fs'),i=JSON.parse(fs.readFileSync(process.env.INTERVALIS_INPUT_FILE)),s=JSON.parse(fs.readFileSync(process.env.INTERVALIS_SECRETS_FILE));console.log('input',i.value);console.log('token',s.API_TOKEN);console.log('x'.repeat(100000));fs.writeFileSync(process.env.INTERVALIS_OUTPUT_FILE,JSON.stringify({result:i.value+1}));fs.writeFileSync(process.env.INTERVALIS_ARTIFACT_DIR+'/result.txt','artifact from node')"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.runtime, func(t *testing.T) {
@@ -104,26 +289,57 @@ func TestTaskWrappersOCI(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			envelope, err := marshalTaskEnvelope(tc.source, json.RawMessage(`{"value":41}`))
+			secretValues := map[string]string{"API_TOKEN": "synthetic-secret-value"}
+			envelope, err := marshalTaskEnvelopeWithSecrets(tc.source, json.RawMessage(`{"value":41}`), secretValues)
 			if err != nil {
 				t.Fatal(err)
 			}
-			args := []string{"run", "--rm", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=16", "--memory=64m", "--memory-swap=64m", "--cpus=0.25", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_TASK_LOG_LIMIT=16", "--interactive", "--entrypoint=" + entrypoint, tc.image}
-			args = append(args, wrapper...)
+			name := "intervalis-artifact-" + uuid.NewString()[:8]
+			defer exec.Command("docker", "rm", "--force", name).Run()
+			idleArgs, err := runtimeIdleArguments(tc.runtime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"run", "--detach", "--name", name, "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=64", "--memory=128m", "--memory-swap=128m", "--cpus=0.10", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_SECRETS_FILE=" + taskSecretsFilePath, "--env", "INTERVALIS_ARTIFACT_DIR=" + taskArtifactDirPath, "--env", "INTERVALIS_TASK_LOG_LIMIT=128", "--entrypoint=" + entrypoint, tc.image}
+			args = append(args, idleArgs...)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "docker", args...)
+			start := exec.CommandContext(ctx, "docker", args...)
+			if startOutput, err := start.CombinedOutput(); err != nil {
+				t.Fatalf("start disposable OCI task container: %v: %s", err, strings.TrimSpace(string(startOutput)))
+			}
+			execArgs := []string{"exec", "-i", name, entrypoint}
+			execArgs = append(execArgs, wrapper...)
+			cmd := exec.CommandContext(ctx, "docker", execArgs...)
 			cmd.Stdin = strings.NewReader(string(envelope))
 			captured, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("disposable OCI execution failed: %v: %s", err, strings.TrimSpace(string(captured)))
 			}
-			logs, outputs, err := extractTaskOutputs(string(captured), json.RawMessage(`{"result":{"type":"integer"}}`), 65536)
+			logs, outputs, err := extractTaskOutputs(redactSecrets(string(captured), secretValues), json.RawMessage(`{"result":{"type":"integer"}}`), 65536)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(logs, "input 41") || !strings.Contains(logs, "output truncated") || len(logs) > 48 || string(outputs) != `{"result":42}` {
+			if !strings.Contains(logs, "input 41") || !strings.Contains(logs, "token [REDACTED]") || strings.Contains(logs, secretValues["API_TOKEN"]) || !strings.Contains(logs, "output truncated") || len(logs) > 160 || string(outputs) != `{"result":42}` {
 				t.Fatalf("logs=%q outputs=%s", logs, outputs)
+			}
+			artifactServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/internal/v1/attempts/"+testAttemptID+"/artifacts" || r.Header.Get("X-Intervalis-Fencing-Token") != "7" {
+					t.Errorf("artifact request lacks fenced attempt identity: %s %v", r.URL.Path, r.Header)
+				}
+				if r.Header.Get("X-Intervalis-Filename") != "result.txt" {
+					t.Errorf("unexpected artifact filename: %q", r.Header.Get("X-Intervalis-Filename"))
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != "artifact from "+tc.runtime {
+					t.Errorf("artifact body=%q err=%v", body, err)
+				}
+				w.WriteHeader(http.StatusCreated)
+			}))
+			defer artifactServer.Close()
+			r := &runner{cfg: config.Config{RunnerAddr: artifactServer.URL, RunnerToken: "synthetic-token", RunnerID: "runner-oci"}, client: artifactServer.Client()}
+			if err := r.copyAndUploadArtifacts(ctx, store.Attempt{ID: uuid.MustParse(testAttemptID), RunnerID: "runner-oci", FencingToken: 7}, name); err != nil {
+				t.Fatalf("collect and upload OCI artifact: %v", err)
 			}
 		})
 	}

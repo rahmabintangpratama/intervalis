@@ -14,6 +14,9 @@ type Config struct {
 	DatabaseURL           string
 	ListenAddr            string
 	UIDir                 string
+	ArtifactDir           string
+	CoreTLSCertFile       string
+	CoreTLSKeyFile        string
 	RunnerAddr            string
 	RunnerToken           string
 	RunnerID              string
@@ -45,6 +48,9 @@ func LoadCore() (Config, error) {
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
 		ListenAddr:          env("CORE_LISTEN_ADDR", ":8080"),
 		UIDir:               os.Getenv("UI_DIR"),
+		ArtifactDir:         env("INTERVALIS_ARTIFACT_DIR", "/var/lib/intervalis/artifacts"),
+		CoreTLSCertFile:     strings.TrimSpace(os.Getenv("CORE_TLS_CERT_FILE")),
+		CoreTLSKeyFile:      strings.TrimSpace(os.Getenv("CORE_TLS_KEY_FILE")),
 		RunnerAddr:          env("CORE_URL", "http://core:8080"),
 		RunnerToken:         os.Getenv("INTERVALIS_RUNNER_TOKEN"),
 		RunnerID:            env("RUNNER_ID", "runner-1"),
@@ -65,6 +71,9 @@ func LoadCore() (Config, error) {
 	}
 	if c.RunnerToken == "" {
 		return c, fmt.Errorf("INTERVALIS_RUNNER_TOKEN is required")
+	}
+	if (c.CoreTLSCertFile == "") != (c.CoreTLSKeyFile == "") {
+		return c, fmt.Errorf("CORE_TLS_CERT_FILE and CORE_TLS_KEY_FILE must be configured together")
 	}
 	if len(c.AllowedImages) == 0 {
 		return c, fmt.Errorf("at least one INTERVALIS_ALLOWED_IMAGES entry is required")

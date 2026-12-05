@@ -183,7 +183,7 @@
 
 <section class="connection-runtime-note" aria-labelledby="connection-runtime-title">
   <Icon name="info" size="sm" />
-  <div><h2 id="connection-runtime-title">Runtime binding is unavailable</h2><p>Connections and secrets can be stored and managed here. Workflow execution cannot consume or deliver them yet.</p></div>
+  <div><h2 id="connection-runtime-title">Secrets can be bound to workflow tasks</h2><p>Task bindings pin the current secret version for each run. Core delivers values to Runner over TLS, writes them to the attempt's temporary files, and redacts exact values from captured output before saving logs. The value is never returned to the browser.</p></div>
 </section>
 
 {#if error}<p class="connection-feedback error-text" role="alert">{error}</p>{/if}

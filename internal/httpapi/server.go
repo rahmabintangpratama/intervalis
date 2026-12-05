@@ -76,6 +76,7 @@ func (s *Server) Handler() http.Handler {
 	RegisterRecoveryRoutes(mux, s)
 	RegisterScheduleRoutes(mux, s)
 	RegisterSecretRoutes(mux, s)
+	RegisterArtifactRoutes(mux, s)
 	mux.Handle("GET /api/v1/system/resources", s.public(http.HandlerFunc(s.getResourceStatus)))
 	mux.Handle("POST /internal/v1/claim", s.runner(http.HandlerFunc(s.claim)))
 	mux.Handle("GET /internal/v1/status", s.runner(http.HandlerFunc(s.runnerStatus)))
@@ -109,11 +110,15 @@ func spaFiles(dir string, files http.Handler) http.Handler {
 
 func requestLimits(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ContentLength > 256*1024 {
+		maxBody := int64(256 * 1024)
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/internal/v1/attempts/") && strings.HasSuffix(r.URL.Path, "/artifacts") {
+			maxBody = 16*1024*1024 + 1
+		}
+		if r.ContentLength > maxBody {
 			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
+		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -347,16 +352,38 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := httpTimeout(r, 5*time.Second)
 	defer cancel()
-	a, err := s.Store.Claim(ctx, s.Config.RunnerID, s.Config.LeaseDuration)
+	a, err := s.Store.ClaimSecure(ctx, s.Config.RunnerID, s.Config.LeaseDuration, s.Config.SecretEncryptionKey, r.TLS != nil)
 	if store.IsNoRows(err) {
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if errors.Is(err, store.ErrSecretTransport) {
+		writeError(w, http.StatusServiceUnavailable, "TLS is required between Core and Runner before secret-bearing tasks can be claimed")
+		return
+	}
+	if errors.Is(err, store.ErrSecretEncryptionKey) {
+		writeError(w, http.StatusServiceUnavailable, "Core secret encryption key is unavailable or cannot decrypt the pinned secret version")
+		return
+	}
+	if errors.Is(err, store.ErrSecretDisabled) {
+		writeError(w, http.StatusServiceUnavailable, "a pinned task secret or its connection is disabled; enable it before execution can continue")
 		return
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not claim attempt")
 		return
 	}
-	writeJSON(w, http.StatusOK, a)
+	if len(a.SecretValues) == 0 {
+		writeJSON(w, http.StatusOK, a)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	secretValues := a.SecretValues
+	a.SecretValues = nil
+	writeJSON(w, http.StatusOK, map[string]any{"attempt": a, "secret_values": secretValues})
+	for name := range secretValues {
+		secretValues[name] = ""
+	}
 }
 
 func (s *Server) runnerStatus(w http.ResponseWriter, r *http.Request) {

@@ -19,6 +19,7 @@ RUN apk add --no-cache ca-certificates && addgroup -S intervalis && adduser -S -
 WORKDIR /app
 COPY --from=go-build /out/core /usr/local/bin/intervalis-core
 COPY --from=ui-build /src/ui/dist /app/ui
+RUN mkdir -p /var/lib/intervalis/artifacts && chown -R intervalis:intervalis /var/lib/intervalis
 ENV UI_DIR=/app/ui CORE_LISTEN_ADDR=:8080
 USER intervalis
 EXPOSE 8080
