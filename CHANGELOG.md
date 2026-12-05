@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added a script-editor “Save and test draft” action that runs the current source and runtime image as an ad-hoc execution before publication; the UI discloses that declared workflow parameter schemas are not applied.
 - Added owner-authorized workspace renaming with transactional audit events and a workspace settings page; non-members cannot discover or rename a workspace. Added an administrator-only read-only view of conservative resource guardrails and per-Runner telemetry. Resource limits remain deployment-managed.
 - Added bounded server-side workspace audit search across action, actor, target, and event details, while retaining workspace-scoped authorization.
 - Added workspace-scoped reusable connections and immutable AES-GCM-encrypted secret versions with metadata-only APIs, audited rotations, and enable/disable controls. Workflow task runs pin secret versions; Core now supports an optional direct TLS listener, and secret-bearing Runner claims require the live TLS connection. Added an offline transactional `rotate-secret-key` utility with explicit key IDs and a dedicated maintenance procedure; online rotation is not supported.

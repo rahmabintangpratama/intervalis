@@ -332,6 +332,31 @@
     } finally { saving = false; }
   }
 
+  async function testScriptDraft() {
+    if (!scriptDetail || !scriptDraft || scriptReadOnly || !canOperate || saving) return;
+    error = '';
+    success = '';
+    if (!form.source.trim()) {
+      error = 'Add script source before starting a test.';
+      return;
+    }
+    if (!form.image.trim()) {
+      error = 'Choose a runtime image before starting a test.';
+      return;
+    }
+    const testSource = form.source;
+    const testImage = form.image;
+    saving = true;
+    try {
+      if (scriptDirty) await api.updateScriptDraft(scriptDetail.id, scriptPayload());
+      const result = await api.createRun({ image: testImage, script: testSource, timeout_seconds: 300 });
+      navigate('/runs/' + encodeURIComponent(result.id));
+    } catch (value) {
+      error = errorText(value);
+      if (value instanceof ApiError && value.status === 401) onConnect();
+    } finally { saving = false; }
+  }
+
   async function createScriptDraft() {
     if (!scriptDetail) return;
     saving = true;
@@ -789,11 +814,12 @@
   {:else if resource === 'scripts' && mode === 'detail' && scriptDetail}
     <div class="definition-detail-heading"><div><p class="record-id mono">{scriptDetail.id}</p><p class="detail-subtitle">{scriptDetail.description || 'No description'}</p></div><div class="definition-actions">
       {#if canOperate && !scriptDraft && scriptDetail.versions?.length}<button class="button quiet" onclick={createScriptDraft} disabled={saving}>Create draft from latest</button>{/if}
+      {#if canOperate && scriptDraft && !scriptReadOnly}<button class="button quiet" onclick={testScriptDraft} disabled={saving || !form.source.trim() || !form.image.trim()}>{saving ? 'Testing draft…' : 'Save and test draft'}</button>{/if}
       {#if canOperate && scriptDraft && !scriptReadOnly}<button class="button quiet" onclick={saveScript} disabled={saving || !scriptDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishScript} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
     </div></div>
     <div class="version-bar"><label for="script-version">Version history</label><div class="select-control-wrap version-select"><select id="script-version" class="text-input select-control" bind:value={selectedScriptVersionId} onchange={(event) => chooseScriptVersion(event.currentTarget.value)}>{#each scriptDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if scriptReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
     {#if activeScriptVersion}<div class="definition-form">
-      <section class="definition-panel"><div class="definition-panel-heading"><div><h2>{scriptReadOnly ? 'Published source' : 'Draft source'}</h2><p>Published versions are immutable. Create a new draft to make changes.</p></div></div>
+      <section class="definition-panel"><div class="definition-panel-heading"><div><h2>{scriptReadOnly ? 'Published source' : 'Draft source'}</h2><p>Published versions are immutable. Create a new draft to make changes.</p>{#if !scriptReadOnly && canOperate}<p>Save and test runs the current source and image as an ad-hoc execution. Declared workflow parameter schemas are not applied, and no version is published.</p>{/if}</div></div>
         <div class="form-grid"><div class="field full"><label for="script-name-detail">Name</label><input id="script-name-detail" class="text-input" bind:value={form.name} readonly={scriptReadOnly || !canOperate} /></div>
         <div class="field full"><label for="script-description-detail">Description</label><textarea id="script-description-detail" class="text-input text-area" bind:value={form.description} rows="2" readonly={scriptReadOnly || !canOperate}></textarea></div>
         {#if !scriptReadOnly && (runtimeProfiles.some((profile) => profile.active) || pinnedProfileInactive)}
