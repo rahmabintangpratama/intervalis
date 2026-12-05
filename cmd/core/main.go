@@ -50,6 +50,7 @@ func main() {
 	logger.Info("core listening", "address", cfg.ListenAddr)
 	go runScheduler(stop, st, logger)
 	go runArtifactCleanup(stop, st, cfg.ArtifactDir, logger)
+	go runRetentionCleanup(stop, st, cfg.ArtifactDir, logger)
 	var serveErr error
 	if cfg.CoreTLSCertFile != "" {
 		logger.Info("core TLS listener enabled")

@@ -49,7 +49,7 @@
     success = '';
     try {
       policy = await api.updateRetentionPolicy({ execution_history_days, artifact_days });
-      success = 'Retention policy saved. This policy records intended retention; it does not delete records or files.';
+      success = 'Retention policy saved. Eligible terminal history and artifacts are pruned hourly; active and unknown work is retained.';
       preview = null;
     } catch (value) {
       error = message(value);
@@ -87,7 +87,7 @@
 
 <section class="retention-panel" aria-labelledby="retention-policy-title">
   <div class="panel-heading"><div><p class="eyebrow">Policy</p><h2 id="retention-policy-title">Retention targets</h2></div></div>
-  <p class="retention-note">Policy updates are audited. Unknown and active attempts are excluded from previews. Automatic deletion is not enabled.</p>
+  <p class="retention-note">Policy updates and completed cleanup batches are audited. Active, cancellation-requested, and unknown work is retained. Older artifact files are removed after their database metadata commits.</p>
   {#if loading}<div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading policy</span></div>
   {:else if policy}
     <form class="retention-form" onsubmit={save}>
