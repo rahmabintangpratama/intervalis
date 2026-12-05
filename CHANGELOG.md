@@ -4,10 +4,11 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added bounded structured workflow inputs, declared task parameter and output schemas, workflow/task output mappings, Runner delivery and capture, schema-validated persisted outputs, dependency resolution, and run detail inspection. Disposable PostgreSQL tests cover data flow, invalid and missing outputs, bounded input, and idempotent completion.
 - Added an accessible shared show/hide control for setup tokens, sign-in and account passwords, password confirmation, and administrator password resets.
 - Added a workspace audit-history view backed by the existing membership-scoped audit API and corrected the instance user-management guidance to distinguish global roles from workspace access. Added regression coverage for cross-workspace audit denial and member audit visibility.
 
-- Added workspace creation and selection, owner/editor/viewer membership APIs, workspace-scoped resource access and audit history, default-workspace migration for existing resources, and database constraints against cross-workspace execution relationships. Integration verification remains pending.
+- Added workspace creation and selection, owner/editor/viewer membership APIs, workspace-scoped resource access and audit history, default-workspace migration for existing resources, and database constraints against cross-workspace execution relationships. Go/PostgreSQL/API integration tests cover membership, cross-workspace denial, and audit scope; rendered member-management acceptance remains pending.
 - Added workflow-wide cancellation that prevents new dependency work, cancels queued and waiting tasks, and waits for active Runner acknowledgements before marking the run cancelled.
 - Added operator-initiated historical schedule backfill with a 31-day/100-occurrence bound, transactional occurrence creation, stable deduplication, overlap enforcement, audit records, and confirmation UI.
 - Added operator cancellation for ad-hoc executions with durable cancellation-request state, Runner heartbeat acknowledgment, verified container stop before terminal persistence, queued cancellation, audit events, and unknown-outcome recovery after lease expiry.

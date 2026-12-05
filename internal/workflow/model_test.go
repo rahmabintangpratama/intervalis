@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -21,6 +22,68 @@ func TestValidateAcceptsAcyclicWorkflow(t *testing.T) {
 	want := []string{"lint", "build", "ship"}
 	if !reflect.DeepEqual(order, want) {
 		t.Fatalf("order = %#v, want %#v", order, want)
+	}
+}
+
+func TestResolveInputsFromWorkflowAndDependencyOutputs(t *testing.T) {
+	task := Task{Inputs: map[string]json.RawMessage{
+		"literal": json.RawMessage(`42`),
+		"name":    json.RawMessage(`{"$ref":{"scope":"workflow","path":"customer.name"}}`),
+		"count":   json.RawMessage(`{"$ref":{"scope":"task","task":"extract","path":"summary.count"}}`),
+	}}
+	inputs := map[string]json.RawMessage{"customer": json.RawMessage(`{"name":"Ada"}`)}
+	outputs := map[string]json.RawMessage{"extract": json.RawMessage(`{"summary":{"count":3}}`)}
+	got, err := ResolveInputs(task, inputs, outputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(got, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["literal"] != float64(42) || decoded["name"] != "Ada" || decoded["count"] != float64(3) {
+		t.Fatalf("resolved inputs = %#v", decoded)
+	}
+}
+
+func TestValidateRequiresTaskInputReferenceDependency(t *testing.T) {
+	def := Definition{Tasks: []Task{
+		{ID: "upstream", Name: "Upstream", ScriptVersionID: "v1"},
+		{ID: "downstream", Name: "Downstream", ScriptVersionID: "v2", Inputs: map[string]json.RawMessage{
+			"value": json.RawMessage(`{"$ref":{"scope":"task","task":"upstream","path":"value"}}`),
+		}},
+	}}
+	issues := Validate(def)
+	if len(issues) == 0 || issues[0].Field != "inputs.value" {
+		t.Fatalf("expected missing dependency validation issue, got %#v", issues)
+	}
+}
+
+func TestValidateValuesEnforcesDeclaredTypeAndRequiredFields(t *testing.T) {
+	schema := json.RawMessage(`{"required":["count"],"count":{"type":"integer"},"label":{"type":"string"}}`)
+	if err := ValidateValues(json.RawMessage(`{"count":3,"label":"ok"}`), schema); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{`{}`, `{"count":"3"}`, `{"count":3,"other":true}`} {
+		if err := ValidateValues(json.RawMessage(value), schema); err == nil {
+			t.Fatalf("accepted invalid input object %s", value)
+		}
+	}
+}
+
+func TestValidateValuesRecursesIntoObjectAndArraySchemas(t *testing.T) {
+	schema := json.RawMessage(`{"record":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}},"labels":{"type":"array","items":{"type":"string"}}}`)
+	if err := ValidateValues(json.RawMessage(`{"record":{"id":4},"labels":["ready"]}`), schema); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{
+		`{"record":{"id":"wrong"},"labels":["ready"]}`,
+		`{"record":{},"labels":["ready"]}`,
+		`{"record":{"id":4},"labels":[4]}`,
+	} {
+		if err := ValidateValues(json.RawMessage(value), schema); err == nil {
+			t.Fatalf("accepted invalid nested value %s", value)
+		}
 	}
 }
 

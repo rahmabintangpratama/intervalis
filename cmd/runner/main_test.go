@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -20,6 +22,112 @@ import (
 	"github.com/intervalis/intervalis/internal/resource"
 	"github.com/intervalis/intervalis/internal/store"
 )
+
+func TestTaskEnvelopeBoundsAndRequiresJSONObject(t *testing.T) {
+	encoded, err := marshalTaskEnvelope("print('ok')", json.RawMessage(`{"count":3}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope taskExecutionEnvelope
+	if err := json.Unmarshal(encoded, &envelope); err != nil || envelope.Source != "print('ok')" || string(envelope.Input) != `{"count":3}` {
+		t.Fatalf("unexpected task envelope: %#v err=%v", envelope, err)
+	}
+	for _, input := range []json.RawMessage{json.RawMessage(`[]`), json.RawMessage(`null`), json.RawMessage(`{"bad":`)} {
+		if _, err := marshalTaskEnvelope("source", input); err == nil {
+			t.Fatalf("accepted non-object or malformed input %q", input)
+		}
+	}
+	if _, err := marshalTaskEnvelope("source", json.RawMessage(`{"x":"`+strings.Repeat("a", maxTaskInputSnapshot)+`"}`)); err == nil {
+		t.Fatal("accepted oversized input snapshot")
+	}
+}
+
+func TestOutputMarkerIsStrippedAndSchemaValidated(t *testing.T) {
+	payload := base64.StdEncoding.EncodeToString([]byte(`{"count":2,"label":"ok"}`))
+	logs, outputs, err := extractTaskOutputs("task log"+taskOutputMarker+payload+"\n", json.RawMessage(`{"count":{"type":"integer"},"label":{"type":"string"}}`), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logs != "task log" || string(outputs) != `{"count":2,"label":"ok"}` {
+		t.Fatalf("logs=%q outputs=%s", logs, outputs)
+	}
+	if strings.Contains(logs, payload) || strings.Contains(logs, taskOutputMarker) {
+		t.Fatalf("output envelope leaked into logs: %q", logs)
+	}
+	for _, invalid := range []struct {
+		data   string
+		schema string
+	}{
+		{`{"count":"2"}`, `{"count":{"type":"integer"}}`},
+		{`{"undeclared":true}`, `{}`},
+		{`[]`, `{}`},
+		{strings.Repeat("x", maxTaskOutputSnapshot+1), `{}`},
+	} {
+		encoded := base64.StdEncoding.EncodeToString([]byte(invalid.data))
+		if _, _, err := extractTaskOutputs("safe log"+taskOutputMarker+encoded+"\n", json.RawMessage(invalid.schema), 1024); err == nil {
+			t.Fatalf("accepted invalid output %q with schema %s", invalid.data, invalid.schema)
+		}
+	}
+}
+
+func TestRuntimeWrappersUseOnlyBoundedTmpfsPaths(t *testing.T) {
+	for _, runtime := range []string{"python", "node"} {
+		entrypoint, wrapper, err := runtimeWrapper(runtime)
+		if err != nil || len(wrapper) != 2 {
+			t.Fatalf("runtimeWrapper(%q) = %q %v, %v", runtime, entrypoint, wrapper, err)
+		}
+		joined := strings.Join(wrapper, " ")
+		if !strings.Contains(joined, "INTERVALIS_INPUT_FILE") || !strings.Contains(joined, "INTERVALIS_OUTPUT_FILE") || !strings.Contains(joined, taskOutputMarker[1:]) {
+			t.Fatalf("runtime %q wrapper lacks structured input/output protocol: %s", runtime, joined)
+		}
+	}
+	if taskInputFilePath != "/tmp/intervalis-input.json" || taskOutputFilePath != "/tmp/intervalis-output.json" {
+		t.Fatal("structured input/output paths must remain inside the bounded task tmpfs")
+	}
+}
+
+func TestTaskWrappersOCI(t *testing.T) {
+	if os.Getenv("INTERVALIS_TEST_OCI") != "true" {
+		t.Skip("set INTERVALIS_TEST_OCI=true to exercise task wrappers in disposable OCI containers")
+	}
+	cases := []struct {
+		runtime string
+		image   string
+		source  string
+	}{
+		{"python", "python:3.12-alpine", "import json,os\ni=json.load(open(os.environ['INTERVALIS_INPUT_FILE']))\nprint('input',i['value'])\nprint('x'*100000)\njson.dump({'result':i['value']+1},open(os.environ['INTERVALIS_OUTPUT_FILE'],'w'))"},
+		{"node", "node:22-alpine", "const fs=require('fs'),i=JSON.parse(fs.readFileSync(process.env.INTERVALIS_INPUT_FILE));console.log('input',i.value);console.log('x'.repeat(100000));fs.writeFileSync(process.env.INTERVALIS_OUTPUT_FILE,JSON.stringify({result:i.value+1}))"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.runtime, func(t *testing.T) {
+			entrypoint, wrapper, err := runtimeWrapper(tc.runtime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			envelope, err := marshalTaskEnvelope(tc.source, json.RawMessage(`{"value":41}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"run", "--rm", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=16", "--memory=64m", "--memory-swap=64m", "--cpus=0.25", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_TASK_LOG_LIMIT=16", "--interactive", "--entrypoint=" + entrypoint, tc.image}
+			args = append(args, wrapper...)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "docker", args...)
+			cmd.Stdin = strings.NewReader(string(envelope))
+			captured, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("disposable OCI execution failed: %v: %s", err, strings.TrimSpace(string(captured)))
+			}
+			logs, outputs, err := extractTaskOutputs(string(captured), json.RawMessage(`{"result":{"type":"integer"}}`), 65536)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(logs, "input 41") || !strings.Contains(logs, "output truncated") || len(logs) > 48 || string(outputs) != `{"result":42}` {
+				t.Fatalf("logs=%q outputs=%s", logs, outputs)
+			}
+		})
+	}
+}
 
 func TestHeartbeatRejectsOwnershipImmediately(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
@@ -356,5 +464,14 @@ func TestRuntimeAdmissionRequiresEnforcedLimitsAndMatchingDaemonCapacity(t *test
 }
 
 func admissionTestSnapshot() resource.Snapshot {
-	return resource.Snapshot{ObservedAt: time.Now(), HostMemoryTotalBytes: 4 * 1024 * resource.MiB, HostMemoryAvailableBytes: 3 * 1024 * resource.MiB, EffectiveMemoryFreeBytes: 3 * 1024 * resource.MiB, HostCPUCores: 4, EffectiveCPUCores: 4, HostLoadPerCPU: 0.1, HostPressure: resource.PressureSet{Memory: resource.Pressure{Available: true}, CPU: resource.Pressure{Available: true}, IO: resource.Pressure{Available: true}}}
+	return resource.Snapshot{
+		ObservedAt: time.Now(), HostMemoryTotalBytes: 4 * 1024 * resource.MiB,
+		HostMemoryAvailableBytes: 3 * 1024 * resource.MiB, EffectiveMemoryFreeBytes: 3 * 1024 * resource.MiB,
+		HostCPUCores: 4, EffectiveCPUCores: 4, HostLoadPerCPU: 0.1,
+		HostPressure: resource.PressureSet{
+			Memory: resource.Pressure{Available: true},
+			CPU:    resource.Pressure{Available: true},
+			IO:     resource.Pressure{Available: true},
+		},
+	}
 }

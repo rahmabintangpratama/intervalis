@@ -445,13 +445,42 @@ func TestWorkflowParallelPrerequisiteCompletionQueuesJoinPostgres(t *testing.T) 
 	}
 }
 
-func TestStartWorkflowRejectsUnimplementedInputsPostgres(t *testing.T) {
+func TestWorkflowStructuredInputsAndDependencyOutputsPostgres(t *testing.T) {
 	st, ctx := openWorkflowIntegrationStore(t)
 	image := "python:3.12-alpine@sha256:" + strings.Repeat("d", 64)
-	scriptVersion := createPublishedScript(t, st, ctx, "workflow-input-script", image)
+	rootScript, err := st.CreateScript(ctx, ScriptInput{
+		Name: "workflow-input-root-" + integrationSuffix(), Runtime: "python", Image: image,
+		Source: "print('root')", Parameters: json.RawMessage(`{"required":["region"],"region":{"type":"string"}}`),
+		Outputs: json.RawMessage(`{"required":["count"],"count":{"type":"integer"}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootVersion, err := st.PublishScript(ctx, rootScript.ID, []string{image})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childScript, err := st.CreateScript(ctx, ScriptInput{
+		Name: "workflow-input-child-" + integrationSuffix(), Runtime: "python", Image: image,
+		Source: "print('child')", Parameters: json.RawMessage(`{"required":["count"],"count":{"type":"integer"}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childVersion, err := st.PublishScript(ctx, childScript.ID, []string{image})
+	if err != nil {
+		t.Fatal(err)
+	}
 	workflowRecord, err := st.CreateWorkflow(ctx, WorkflowInput{
-		Name:       "workflow-input-" + integrationSuffix(),
-		Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "task", Name: "Task", ScriptVersionID: scriptVersion.ID.String(), Inputs: map[string]json.RawMessage{"value": json.RawMessage(`"input"`)}}}},
+		Name: "workflow-input-" + integrationSuffix(),
+		Definition: workflow.Definition{Tasks: []workflow.Task{
+			{ID: "root", Name: "Root", ScriptVersionID: rootVersion.ID.String(), Inputs: map[string]json.RawMessage{
+				"region": json.RawMessage(`{"$ref":{"scope":"workflow","path":"region"}}`),
+			}},
+			{ID: "child", Name: "Child", ScriptVersionID: childVersion.ID.String(), DependsOn: []string{"root"}, Inputs: map[string]json.RawMessage{
+				"count": json.RawMessage(`{"$ref":{"scope":"task","task":"root","path":"count"}}`),
+			}},
+		}},
 	})
 	if err != nil {
 		t.Fatalf("create input workflow: %v", err)
@@ -460,22 +489,124 @@ func TestStartWorkflowRejectsUnimplementedInputsPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatalf("publish input workflow: %v", err)
 	}
-	if _, err := st.StartWorkflow(ctx, workflowVersion.ID, json.RawMessage(`{}`)); err == nil {
-		t.Fatal("workflow with unimplemented task input mapping started")
-	} else {
-		var inputErr *WorkflowRunInputError
-		if !errors.As(err, &inputErr) {
-			t.Fatalf("expected WorkflowRunInputError, got %T: %v", err, err)
-		}
+	run, err := st.StartWorkflow(ctx, workflowVersion.ID, json.RawMessage(`{"region":"us-east"}`))
+	if err != nil {
+		t.Fatalf("start mapped workflow: %v", err)
 	}
-	if _, err := st.StartWorkflow(ctx, workflowVersion.ID, json.RawMessage(`{"value":"ignored"}`)); err == nil {
-		t.Fatal("workflow with unimplemented run input started")
-	} else {
-		var inputErr *WorkflowRunInputError
-		if !errors.As(err, &inputErr) {
-			t.Fatalf("expected WorkflowRunInputError, got %T: %v", err, err)
-		}
+	if compactJSON(run.Tasks[0].InputSnapshot) != `{"region":"us-east"}` {
+		t.Fatalf("root inputs = %s", run.Tasks[0].InputSnapshot)
 	}
+	root, err := st.Claim(ctx, "io-runner", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compactJSON(root.InputSnapshot) != `{"region":"us-east"}` {
+		t.Fatalf("claimed root input = %s", root.InputSnapshot)
+	}
+	if err := st.CompleteWithOutputs(ctx, root.ID, root.RunnerID, root.FencingToken, "succeeded", intPointer(0), "root complete", "", json.RawMessage(`{"count":"invalid"}`), 64*1024); err == nil {
+		t.Fatal("Core accepted an output that violated the pinned script schema")
+	}
+	if err := st.CompleteWithOutputs(ctx, root.ID, root.RunnerID, root.FencingToken, "succeeded", intPointer(0), "root complete", "", json.RawMessage(`{"count":7}`), 64*1024); err != nil {
+		t.Fatal(err)
+	}
+	child, err := st.Claim(ctx, "io-runner", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compactJSON(child.InputSnapshot) != `{"count":7}` {
+		t.Fatalf("claimed child input = %s", child.InputSnapshot)
+	}
+	if err := st.CompleteWithOutputs(ctx, child.ID, child.RunnerID, child.FencingToken, "succeeded", intPointer(0), "child complete", "", json.RawMessage(`{}`), 64*1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteWithOutputs(ctx, root.ID, root.RunnerID, root.FencingToken, "succeeded", intPointer(0), "root complete", "", json.RawMessage(`{"count":8}`), 64*1024); !errors.Is(err, ErrInvalidTaskOutput) {
+		t.Fatalf("idempotent completion changed persisted outputs: %v", err)
+	}
+	finished, err := st.GetWorkflowRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished.State != "succeeded" || compactJSON(finished.Tasks[0].OutputSnapshot) != `{"count":7}` {
+		t.Fatalf("unexpected completed run: %#v", finished)
+	}
+	if _, err := st.StartWorkflow(ctx, workflowVersion.ID, json.RawMessage(`{"region":4}`)); err == nil {
+		t.Fatal("workflow accepted input with invalid mapped parameter type")
+	}
+	largeInputWorkflow, err := st.CreateWorkflow(ctx, WorkflowInput{
+		Name: "workflow-oversized-input-" + integrationSuffix(),
+		Definition: workflow.Definition{Tasks: []workflow.Task{{ID: "large", Name: "Large input", ScriptVersionID: rootVersion.ID.String(), Inputs: map[string]json.RawMessage{
+			"region": json.RawMessage(`"` + strings.Repeat("x", 40*1024) + `"`),
+		}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	largeInputVersion, err := st.PublishWorkflow(ctx, largeInputWorkflow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.StartWorkflow(ctx, largeInputVersion.ID, json.RawMessage(`{}`)); err == nil {
+		t.Fatal("workflow queued task input larger than the Runner limit")
+	}
+
+	optionalRoot, err := st.CreateScript(ctx, ScriptInput{
+		Name: "workflow-optional-output-" + integrationSuffix(), Runtime: "python", Image: image,
+		Source: "print('optional')", Parameters: json.RawMessage(`{"region":{"type":"string"}}`),
+		Outputs: json.RawMessage(`{"count":{"type":"integer"}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	optionalVersion, err := st.PublishScript(ctx, optionalRoot.ID, []string{image})
+	if err != nil {
+		t.Fatal(err)
+	}
+	optionalWorkflow, err := st.CreateWorkflow(ctx, WorkflowInput{
+		Name: "workflow-missing-output-" + integrationSuffix(),
+		Definition: workflow.Definition{Tasks: []workflow.Task{
+			{ID: "source", Name: "Source", ScriptVersionID: optionalVersion.ID.String()},
+			{ID: "consumer", Name: "Consumer", ScriptVersionID: childVersion.ID.String(), DependsOn: []string{"source"}, Inputs: map[string]json.RawMessage{
+				"count": json.RawMessage(`{"$ref":{"scope":"task","task":"source","path":"count"}}`),
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	optionalWorkflowVersion, err := st.PublishWorkflow(ctx, optionalWorkflow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optionalRun, err := st.StartWorkflow(ctx, optionalWorkflowVersion.ID, json.RawMessage(`{"region":"us-east"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	optionalClaim, err := st.Claim(ctx, "io-runner", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteWithOutputs(ctx, optionalClaim.ID, optionalClaim.RunnerID, optionalClaim.FencingToken, "succeeded", intPointer(0), "source complete", "", json.RawMessage(`{}`), 64*1024); err != nil {
+		t.Fatal(err)
+	}
+	optionalFinished, err := st.GetWorkflowRun(ctx, optionalRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if optionalFinished.State != "failed" || workflowTaskState(optionalFinished.Tasks, "source") != "succeeded" || workflowTaskState(optionalFinished.Tasks, "consumer") != "failed" {
+		t.Fatalf("missing mapped output erased source success or failed to close workflow: %#v", optionalFinished)
+	}
+}
+
+func compactJSON(raw json.RawMessage) string {
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return string(raw)
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return string(raw)
+	}
+	return string(encoded)
 }
 
 func TestWorkflowClaimCarriesImmutableRuntimePostgres(t *testing.T) {

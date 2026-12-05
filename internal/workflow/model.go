@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 const MaxTasks = 100
@@ -84,6 +85,25 @@ func validate(def Definition, checkCycles bool) []Issue {
 				continue
 			}
 			seen[dependency] = struct{}{}
+		}
+		for name, raw := range task.Inputs {
+			if strings.TrimSpace(name) == "" {
+				issues = append(issues, Issue{TaskID: task.ID, Field: "inputs", Message: "input names cannot be empty"})
+			}
+			if !json.Valid(raw) {
+				issues = append(issues, Issue{TaskID: task.ID, Field: "inputs." + name, Message: "must contain valid JSON"})
+				continue
+			}
+			ref, isRef, err := ParseReference(raw)
+			if err != nil {
+				issues = append(issues, Issue{TaskID: task.ID, Field: "inputs." + name, Message: err.Error()})
+				continue
+			}
+			if isRef && ref.Scope == "task" {
+				if _, declared := seen[ref.Task]; !declared {
+					issues = append(issues, Issue{TaskID: task.ID, Field: "inputs." + name, Message: fmt.Sprintf("task reference %q must also be declared in depends_on", ref.Task)})
+				}
+			}
 		}
 	}
 

@@ -529,6 +529,9 @@ func (s *Store) PublishWorkflow(ctx context.Context, workflowID uuid.UUID) (Work
 	if publishedCount != len(versionIDs) {
 		return WorkflowVersion{}, &WorkflowValidationError{Issues: []workflow.Issue{{Field: "tasks", Message: "every task must reference an existing published script version"}}}
 	}
+	if issues := validateWorkflowBindingsTx(ctx, tx, v.Definition); len(issues) > 0 {
+		return WorkflowVersion{}, &WorkflowValidationError{Issues: issues}
+	}
 	query = `UPDATE workflow_versions SET published_at=clock_timestamp() WHERE id=$1`
 	args = []any{v.ID}
 	if workspace, scoped := workspaceID(ctx); scoped {
@@ -553,6 +556,29 @@ func (s *Store) PublishWorkflow(ctx context.Context, workflowID uuid.UUID) (Work
 		return WorkflowVersion{}, err
 	}
 	return v, nil
+}
+
+func validateWorkflowBindingsTx(ctx context.Context, tx pgx.Tx, definition workflow.Definition) []workflow.Issue {
+	parameters := make(map[string]json.RawMessage, len(definition.Tasks))
+	outputs := make(map[string]json.RawMessage, len(definition.Tasks))
+	seen := make(map[uuid.UUID]struct{})
+	for _, task := range definition.Tasks {
+		id, err := uuid.Parse(task.ScriptVersionID)
+		if err != nil {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		var parameterSchema, outputSchema json.RawMessage
+		if err := tx.QueryRow(ctx, `SELECT parameters,outputs FROM script_versions WHERE id=$1 AND published_at IS NOT NULL`, id).Scan(&parameterSchema, &outputSchema); err != nil {
+			continue
+		}
+		parameters[task.ScriptVersionID] = parameterSchema
+		outputs[task.ScriptVersionID] = outputSchema
+	}
+	return workflow.ValidateBindings(definition, parameters, outputs)
 }
 
 func insertScriptVersion(ctx context.Context, tx pgx.Tx, scriptID uuid.UUID, version int, input ScriptInput) (ScriptVersion, error) {
@@ -615,6 +641,9 @@ func validateScriptInput(v ScriptInput, includeMetadata bool) error {
 		var value map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &value); err != nil || value == nil {
 			return fmt.Errorf("%s must be a JSON object", name)
+		}
+		if err := workflow.ValidateSchema(raw); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
 	return nil

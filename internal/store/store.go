@@ -3,15 +3,18 @@ package store
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/intervalis/intervalis/internal/workflow"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -21,24 +24,27 @@ var migrationFiles embed.FS
 
 var ErrNotOwned = errors.New("attempt ownership lost")
 var ErrNotCancelable = errors.New("attempt is already terminal")
+var ErrInvalidTaskOutput = errors.New("invalid task output")
 
 type Attempt struct {
-	ID                uuid.UUID  `json:"id"`
-	Image             string     `json:"image"`
-	Runtime           string     `json:"runtime"`
-	Script            string     `json:"script"`
-	TimeoutSeconds    int        `json:"timeout_seconds"`
-	State             string     `json:"state"`
-	CreatedAt         time.Time  `json:"created_at"`
-	StartedAt         *time.Time `json:"started_at,omitempty"`
-	FinishedAt        *time.Time `json:"finished_at,omitempty"`
-	RunnerID          string     `json:"runner_id,omitempty"`
-	FencingToken      int64      `json:"fencing_token"`
-	AttemptNumber     int        `json:"attempt_number"`
-	ExitCode          *int       `json:"exit_code,omitempty"`
-	Logs              string     `json:"logs"`
-	Error             string     `json:"error,omitempty"`
-	WorkflowTaskRunID uuid.UUID  `json:"-"`
+	ID                uuid.UUID       `json:"id"`
+	Image             string          `json:"image"`
+	Runtime           string          `json:"runtime"`
+	Script            string          `json:"script"`
+	TimeoutSeconds    int             `json:"timeout_seconds"`
+	State             string          `json:"state"`
+	CreatedAt         time.Time       `json:"created_at"`
+	StartedAt         *time.Time      `json:"started_at,omitempty"`
+	FinishedAt        *time.Time      `json:"finished_at,omitempty"`
+	RunnerID          string          `json:"runner_id,omitempty"`
+	FencingToken      int64           `json:"fencing_token"`
+	AttemptNumber     int             `json:"attempt_number"`
+	ExitCode          *int            `json:"exit_code,omitempty"`
+	Logs              string          `json:"logs"`
+	Error             string          `json:"error,omitempty"`
+	WorkflowTaskRunID uuid.UUID       `json:"-"`
+	InputSnapshot     json.RawMessage `json:"input_snapshot,omitempty"`
+	OutputSchema      json.RawMessage `json:"output_schema,omitempty"`
 }
 
 type Store struct {
@@ -318,11 +324,11 @@ func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (
 	)
 	SELECT c.id,COALESCE(sv.image,c.image),c.runtime,COALESCE(sv.source,c.script),COALESCE(wtr.timeout_seconds,c.timeout_seconds),
 		c.state,c.created_at,c.started_at,c.finished_at,c.runner_id,c.fencing_token,c.attempt_number,c.exit_code,c.logs,c.error,
-		COALESCE(wtr.id,'00000000-0000-0000-0000-000000000000'::uuid)
+		COALESCE(wtr.id,'00000000-0000-0000-0000-000000000000'::uuid),COALESCE(wtr.input_snapshot,'{}'::jsonb),COALESCE(sv.outputs,'{}'::jsonb)
 	FROM claimed c
 	LEFT JOIN workflow_task_runs wtr ON wtr.id=c.workflow_task_run_id
 	LEFT JOIN script_versions sv ON sv.id=wtr.script_version_id`, runner, lease.String(), maxConcurrent).
-		Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.WorkflowTaskRunID)
+		Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.WorkflowTaskRunID, &a.InputSnapshot, &a.OutputSchema)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) && len(stale) > 0 {
 			if commitErr := tx.Commit(ctx); commitErr != nil {
@@ -442,8 +448,21 @@ func (s *Store) OwnsLiveLease(ctx context.Context, id uuid.UUID, runner string, 
 }
 
 func (s *Store) Complete(ctx context.Context, id uuid.UUID, runner string, fence int64, state string, exitCode *int, logs, msg string, maxLog int) error {
+	return s.CompleteWithOutputs(ctx, id, runner, fence, state, exitCode, logs, msg, json.RawMessage(`{}`), maxLog)
+}
+
+func (s *Store) CompleteWithOutputs(ctx context.Context, id uuid.UUID, runner string, fence int64, state string, exitCode *int, logs, msg string, outputs json.RawMessage, maxLog int) error {
 	logs = sanitizeText(logs, maxLog)
 	msg = sanitizeText(msg, 2048)
+	if len(outputs) == 0 {
+		outputs = json.RawMessage(`{}`)
+	}
+	if len(outputs) > 64*1024 || !json.Valid(outputs) {
+		return fmt.Errorf("%w: JSON must be valid and within 64 KiB", ErrInvalidTaskOutput)
+	}
+	if state != "succeeded" {
+		outputs = json.RawMessage(`{}`)
+	}
 	if !ValidateTerminal(state) {
 		return fmt.Errorf("invalid terminal attempt state %q", state)
 	}
@@ -473,11 +492,30 @@ func (s *Store) Complete(ctx context.Context, id uuid.UUID, runner string, fence
 	}
 	sameExit := a.ExitCode == nil && exitCode == nil || a.ExitCode != nil && exitCode != nil && *a.ExitCode == *exitCode
 	if a.State == state && a.RunnerID == runner && a.FencingToken == fence && sameExit && a.Logs == logs && a.Error == msg {
+		if state == "succeeded" {
+			if err := validateTaskOutputsTx(ctx, tx, id, outputs); err != nil {
+				return err
+			}
+			if taskID.Valid {
+				var existing json.RawMessage
+				if err := tx.QueryRow(ctx, `SELECT output_snapshot FROM workflow_task_runs WHERE id=$1`, taskID.UUID).Scan(&existing); err != nil {
+					return err
+				}
+				if !jsonRawEqual(existing, outputs) {
+					return fmt.Errorf("%w: idempotent completion changed output values", ErrInvalidTaskOutput)
+				}
+			}
+		}
 		return tx.Commit(ctx)
 	}
 	validState := a.State == "running" || a.State == "cancel_requested"
 	if !validState || (state == "cancelled" && a.State != "cancel_requested") || a.RunnerID != runner || a.FencingToken != fence || (!leaseValid && state != "unknown") {
 		return ErrNotOwned
+	}
+	if state == "succeeded" {
+		if err := validateTaskOutputsTx(ctx, tx, id, outputs); err != nil {
+			return err
+		}
 	}
 	_, err = tx.Exec(ctx, `UPDATE execution_attempts SET state=$4,exit_code=$5,logs=$6,error=$7,finished_at=clock_timestamp(),lease_until=NULL
 		WHERE id=$1 AND state IN ('running','cancel_requested') AND runner_id=$2 AND fencing_token=$3`, id, runner, fence, state, exitCode, logs, msg)
@@ -485,7 +523,7 @@ func (s *Store) Complete(ctx context.Context, id uuid.UUID, runner string, fence
 		return err
 	}
 	if taskID.Valid {
-		if err := completeWorkflowTaskTx(ctx, tx, taskID.UUID, state, exitCode, logs, msg); err != nil {
+		if err := completeWorkflowTaskWithOutputsTx(ctx, tx, taskID.UUID, state, exitCode, logs, msg, outputs); err != nil {
 			return err
 		}
 	}
@@ -493,6 +531,35 @@ func (s *Store) Complete(ctx context.Context, id uuid.UUID, runner string, fence
 }
 
 func IsNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
+
+func validateTaskOutputsTx(ctx context.Context, tx pgx.Tx, attemptID uuid.UUID, outputs json.RawMessage) error {
+	var schema json.RawMessage
+	err := tx.QueryRow(ctx, `SELECT sv.outputs FROM execution_attempts e
+		JOIN workflow_task_runs task ON task.id=e.workflow_task_run_id
+		JOIN script_versions sv ON sv.id=task.script_version_id WHERE e.id=$1`, attemptID).Scan(&schema)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if string(outputs) == "{}" {
+			return nil
+		}
+		return fmt.Errorf("%w: outputs are only accepted for workflow task attempts", ErrInvalidTaskOutput)
+	}
+	if err != nil {
+		return err
+	}
+	if err := workflow.ValidateValues(outputs, schema); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidTaskOutput, err)
+	}
+	return nil
+}
+
+func jsonRawEqual(left, right json.RawMessage) bool {
+	var a, b any
+	if json.Unmarshal(left, &a) != nil || json.Unmarshal(right, &b) != nil {
+		return false
+	}
+	return reflect.DeepEqual(a, b)
+}
+
 func ValidateTerminal(state string) bool {
 	return state == "succeeded" || state == "failed" || state == "timed_out" || state == "unknown" || state == "cancelled"
 }

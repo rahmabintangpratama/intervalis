@@ -39,12 +39,13 @@ type createRequest struct {
 	TimeoutSeconds int    `json:"timeout_seconds"`
 }
 type completionRequest struct {
-	RunnerID     string `json:"runner_id"`
-	FencingToken int64  `json:"fencing_token"`
-	State        string `json:"state"`
-	ExitCode     *int   `json:"exit_code"`
-	Logs         string `json:"logs"`
-	Error        string `json:"error"`
+	RunnerID     string          `json:"runner_id"`
+	FencingToken int64           `json:"fencing_token"`
+	State        string          `json:"state"`
+	ExitCode     *int            `json:"exit_code"`
+	Logs         string          `json:"logs"`
+	Error        string          `json:"error"`
+	Outputs      json.RawMessage `json:"outputs,omitempty"`
 }
 type heartbeatRequest struct {
 	RunnerID     string `json:"runner_id"`
@@ -472,9 +473,13 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := httpTimeout(r, 5*time.Second)
 	defer cancel()
-	err := s.Store.Complete(ctx, id, req.RunnerID, req.FencingToken, req.State, req.ExitCode, req.Logs, req.Error, s.Config.MaxLogBytes)
+	err := s.Store.CompleteWithOutputs(ctx, id, req.RunnerID, req.FencingToken, req.State, req.ExitCode, req.Logs, req.Error, req.Outputs, s.Config.MaxLogBytes)
 	if errors.Is(err, store.ErrNotOwned) {
 		writeError(w, http.StatusConflict, "attempt ownership lost")
+		return
+	}
+	if errors.Is(err, store.ErrInvalidTaskOutput) {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	if store.IsNoRows(err) {

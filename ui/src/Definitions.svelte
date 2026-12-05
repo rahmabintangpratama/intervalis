@@ -42,6 +42,7 @@
   let workflowDescription = '';
   let tasks: WorkflowTask[] = [];
   let taskInputsText: Record<string, string> = {};
+  let workflowRunInputText = '{}';
   let savedScriptSnapshot = '';
   let savedWorkflowSnapshot = '';
   let validationIssues: ValidationIssue[] = [];
@@ -462,19 +463,27 @@
   }
 
   function triggerWorkflowRun() {
-    if (!activeWorkflowVersion?.published_at || workflowHasMappedInputs) return;
+    if (!activeWorkflowVersion?.published_at) return;
+    let input: Record<string, unknown>;
+    try {
+      input = JSON.parse(workflowRunInputText);
+      if (!input || Array.isArray(input) || typeof input !== 'object') throw new Error('Workflow input must be a JSON object.');
+    } catch (value) {
+      error = value instanceof Error ? value.message : 'Workflow input must be valid JSON.';
+      return;
+    }
     requestConfirmation({
       title: 'Start workflow run?',
       description: 'This queues a run of the selected published workflow version.',
       resource: (workflowDetail?.name ?? 'Workflow') + ' · v' + activeWorkflowVersion.version,
-      consequence: 'The run starts with empty workflow input. External side effects are not automatically reversible.',
+      consequence: 'The run uses the JSON inputs shown here. External side effects are not automatically reversible.',
       confirmLabel: 'Start run'
     }, async () => {
       saving = true;
       error = '';
       success = '';
       try {
-        const run = await api.startWorkflowRun(activeWorkflowVersion!.id);
+        const run = await api.startWorkflowRun(activeWorkflowVersion!.id, input);
         navigate('/workflow-runs/' + encodeURIComponent(run.id));
       } finally { saving = false; }
     });
@@ -616,6 +625,8 @@
         </div>
           <div class="task-run-identifiers"><span class="run-id-line"><span class="eyebrow">Task key</span><IdentifierValue value={taskRun.task_key} label="task key" /></span><span class="run-id-line"><span class="eyebrow">Task run ID</span><IdentifierValue value={taskRun.id} label="task run ID" /></span><span class="run-id-line"><span class="eyebrow">Script version</span><IdentifierValue value={taskRun.script_version_id} label="script version ID" /></span>{#if taskRun.execution_attempt_id}<span class="run-id-line"><span class="eyebrow">Execution attempt ID</span><IdentifierValue value={taskRun.execution_attempt_id} label="execution attempt ID" /></span>{:else}<span class="run-attempt-pending">No attempt yet</span>{/if}</div>
           <dl class="task-run-meta"><div><dt>Depends on</dt><dd>{(taskRun.depends_on ?? []).join(', ') || 'None'}</dd></div><div><dt>Timeout</dt><dd>{taskRun.timeout_seconds}s</dd></div><div><dt>Started</dt><dd>{timeLabel(taskRun.started_at)}</dd></div><div><dt>Finished</dt><dd>{timeLabel(taskRun.finished_at)}</dd></div>{#if taskRun.exit_code !== undefined && taskRun.exit_code !== null}<div><dt>Exit code</dt><dd>{taskRun.exit_code}</dd></div>{/if}</dl>
+          {#if taskRun.input_snapshot && Object.keys(taskRun.input_snapshot as Record<string, unknown>).length}<details class="task-logs"><summary><span>Structured inputs</span><Icon name="chevron-down" size="sm" /></summary><pre>{JSON.stringify(taskRun.input_snapshot, null, 2)}</pre></details>{/if}
+          {#if taskRun.output_snapshot && Object.keys(taskRun.output_snapshot as Record<string, unknown>).length}<details class="task-logs"><summary><span>Structured outputs</span><Icon name="chevron-down" size="sm" /></summary><pre>{JSON.stringify(taskRun.output_snapshot, null, 2)}</pre></details>{/if}
           {#if taskRun.error}<div class="run-error compact-error"><h3>Task error</h3><pre>{taskRun.error}</pre></div>{/if}
           {#if taskRun.logs}<details class="task-logs"><summary><span>Task output</span><Icon name="chevron-down" size="sm" /></summary><pre>{taskRun.logs}</pre></details>{/if}
         </li>
@@ -680,8 +691,8 @@
     <div class="definition-detail-heading"><div><p class="record-id mono">{workflowDetail.id}</p><p class="detail-subtitle">{workflowDetail.description || 'No description'}</p></div><div class="definition-actions">
       {#if canOperate && !workflowDraft && workflowDetail.versions?.length}<button class="button quiet" onclick={createWorkflowDraft} disabled={saving}>Create draft from latest</button>{/if}
       {#if canOperate && workflowReadOnly && activeWorkflowVersion?.published_at}
-        {#if workflowHasMappedInputs}<span class="run-unavailable">Run unavailable while task input mappings are present.</span>
-        {:else}<button class="button primary" onclick={triggerWorkflowRun} disabled={saving}>{saving ? 'Starting…' : 'Start run'}</button>{/if}
+        <div class="field run-input-field"><label for="workflow-run-input">Workflow inputs (JSON object)</label><textarea id="workflow-run-input" class="code-editor json-editor" bind:value={workflowRunInputText} spellcheck="false" disabled={saving}></textarea></div>
+        <button class="button primary" onclick={triggerWorkflowRun} disabled={saving}>{saving ? 'Starting…' : 'Start run'}</button>
       {/if}
       {#if canOperate && workflowDraft && !workflowReadOnly}<button class="button quiet" onclick={checkWorkflow} disabled={saving}>Check structure</button><button class="button quiet" onclick={saveWorkflow} disabled={saving || !workflowDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishWorkflow} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
     </div></div>
@@ -695,7 +706,7 @@
                 <div class="field"><label for={'task-id-' + index}>Task ID</label><input id={'task-id-' + index} class="text-input mono" value={task.id} readonly={workflowReadOnly || !canOperate} oninput={(event) => updateTask(index, { id: event.currentTarget.value })} /></div>
                 <div class="field full"><label for={'task-script-' + index}>Published script version</label><div class="select-control-wrap"><select id={'task-script-' + index} class="text-input select-control" value={task.script_version_id} disabled={workflowReadOnly || !canOperate || scriptVersions.length === 0} onchange={(event) => updateTask(index, { script_version_id: event.currentTarget.value })}><option value="">Choose a published version</option>{#each scriptVersions as option (option.id)}<option value={option.id}>{option.label} · {option.runtime} · {option.image}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !scriptVersions.length}<small>No published script versions found. <a href="/scripts" onclick={(event) => { event.preventDefault(); navigate('/scripts'); }}>Open scripts</a> to publish one.</small>{/if}</div>
                 <fieldset class="field full dependency-field" disabled={workflowReadOnly || !canOperate}><legend>Depends on</legend>{#if tasks.length < 2}<small>Add another task to connect dependencies.</small>{:else}<div class="dependency-options">{#each tasks as option (option.id)}{#if option.id !== task.id}<label class="check-option"><input type="checkbox" checked={(task.depends_on ?? []).includes(option.id)} onchange={(event) => toggleDependency(index, option.id, event.currentTarget.checked)} /><span>{option.name || option.id}</span></label>{/if}{/each}</div>{/if}</fieldset>
-                <div class="field full"><label for={'task-inputs-' + index}>Input mapping (JSON object)</label><textarea id={'task-inputs-' + index} class="code-editor json-editor" value={taskInputsText[task.id] ?? '{}'} readonly={workflowReadOnly || !canOperate} spellcheck="false" oninput={(event) => { taskInputsText = { ...taskInputsText, [task.id]: event.currentTarget.value }; error = ''; success = ''; validationIssues = []; issues = []; }}></textarea><small>Use JSON values supported by the script contract. Secret references are not exposed by this editor.</small></div>
+                <div class="field full"><label for={'task-inputs-' + index}>Input mapping (JSON object)</label><textarea id={'task-inputs-' + index} class="code-editor json-editor" value={taskInputsText[task.id] ?? '{}'} readonly={workflowReadOnly || !canOperate} spellcheck="false" oninput={(event) => { taskInputsText = { ...taskInputsText, [task.id]: event.currentTarget.value }; error = ''; success = ''; validationIssues = []; issues = []; }}></textarea><small>Use JSON literals or a reference such as {`{"$ref":{"scope":"workflow","path":"region"}}`}. Task output references require that task in Depends on.</small></div>
                 <div class="task-edge-summary"><span class="eyebrow">Incoming edges</span><span>{(task.depends_on ?? []).length ? (task.depends_on ?? []).join(', ') : 'None, task is eligible at workflow start'}</span></div>
               </div>
             </li>
@@ -799,7 +810,6 @@
   .server-issues { border-left-color: var(--danger); }
   .server-issues h2 { color: var(--danger); }
   .workflow-footnote { margin-top: 12px; color: var(--muted); font-size: 11px; }
-  .run-unavailable { max-width: 245px; color: var(--muted); font-size: 11px; line-height: 1.4; }
   .run-summary { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 14px; margin-bottom: 14px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 15px; }
   .run-summary > div { display: grid; align-content: start; gap: 8px; }
   .run-error { margin: 0 0 14px; border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line)); border-left: 3px solid var(--danger); border-radius: var(--control-radius); background: var(--surface); padding: 12px 14px; }

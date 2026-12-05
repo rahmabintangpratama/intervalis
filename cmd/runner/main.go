@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/intervalis/intervalis/internal/config"
 	"github.com/intervalis/intervalis/internal/resource"
 	"github.com/intervalis/intervalis/internal/store"
+	"github.com/intervalis/intervalis/internal/workflow"
 )
 
 type runner struct {
@@ -54,12 +56,13 @@ type dockerRuntimeInfo struct {
 const runtimeCheckInterval = 30 * time.Second
 
 type completion struct {
-	RunnerID     string `json:"runner_id"`
-	FencingToken int64  `json:"fencing_token"`
-	State        string `json:"state"`
-	ExitCode     *int   `json:"exit_code"`
-	Logs         string `json:"logs"`
-	Error        string `json:"error"`
+	RunnerID     string          `json:"runner_id"`
+	FencingToken int64           `json:"fencing_token"`
+	State        string          `json:"state"`
+	ExitCode     *int            `json:"exit_code"`
+	Logs         string          `json:"logs"`
+	Error        string          `json:"error"`
+	Outputs      json.RawMessage `json:"outputs,omitempty"`
 }
 type heartbeat struct {
 	RunnerID     string `json:"runner_id"`
@@ -96,6 +99,11 @@ func (b *cappedBuffer) String() string {
 		v += "\n[output truncated]"
 	}
 	return v
+}
+func (b *cappedBuffer) rawString() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func main() {
@@ -178,7 +186,7 @@ func (r *runner) poll(ctx context.Context) error {
 		return fmt.Errorf("claim returned HTTP %d", resp.StatusCode)
 	}
 	var a store.Attempt
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&a); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&a); err != nil {
 		return err
 	}
 	r.execute(ctx, a)
@@ -403,16 +411,23 @@ func (r *runner) execute(parent context.Context, a store.Attempt) {
 	go r.monitorHeartbeat(taskCtx, cancel, a, heartbeatLost, 8*time.Second, 3*time.Second, 2, 22*time.Second, cancelRequested)
 	name := fmt.Sprintf("intervalis-%s-%d", id, a.FencingToken)
 	// Remove containers from older owners only after this attempt was reclaimed.
-	entrypoint, runtimeErr := runtimeEntrypoint(a.Runtime)
-	output := &cappedBuffer{max: r.cfg.MaxLogBytes}
-	args := []string{"run", "--pull=missing", "--log-driver=none", "--name", name, "--label", "intervalis.managed=true", "--label", "intervalis.attempt=" + id, "--label", fmt.Sprintf("intervalis.fencing=%d", a.FencingToken), "--label", "intervalis.runner=" + r.cfg.RunnerID, "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=64", "--memory=128m", "--memory-swap=128m", "--cpus=0.10", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--interactive", "--entrypoint=" + entrypoint, a.Image, "-"}
+	entrypoint, wrapper, runtimeErr := runtimeWrapper(a.Runtime)
+	envelope, inputErr := marshalTaskEnvelope(a.Script, a.InputSnapshot)
+	output := &cappedBuffer{max: r.cfg.MaxLogBytes + 96*1024}
+	args := []string{"run", "--pull=missing", "--log-driver=none", "--name", name, "--label", "intervalis.managed=true", "--label", "intervalis.attempt=" + id, "--label", fmt.Sprintf("intervalis.fencing=%d", a.FencingToken), "--label", "intervalis.runner=" + r.cfg.RunnerID, "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=64", "--memory=128m", "--memory-swap=128m", "--cpus=0.10", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_TASK_LOG_LIMIT=" + strconv.Itoa(r.cfg.MaxLogBytes), "--interactive", "--entrypoint=" + entrypoint, a.Image}
+	args = append(args, wrapper...)
 	var err error
+	containerMayExist := false
 	if runtimeErr != nil {
 		err = runtimeErr
 		output.Write([]byte(runtimeErr.Error()))
+	} else if inputErr != nil {
+		err = inputErr
+		output.Write([]byte("invalid task input payload"))
 	} else {
+		containerMayExist = true
 		cmd := exec.CommandContext(taskCtx, "docker", args...)
-		cmd.Stdin = bytes.NewReader([]byte(a.Script))
+		cmd.Stdin = bytes.NewReader(envelope)
 		cmd.Stdout = output
 		cmd.Stderr = output
 		err = cmd.Run()
@@ -458,20 +473,35 @@ func (r *runner) execute(parent context.Context, a store.Attempt) {
 	cancel()
 	// A timed-out Docker CLI can leave its container running. Persist no terminal
 	// result until the Engine confirms that this fenced container is stopped.
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 8*time.Second)
-	stopErr := r.stopAndVerify(stopCtx, name)
-	stopCancel()
+	var stopErr error
+	if containerMayExist {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 8*time.Second)
+		stopErr = r.stopAndVerify(stopCtx, name)
+		stopCancel()
+	}
 	if stopErr != nil {
 		state = "unknown"
 		msg = "container termination could not be confirmed; operator reconciliation required: " + stopErr.Error()
 	}
-	logs := output.String()
+	logs, outputs, outputErr := extractTaskOutputs(output.rawString(), a.OutputSchema, r.cfg.MaxLogBytes)
+	if outputErr != nil && stopErr == nil && containerMayExist {
+		state = "failed"
+		msg = "task output did not match the declared output contract"
+		exit = 1
+	}
+	if outputs == nil {
+		outputs = json.RawMessage(`{}`)
+	}
 	var exitPtr *int
 	if state != "unknown" && state != "timed_out" {
 		exitPtr = &exit
 	}
 	completionCtx, completionCancel := completionContext(parent)
-	postErr := r.complete(completionCtx, a, completion{r.cfg.RunnerID, a.FencingToken, state, exitPtr, logs, msg})
+	var publishedOutputs json.RawMessage
+	if state == "succeeded" {
+		publishedOutputs = outputs
+	}
+	postErr := r.complete(completionCtx, a, completion{RunnerID: r.cfg.RunnerID, FencingToken: a.FencingToken, State: state, ExitCode: exitPtr, Logs: logs, Error: msg, Outputs: publishedOutputs})
 	completionCancel()
 	if postErr != nil {
 		r.logger.Error("attempt completion not persisted", "attempt", id, "error", postErr)
@@ -494,6 +524,116 @@ func runtimeEntrypoint(runtime string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported runtime %q", runtime)
 	}
+}
+
+const taskOutputMarker = "\n__INTERVALIS_OUTPUT_V1__"
+const taskInputFilePath = "/tmp/intervalis-input.json"
+const taskOutputFilePath = "/tmp/intervalis-output.json"
+const maxTaskInputSnapshot = 32 * 1024
+const maxTaskOutputSnapshot = 64 * 1024
+const maxTaskExecutionEnvelope = 1024 * 1024
+
+type taskExecutionEnvelope struct {
+	Source string          `json:"source"`
+	Input  json.RawMessage `json:"input"`
+}
+
+func marshalTaskEnvelope(source string, input json.RawMessage) ([]byte, error) {
+	if len(input) == 0 {
+		input = json.RawMessage(`{}`)
+	}
+	if len(input) > maxTaskInputSnapshot {
+		return nil, errors.New("task input exceeds the configured size limit")
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(input, &object); err != nil || object == nil {
+		return nil, errors.New("task input must be a JSON object")
+	}
+	encoded, err := json.Marshal(taskExecutionEnvelope{Source: source, Input: input})
+	if err != nil {
+		return nil, errors.New("task input could not be encoded")
+	}
+	if len(encoded) > maxTaskExecutionEnvelope {
+		return nil, errors.New("task execution payload exceeds the configured size limit")
+	}
+	return encoded, nil
+}
+
+func runtimeWrapper(runtime string) (string, []string, error) {
+	entrypoint, err := runtimeEntrypoint(runtime)
+	if err != nil {
+		return "", nil, err
+	}
+	switch runtime {
+	case "python":
+		return entrypoint, []string{"-c", pythonTaskWrapper}, nil
+	case "node":
+		return entrypoint, []string{"-e", nodeTaskWrapper}, nil
+	default:
+		return "", nil, fmt.Errorf("unsupported runtime %q", runtime)
+	}
+}
+
+const pythonTaskWrapper = `import base64,json,os,subprocess,sys
+e=json.load(sys.stdin.buffer)
+with open(os.environ['INTERVALIS_INPUT_FILE'],'wb') as f: f.write(json.dumps(e['input'],separators=(',',':')).encode())
+s='/tmp/intervalis-task.py'
+with open(s,'wb') as f: f.write(e['source'].encode())
+p=subprocess.Popen([sys.executable,s],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+limit=max(0,int(os.environ.get('INTERVALIS_TASK_LOG_LIMIT','65536'))); used=0; truncated=False
+while True:
+ b=p.stdout.read(8192)
+ if not b: break
+ n=min(len(b),max(0,limit-used))
+ if n: sys.stdout.buffer.write(b[:n]); used+=n
+ if n<len(b): truncated=True
+if truncated: sys.stdout.write('\n[output truncated]')
+o=b'{}'
+try:
+ with open(os.environ['INTERVALIS_OUTPUT_FILE'],'rb') as f: o=f.read(65537)
+except FileNotFoundError: pass
+if len(o)>65536: o=b''
+sys.stdout.write('\n__INTERVALIS_OUTPUT_V1__'+base64.b64encode(o).decode()+'\n')
+sys.exit(p.wait())`
+
+const nodeTaskWrapper = `const fs=require('fs'),cp=require('child_process');let b='';process.stdin.setEncoding('utf8');process.stdin.on('data',x=>{b+=x});process.stdin.on('end',()=>{const e=JSON.parse(b);fs.writeFileSync(process.env.INTERVALIS_INPUT_FILE,JSON.stringify(e.input));const s='/tmp/intervalis-task.js';fs.writeFileSync(s,e.source);const p=cp.spawn(process.execPath,[s],{stdio:['ignore','pipe','pipe']});let used=0,limit=Math.max(0,Number(process.env.INTERVALIS_TASK_LOG_LIMIT)||65536),truncated=false;const log=x=>{const room=Math.max(0,limit-used),y=x.subarray(0,room);if(y.length){process.stdout.write(y);used+=y.length}if(y.length<x.length)truncated=true};p.stdout.on('data',log);p.stderr.on('data',log);p.on('error',()=>{process.exitCode=127});p.on('close',code=>{if(truncated)process.stdout.write('\n[output truncated]');let o=Buffer.from('{}');try{o=fs.readFileSync(process.env.INTERVALIS_OUTPUT_FILE);if(o.length>65536)o=Buffer.alloc(0)}catch{}process.stdout.write('\n__INTERVALIS_OUTPUT_V1__'+o.toString('base64')+'\n');process.exitCode=code||0})})`
+
+func extractTaskOutputs(captured string, schema json.RawMessage, maxLogs int) (string, json.RawMessage, error) {
+	marker := strings.LastIndex(captured, taskOutputMarker)
+	if marker < 0 {
+		logs := captured
+		if len(logs) > maxLogs {
+			logs = logs[:maxLogs]
+		}
+		return logs, nil, errors.New("output marker missing")
+	}
+	logs := captured[:marker]
+	if len(logs) > maxLogs {
+		logs = logs[:maxLogs] + "\n[output truncated]"
+	}
+	encoded := strings.TrimSpace(captured[marker+len(taskOutputMarker):])
+	if strings.ContainsAny(encoded, "\r\n \t") {
+		return logs, nil, errors.New("output marker has trailing data")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(decoded) > maxTaskOutputSnapshot {
+		return logs, nil, errors.New("output payload is invalid")
+	}
+	var output map[string]json.RawMessage
+	if err := json.Unmarshal(decoded, &output); err != nil || output == nil {
+		return logs, nil, errors.New("output must be a JSON object")
+	}
+	if len(schema) == 0 {
+		schema = json.RawMessage(`{}`)
+	}
+	if err := workflow.ValidateValues(decoded, schema); err != nil {
+		return logs, nil, err
+	}
+	canonical, err := json.Marshal(output)
+	if err != nil {
+		return logs, nil, errors.New("output could not be encoded")
+	}
+	return logs, canonical, nil
 }
 
 func completionContext(parent context.Context) (context.Context, context.CancelFunc) {
