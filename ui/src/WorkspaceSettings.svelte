@@ -73,7 +73,11 @@
 
 <section class="workspace-delete-panel" aria-labelledby="workspace-delete-title">
   <div><p class="eyebrow">Workspace lifecycle</p><h2 id="workspace-delete-title">Delete workspace</h2><p>A workspace can be deleted only when it has no scripts, workflows, schedules, runs, connections, secrets, or artifacts. Memberships are removed; its audit history is retained in instance history.</p></div>
-  <button type="button" class="button danger-outline" onclick={() => { deleteError = ''; deleteOpen = true; }} disabled={saving}>Delete workspace</button>
+  {#if workspace.is_default}
+    <p class="workspace-delete-locked" role="status">The default workspace is required by this installation and cannot be deleted.</p>
+  {:else}
+    <button type="button" class="button danger-outline" onclick={() => { deleteError = ''; deleteOpen = true; }} disabled={saving}>Delete workspace</button>
+  {/if}
 </section>
 
 <ConfirmDialog
@@ -102,6 +106,7 @@
   .workspace-delete-panel > div { max-width: 440px; }
   .workspace-delete-panel h2 { margin: 4px 0 7px; font-size: 14px; font-weight: 600; }
   .workspace-delete-panel p:not(.eyebrow) { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+  .workspace-delete-panel .workspace-delete-locked { border-left: 2px solid var(--line); padding: 7px 10px; }
   .button.danger-outline { border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); color: var(--danger); }
   .button.danger-outline:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 8%, var(--surface)); }
   @media (max-width: 680px) { .workspace-settings-panel { padding: 14px; } .workspace-settings-actions .button { width: 100%; } }

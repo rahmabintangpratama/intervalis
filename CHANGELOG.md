@@ -5,6 +5,7 @@ All notable changes are recorded here. The project has not made a release.
 ## Unreleased
 
 - Added owner/admin-authorized deletion for empty non-default workspaces only. Resource-bearing workspaces are rejected, memberships are removed, audit records remain in instance history, and the default workspace is protected; PostgreSQL foreign keys guard concurrent resource creation.
+- Show the protected default-workspace state in settings, and keep the full sidebar navigation scrollable above its fixed footer on short viewports.
 - Bound restore-state helper containers and their disposable-volume regression checks to 0.25 CPU, 128 MiB memory, and 32 PIDs.
 - Added a repeatable disposable-volume regression test for restore-marker matching, data preservation on rejection, finalization, and per-volume host lock serialization.
 - Added durable bundle fingerprints and host/volume restore serialization. `--recover-interrupted` cleans only matching staged files before database commit or finalizes a committed restore after exact artifact metadata verification.

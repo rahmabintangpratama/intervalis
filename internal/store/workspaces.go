@@ -24,6 +24,7 @@ type Workspace struct {
 	ID        uuid.UUID `json:"id"`
 	Name      string    `json:"name"`
 	Role      string    `json:"role"`
+	IsDefault bool      `json:"is_default"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -64,7 +65,7 @@ func validWorkspaceRole(role string) bool {
 }
 
 func (s *Store) ListWorkspaces(ctx context.Context, userID uuid.UUID, instanceAdmin bool) ([]Workspace, error) {
-	query := `SELECT w.id,w.name,CASE WHEN $2 THEN 'owner' ELSE m.role END,w.created_at FROM workspaces w
+	query := `SELECT w.id,w.name,CASE WHEN $2 THEN 'owner' ELSE m.role END,w.slug='default',w.created_at FROM workspaces w
 		LEFT JOIN workspace_memberships m ON m.workspace_id=w.id AND m.user_id=$1`
 	if !instanceAdmin {
 		query += ` WHERE m.user_id IS NOT NULL`
@@ -78,7 +79,7 @@ func (s *Store) ListWorkspaces(ctx context.Context, userID uuid.UUID, instanceAd
 	items := make([]Workspace, 0)
 	for rows.Next() {
 		var item Workspace
-		if err := rows.Scan(&item.ID, &item.Name, &item.Role, &item.CreatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.Role, &item.IsDefault, &item.CreatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -88,10 +89,10 @@ func (s *Store) ListWorkspaces(ctx context.Context, userID uuid.UUID, instanceAd
 
 func (s *Store) WorkspaceAccess(ctx context.Context, workspaceID, userID uuid.UUID, instanceAdmin bool) (Workspace, error) {
 	var item Workspace
-	err := s.Pool.QueryRow(ctx, `SELECT w.id,w.name,CASE WHEN $3 THEN 'owner' ELSE m.role END,w.created_at
+	err := s.Pool.QueryRow(ctx, `SELECT w.id,w.name,CASE WHEN $3 THEN 'owner' ELSE m.role END,w.slug='default',w.created_at
 		FROM workspaces w LEFT JOIN workspace_memberships m ON m.workspace_id=w.id AND m.user_id=$2
 		WHERE w.id=$1 AND (m.user_id IS NOT NULL OR $3)`, workspaceID, userID, instanceAdmin).
-		Scan(&item.ID, &item.Name, &item.Role, &item.CreatedAt)
+		Scan(&item.ID, &item.Name, &item.Role, &item.IsDefault, &item.CreatedAt)
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -142,7 +143,8 @@ func (s *Store) RenameWorkspace(ctx context.Context, workspaceID, actor uuid.UUI
 		return Workspace{}, err
 	}
 	var item Workspace
-	err = tx.QueryRow(ctx, `SELECT id,name,created_at FROM workspaces WHERE id=$1 FOR UPDATE`, workspaceID).Scan(&item.ID, &item.Name, &item.CreatedAt)
+	var slug string
+	err = tx.QueryRow(ctx, `SELECT id,name,slug,created_at FROM workspaces WHERE id=$1 FOR UPDATE`, workspaceID).Scan(&item.ID, &item.Name, &slug, &item.CreatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Workspace{}, ErrWorkspaceAccess
@@ -150,6 +152,7 @@ func (s *Store) RenameWorkspace(ctx context.Context, workspaceID, actor uuid.UUI
 		return Workspace{}, err
 	}
 	oldName := item.Name
+	item.IsDefault = slug == "default"
 	role := "owner"
 	if !instanceAdmin {
 		err = tx.QueryRow(ctx, `SELECT role FROM workspace_memberships WHERE workspace_id=$1 AND user_id=$2 FOR UPDATE`, workspaceID, actor).Scan(&role)
@@ -167,7 +170,7 @@ func (s *Store) RenameWorkspace(ctx context.Context, workspaceID, actor uuid.UUI
 		item.Role = role
 		return item, tx.Commit(ctx)
 	}
-	err = tx.QueryRow(ctx, `UPDATE workspaces SET name=$2 WHERE id=$1 RETURNING id,name,'owner',created_at`, workspaceID, name).Scan(&item.ID, &item.Name, &item.Role, &item.CreatedAt)
+	err = tx.QueryRow(ctx, `UPDATE workspaces SET name=$2 WHERE id=$1 RETURNING id,name,'owner',slug='default',created_at`, workspaceID, name).Scan(&item.ID, &item.Name, &item.Role, &item.IsDefault, &item.CreatedAt)
 	if err != nil {
 		return Workspace{}, err
 	}

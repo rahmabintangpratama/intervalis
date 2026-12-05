@@ -149,6 +149,10 @@ func TestDeleteEmptyWorkspacePreservesAuditAndProtectsResourcesPostgres(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	workspaceAccess, err := st.WorkspaceAccess(ctx, workspace.ID, owner, false)
+	if err != nil || workspaceAccess.IsDefault {
+		t.Fatalf("created workspace default flag=%v err=%v, want non-default", workspaceAccess.IsDefault, err)
+	}
 	if _, err := pool.Exec(ctx, `INSERT INTO workspace_memberships(workspace_id,user_id,role) VALUES($1,$2,'editor')`, workspace.ID, editor); err != nil {
 		t.Fatal(err)
 	}
@@ -184,6 +188,10 @@ func TestDeleteEmptyWorkspacePreservesAuditAndProtectsResourcesPostgres(t *testi
 	var defaultID uuid.UUID
 	if err := pool.QueryRow(ctx, `SELECT id FROM workspaces WHERE slug='default'`).Scan(&defaultID); err != nil {
 		t.Fatal(err)
+	}
+	defaultWorkspace, err := st.WorkspaceAccess(ctx, defaultID, owner, true)
+	if err != nil || !defaultWorkspace.IsDefault {
+		t.Fatalf("default workspace flag=%v err=%v, want default", defaultWorkspace.IsDefault, err)
 	}
 	if err := st.DeleteWorkspace(ctx, defaultID, owner, true); !errors.Is(err, ErrDefaultWorkspace) {
 		t.Fatalf("default workspace delete returned %v, want protected-default error", err)

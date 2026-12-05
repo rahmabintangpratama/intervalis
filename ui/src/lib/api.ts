@@ -56,7 +56,7 @@ export interface ArtifactRecord {
 
 export interface AuthStatus { setup_required: boolean }
 export interface SessionUser { id: string; email: string; role: 'admin' | 'operator' | 'viewer' | string }
-export interface WorkspaceRecord { id: string; name: string; role: 'owner' | 'editor' | 'viewer' | string }
+export interface WorkspaceRecord { id: string; name: string; role: 'owner' | 'editor' | 'viewer' | string; is_default?: boolean }
 export interface WorkspaceMemberRecord { user_id: string; email: string; role: 'owner' | 'editor' | 'viewer' | string; created_at: string }
 export interface WorkspaceConnectionRecord {
   id: string; workspace_id: string; name: string; description: string; enabled: boolean; created_at: string; updated_at: string;
