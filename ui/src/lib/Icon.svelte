@@ -8,6 +8,7 @@
     | 'info'
     | 'moon'
     | 'plus'
+    | 'refresh'
     | 'workflow'
     | 'runs'
     | 'sun'
@@ -53,6 +54,9 @@
     <path d="M20.9 13A9 9 0 0 1 11 3.1 9 9 0 1 0 20.9 13Z" />
   {:else if name === 'plus'}
     <path d="M12 5v14M5 12h14" />
+  {:else if name === 'refresh'}
+    <path d="M20 7v5h-5M4 17v-5h5" />
+    <path d="M5.64 9A7 7 0 0 1 17.66 6.34L20 8M4 16l2.34 1.66A7 7 0 0 0 18.36 15" />
   {:else if name === 'workflow'}
     <rect x="3" y="3" width="6" height="6" rx="1" />
     <rect x="15" y="15" width="6" height="6" rx="1" />

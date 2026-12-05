@@ -13,6 +13,7 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. This reposi
 - Preview a bounded set of nominal schedule occurrences before creation, and inspect authenticated Runner capacity and admission telemetry from the Runs screen.
 - Request an explicit historical schedule backfill over a half-open range of up to 31 days and 100 nominal occurrences; occurrence identity is idempotent and overlap limits remain in force.
 - Administrators can provision instance-wide admin/operator/viewer accounts, reset passwords, deactivate accounts, and inspect the account audit trail. Viewers are read-only for public mutations.
+- Users can create and select workspaces. Workspace owners manage memberships; editors mutate workspace resources and viewers have read-only access. Members can inspect workspace-scoped audit history. Existing resources migrate into a default workspace without changing their identifiers.
 - Recover schedule cursors after downtime and coalesce excess stale occurrences into bounded summary rows.
 - Atomically claim queued work with a lease and fencing token.
 - Execute Python or Node.js source from stdin in an isolated Docker container with no network, read-only root filesystem, non-root UID, PID/memory/CPU limits, timeout, no persistent Docker log driver, and bounded captured output.
@@ -20,7 +21,7 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. This reposi
 - Cancel queued ad-hoc runs, individual workflow task attempts, or entire workflow runs; running attempts remain pending until Runner confirms container termination and persists the result.
 - Serve the compiled frontend from Core with no persistent Node.js process.
 
-Execution uses one aggregate slot by default and represents uncertain outcomes as `unknown` instead of automatically replaying them. Workflow cancellation prevents queued or dependent tasks from starting and remains pending until active Runner acknowledgements arrive. Operator reconciliation actions are not implemented yet. Historical backfill is bounded and respects overlap policy, but richer range previews and calendar exceptions are not implemented. All accounts currently share the same instance data; workspaces and workspace isolation are not implemented. Provision accounts only for people trusted with every resource in the instance. Retry/rerun, task input/output mappings, connections/secrets, artifacts, structured outputs, retention administration, and multi-runner registration also remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
+Execution uses one aggregate slot by default and represents uncertain outcomes as `unknown` instead of automatically replaying them. Workflow cancellation prevents queued or dependent tasks from starting and remains pending until active Runner acknowledgements arrive. Workspace scope is applied to public resource APIs, and workspace membership and audit access are checked server-side. A disposable PostgreSQL migration proof-of-concept preserved representative legacy IDs and rows; full application-level workspace integration and rendered member-management verification remain outstanding. Operator reconciliation actions are not implemented yet. Historical backfill is bounded and respects overlap policy, but richer range previews and calendar exceptions are not implemented. Retry/rerun, task input/output mappings, connections/secrets, artifacts, structured outputs, retention administration, and multi-runner registration also remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
 
 ## Requirements
 
@@ -101,7 +102,7 @@ Run the frontend dev server with `cd ui && npm run dev`. It proxies API paths to
 - This is an early single-runner execution slice with Python and Node.js interpreters. Core's fixed V1 aggregate cap is one active task.
 - Compose limits on Core and Runner do not constrain task containers created by the Docker daemon; Runner applies separate OCI limits and host admission checks.
 - Do not enable task execution on a constrained shared production host until native Ubuntu measurements, host pressure admission, aggregate cgroup limits, and the co-located application latency acceptance gate have passed. No representative shared-host performance measurement has been performed in this implementation workspace.
-- PostgreSQL claim/lease/fencing and manual end-to-end execution have been exercised in disposable tests, but recovery, retention, backup/restore, full security, and performance requirements remain incomplete.
+- PostgreSQL claim/lease/fencing and manual end-to-end execution have been exercised in disposable tests. A disposable migration proof-of-concept covered representative legacy rows, but integrated workspace authorization, recovery, retention, backup/restore, full security, and performance requirements remain incomplete.
 
 ## Documentation
 

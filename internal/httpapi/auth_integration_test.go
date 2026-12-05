@@ -183,9 +183,21 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if foreignWorkspaceResponse.Code != http.StatusNotFound {
 		t.Fatalf("viewer accessed an unjoined workspace: %d %s", foreignWorkspaceResponse.Code, foreignWorkspaceResponse.Body.String())
 	}
+	foreignWorkspaceAudit := httptest.NewRequest(http.MethodGet, "/api/v1/workspace/audit-events", nil)
+	foreignWorkspaceAudit.Header.Set("X-Intervalis-Workspace-ID", workspacePayload.Workspace.ID.String())
+	foreignWorkspaceAudit.AddCookie(viewerSession)
+	foreignWorkspaceAuditResponse := httptest.NewRecorder()
+	handler.ServeHTTP(foreignWorkspaceAuditResponse, foreignWorkspaceAudit)
+	if foreignWorkspaceAuditResponse.Code != http.StatusNotFound {
+		t.Fatalf("viewer accessed audit history from an unjoined workspace: %d %s", foreignWorkspaceAuditResponse.Code, foreignWorkspaceAuditResponse.Body.String())
+	}
 	addMembership := request(http.MethodPost, "/api/v1/workspaces/"+workspacePayload.Workspace.ID.String()+"/members", `{"email":"viewer@example.com","role":"viewer"}`, session, csrf)
 	if addMembership.Code != http.StatusNoContent {
 		t.Fatalf("administrator could not grant workspace membership: %d %s", addMembership.Code, addMembership.Body.String())
+	}
+	workspaceAudit := request(http.MethodGet, "/api/v1/workspace/audit-events", "", viewerSession)
+	if workspaceAudit.Code != http.StatusOK || !strings.Contains(workspaceAudit.Body.String(), "workspace.member_updated") {
+		t.Fatalf("workspace member could not inspect scoped audit history: %d %s", workspaceAudit.Code, workspaceAudit.Body.String())
 	}
 	lastOwnerRemoval := request(http.MethodDelete, "/api/v1/workspaces/"+defaultWorkspaceID.String()+"/members/"+userPayload.User.ID.String(), "", session, csrf)
 	if lastOwnerRemoval.Code != http.StatusConflict {

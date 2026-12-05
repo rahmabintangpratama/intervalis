@@ -6,6 +6,7 @@
   import Schedules from './Schedules.svelte';
   import Users from './Users.svelte';
   import WorkspaceMembers from './WorkspaceMembers.svelte';
+  import WorkspaceAudit from './WorkspaceAudit.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './lib/Icon.svelte';
 
@@ -57,10 +58,10 @@
   let healthTimer: ReturnType<typeof setInterval> | undefined;
 
   $: runId = path.startsWith('/runs/') && path !== '/runs/new' ? decodeURIComponent(path.slice(6)) : '';
-  $: activeView = path.startsWith('/admin/users') ? 'users' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
+  $: activeView = path.startsWith('/admin/users') ? 'users' : path === '/workspace/audit' ? 'audit' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
   $: activeWorkspaceRole = workspaces.find((item) => item.id === selectedWorkspaceID)?.role ?? '';
   $: canOperate = activeWorkspaceRole === 'owner' || activeWorkspaceRole === 'editor';
-  $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : activeView === 'users' ? 'Users and access' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
+  $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : activeView === 'users' ? 'Users and access' : activeView === 'audit' ? 'Audit history' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
   onMount(() => {
     isDark = localStorage.getItem('intervalis-theme') === 'dark';
     applyTheme();
@@ -443,6 +444,7 @@
       <a href="/workflows" class:active={path.startsWith('/workflows')} aria-current={path.startsWith('/workflows') ? 'page' : undefined} onclick={(event) => follow(event, '/workflows')}><span class="nav-indicator" aria-hidden="true"></span>Workflows</a>
       <a href="/scripts" class:active={path.startsWith('/scripts')} aria-current={path.startsWith('/scripts') ? 'page' : undefined} onclick={(event) => follow(event, '/scripts')}><span class="nav-indicator" aria-hidden="true"></span>Scripts</a>
       <a href="/schedules" class:active={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><span class="nav-indicator" aria-hidden="true"></span>Schedules</a>
+      <a href="/workspace/audit" class:active={activeView === 'audit'} aria-current={activeView === 'audit' ? 'page' : undefined} onclick={(event) => follow(event, '/workspace/audit')}><span class="nav-indicator" aria-hidden="true"></span>Audit history</a>
       {#if identity?.role === 'admin'}<p class="nav-group-label definition-nav-label">Administration</p><a href="/admin/users" class:active={activeView === 'users'} aria-current={activeView === 'users' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/users')}><span class="nav-indicator" aria-hidden="true"></span>Users and access</a>{/if}
     </nav>
     <div class="sidebar-bottom">
@@ -475,6 +477,7 @@
         <a href="/workflows" onclick={(event) => follow(event, '/workflows')}>Workflows</a>
         <a href="/scripts" onclick={(event) => follow(event, '/scripts')}>Scripts</a>
         <a href="/schedules" onclick={(event) => follow(event, '/schedules')}>Schedules</a>
+        <a href="/workspace/audit" onclick={(event) => follow(event, '/workspace/audit')}>Audit history</a>
         {#if identity?.role === 'admin'}<a href="/admin/users" onclick={(event) => follow(event, '/admin/users')}>Users and access</a>{/if}
         <button onclick={() => { mobileMenuOpen = false; void signOut(); }}>Sign out</button>
         <button onclick={toggleTheme}>{isDark ? 'Use light theme' : 'Use dark theme'}</button>
@@ -495,6 +498,8 @@
         <Users {api} {identity} onConnect={expireSession} />
       {:else if activeView === 'users'}
         <section class="feedback error-panel" role="alert"><div><h2>Administrator access required</h2><p>Your account cannot manage instance users.</p></div></section>
+      {:else if activeView === 'audit'}
+        <WorkspaceAudit {api} onConnect={expireSession} />
       {:else if activeView === 'definitions'}
         {#if !canOperate && path.endsWith('/new')}<section class="feedback error-panel" role="alert"><div><h2>Operator access required</h2><p>Your account can inspect definitions but cannot create them.</p></div></section>
         {:else}<Definitions {api} {path} {navigate} onConnect={expireSession} {authRevision} {canOperate} />{/if}

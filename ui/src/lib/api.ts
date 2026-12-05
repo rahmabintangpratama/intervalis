@@ -40,7 +40,7 @@ export interface SessionUser { id: string; email: string; role: 'admin' | 'opera
 export interface WorkspaceRecord { id: string; name: string; role: 'owner' | 'editor' | 'viewer' | string }
 export interface WorkspaceMemberRecord { user_id: string; email: string; role: 'owner' | 'editor' | 'viewer' | string; created_at: string }
 export interface ManagedUser { id: string; email: string; role: 'admin' | 'operator' | 'viewer'; is_active: boolean; created_at: string; updated_at: string }
-export interface AuditEvent { id: string; actor_user_id?: string; actor_email?: string; action: string; target_type: string; target_id: string; details: Record<string, unknown>; created_at: string }
+export interface AuditEvent { id: string; workspace_id?: string; actor_user_id?: string; actor_email?: string; action: string; target_type: string; target_id: string; details: Record<string, unknown>; created_at: string }
 export interface ResourceStatus {
   execution_enabled: boolean;
   available: boolean;
@@ -262,6 +262,11 @@ export class IntervalisApi {
 
   async listAuditEvents(limit = 50): Promise<AuditEvent[]> {
     const payload = await this.request<{ items?: AuditEvent[] }>('/audit-events?limit=' + limit);
+    return payload.items ?? [];
+  }
+
+  async listWorkspaceAuditEvents(limit = 100): Promise<AuditEvent[]> {
+    const payload = await this.request<{ items?: AuditEvent[] }>('/workspace/audit-events?limit=' + limit);
     return payload.items ?? [];
   }
 

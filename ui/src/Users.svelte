@@ -117,7 +117,7 @@
 
 <section class="user-panel" aria-labelledby="create-user-title">
   <div class="user-panel-heading"><div><p class="eyebrow">Account provisioning</p><h2 id="create-user-title">Add a user</h2></div></div>
-  <p class="user-note">Accounts share this instance's data. Workspace isolation is not available yet. Use access only for people trusted with all instance resources.</p>
+  <p class="user-note">Instance roles control account administration. Workspace membership separately controls access to scripts, workflows, schedules, and runs.</p>
   <form class="user-create-form" onsubmit={create}>
     <div class="field"><label for="new-user-email">Email</label><input class="text-input" id="new-user-email" type="email" bind:value={email} autocomplete="off" maxlength="320" required /></div>
     <div class="field"><label for="new-user-password">Initial password</label><input class="text-input" id="new-user-password" type="password" bind:value={password} autocomplete="new-password" minlength="12" required /><small>At least 12 characters. Share it with the user through a separate secure channel.</small></div>
