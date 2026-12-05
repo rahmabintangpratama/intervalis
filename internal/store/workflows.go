@@ -529,8 +529,8 @@ func (s *Store) PublishWorkflow(ctx context.Context, workflowID uuid.UUID) (Work
 	if publishedCount != len(versionIDs) {
 		return WorkflowVersion{}, &WorkflowValidationError{Issues: []workflow.Issue{{Field: "tasks", Message: "every task must reference an existing published script version"}}}
 	}
-	query := `UPDATE workflow_versions SET published_at=clock_timestamp() WHERE id=$1`
-	args := []any{v.ID}
+	query = `UPDATE workflow_versions SET published_at=clock_timestamp() WHERE id=$1`
+	args = []any{v.ID}
 	if workspace, scoped := workspaceID(ctx); scoped {
 		query += ` AND EXISTS(SELECT 1 FROM workflow_definitions d WHERE d.id=workflow_versions.workflow_id AND d.workspace_id=$2)`
 		args = append(args, workspace)

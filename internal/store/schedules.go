@@ -391,7 +391,7 @@ func (s *Store) ListScheduledOccurrences(ctx context.Context, scheduleID uuid.UU
 	if limit < 1 || limit > 100 {
 		limit = 50
 	}
-	query, args := `SELECT id,schedule_id,occurrence_at,state,workflow_run_id,reason,coalesced_count,coalesced_count_is_lower_bound,created_at FROM scheduled_occurrences WHERE schedule_id=$1 ORDER BY occurrence_at DESC LIMIT $2`, []any{scheduleID, limit}
+	query, args = `SELECT id,schedule_id,occurrence_at,state,workflow_run_id,reason,coalesced_count,coalesced_count_is_lower_bound,created_at FROM scheduled_occurrences WHERE schedule_id=$1 ORDER BY occurrence_at DESC LIMIT $2`, []any{scheduleID, limit}
 	if workspace, scoped := workspaceID(ctx); scoped {
 		query = `SELECT id,schedule_id,occurrence_at,state,workflow_run_id,reason,coalesced_count,coalesced_count_is_lower_bound,created_at FROM scheduled_occurrences WHERE schedule_id=$1 AND workspace_id=$2 ORDER BY occurrence_at DESC LIMIT $3`
 		args = []any{scheduleID, workspace, limit}

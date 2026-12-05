@@ -28,6 +28,11 @@ type Server struct {
 	resourceStatus   *runnerResourceStatus
 }
 
+func currentUser(r *http.Request) (store.AuthUser, bool) {
+	user, ok := r.Context().Value(authUserContextKey{}).(store.AuthUser)
+	return user, ok
+}
+
 type createRequest struct {
 	Image          string `json:"image"`
 	Script         string `json:"script"`
