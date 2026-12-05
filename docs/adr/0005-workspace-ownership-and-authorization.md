@@ -21,4 +21,4 @@ Migrate existing resources and historical audit records into a `Default workspac
 
 ## Consequences
 
-Resource queries and mutations must carry a validated workspace scope; missing membership cannot be inferred from a client-visible ID. Existing installations require a transactional migration but not a database reset. Instance administrators retain broad operational access. Workspace rename/deletion and a dedicated member-management UI remain follow-up work. Integration tests and migration-from-existing-data verification are required before claiming production-ready isolation.
+Resource queries and mutations must carry a validated workspace scope; missing membership cannot be inferred from a client-visible ID. Existing installations require a transactional migration but not a database reset. Instance administrators retain broad operational access. Workspace rename and member-management UI are implemented; workspace deletion remains unavailable because its data-retention and execution-history semantics have not been defined. Integration tests and migration-from-existing-data verification are required before claiming production-ready isolation.
