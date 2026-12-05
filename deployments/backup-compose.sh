@@ -103,10 +103,13 @@ case "$core_secret_key_id" in ''|*[!A-Za-z0-9_-]*) fail "Core secret key ID is m
 [ "${#core_secret_key_id}" -le 32 ] || fail "Core secret key ID is too long"
 
 database_version=$(compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d intervalis -Atc "SELECT coalesce(max(version), '\''none'\'') FROM intervalis_schema_migrations"')
+database_server_version=$(compose exec -T postgres sh -eu -c 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d intervalis -Atc "SHOW server_version_num"')
+case "$database_server_version" in ''|*[!0-9]*) fail "could not determine PostgreSQL server version" ;; esac
 cat > "$stage/manifest.txt" <<EOF
 format=intervalis-compose-backup-v2
 created_at_utc=$stamp
 database=intervalis
+database_server_version=$database_server_version
 schema_migration=$database_version
 artifact_volume=$artifact_volume
 contains_core_secret_key=$(if [ -s "$stage/core-secret-key" ]; then echo yes; else echo no; fi)

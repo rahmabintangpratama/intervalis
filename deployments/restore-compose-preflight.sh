@@ -18,6 +18,8 @@ case "$format" in
   intervalis-compose-backup-v2)
     [ -f "$bundle/core-secret-key-id" ] || fail "backup is missing core-secret-key-id"
     key_id=$(cat "$bundle/core-secret-key-id")
+    manifest_key_id=$(sed -n 's/^core_secret_key_id=//p' "$bundle/manifest.txt")
+    [ "$manifest_key_id" = "$key_id" ] || fail "backup manifest key ID does not match its sidecar"
     case "$key_id" in ''|*[!A-Za-z0-9_-]*) fail "backup contains an invalid Core secret key ID" ;; esac
     [ "${#key_id}" -le 32 ] || fail "backup Core secret key ID is too long"
     ;;
