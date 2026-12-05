@@ -18,6 +18,7 @@ func RegisterScheduleRoutes(mux *http.ServeMux, s *Server) {
 	mux.Handle("GET /api/v1/schedules", s.public(http.HandlerFunc(s.listSchedules)))
 	mux.Handle("GET /api/v1/schedules/{id}/occurrences", s.public(http.HandlerFunc(s.listScheduleOccurrences)))
 	mux.Handle("POST /api/v1/schedules/{id}/enabled", s.public(s.operatorOnly(http.HandlerFunc(s.setScheduleEnabled))))
+	mux.Handle("POST /api/v1/schedules/{id}/backfill", s.public(s.operatorOnly(http.HandlerFunc(s.backfillSchedule))))
 }
 
 type schedulePreviewRequest struct {
@@ -28,6 +29,53 @@ type schedulePreviewRequest struct {
 	StartsAt        time.Time  `json:"starts_at"`
 	OnceAt          *time.Time `json:"once_at"`
 	Count           int        `json:"count"`
+}
+
+type scheduleBackfillRequest struct {
+	From    time.Time `json:"from"`
+	Through time.Time `json:"through"`
+	Limit   int       `json:"limit"`
+}
+
+func (s *Server) backfillSchedule(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid schedule id")
+		return
+	}
+	actor, ok := r.Context().Value(authUserContextKey{}).(store.AuthUser)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var input scheduleBackfillRequest
+	if err := decode(r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request")
+		return
+	}
+	if input.Limit == 0 {
+		input.Limit = 100
+	}
+	ctx, cancel := httpTimeout(r, 10*time.Second)
+	defer cancel()
+	result, err := s.Store.BackfillSchedule(ctx, id, actor.ID, input.From, input.Through, input.Limit)
+	if store.IsNoRows(err) {
+		writeError(w, http.StatusNotFound, "schedule not found")
+		return
+	}
+	if errors.Is(err, store.ErrInvalidBackfill) {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	if errors.Is(err, store.ErrBackfillLimitExceeded) {
+		writeError(w, http.StatusUnprocessableEntity, "the selected range exceeds the requested occurrence limit; narrow the range or increase the limit up to 100")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not backfill schedule")
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) previewSchedule(w http.ResponseWriter, r *http.Request) {

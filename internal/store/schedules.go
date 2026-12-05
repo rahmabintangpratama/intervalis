@@ -15,6 +15,8 @@ import (
 
 var ErrInvalidSchedule = errors.New("invalid schedule")
 var ErrScheduleExhausted = errors.New("schedule has no future occurrence")
+var ErrInvalidBackfill = errors.New("invalid schedule backfill")
+var ErrBackfillLimitExceeded = errors.New("backfill occurrence limit exceeded")
 
 type Schedule struct {
 	ID                  uuid.UUID  `json:"id"`
@@ -64,6 +66,131 @@ type ScheduledOccurrence struct {
 	CoalescedCount             int64      `json:"coalesced_count"`
 	CoalescedCountIsLowerBound bool       `json:"coalesced_count_is_lower_bound,omitempty"`
 	CreatedAt                  time.Time  `json:"created_at"`
+}
+
+type BackfillResult struct {
+	ScheduleID      uuid.UUID `json:"schedule_id"`
+	From            time.Time `json:"from"`
+	Through         time.Time `json:"through"`
+	Queued          int       `json:"queued"`
+	SkippedOverlap  int       `json:"skipped_overlap"`
+	AlreadyRecorded int       `json:"already_recorded"`
+}
+
+// BackfillSchedule materializes nominal occurrences in the half-open range
+// [from, through). It is idempotent by (schedule_id, occurrence_at).
+func (s *Store) BackfillSchedule(ctx context.Context, id, actor uuid.UUID, from, through time.Time, limit int) (BackfillResult, error) {
+	result := BackfillResult{ScheduleID: id, From: from.UTC(), Through: through.UTC()}
+	if from.IsZero() || through.IsZero() || !through.After(from) || through.Sub(from) > 31*24*time.Hour || limit < 1 || limit > 100 {
+		return result, fmt.Errorf("%w: use a range no longer than 31 days and a limit from 1 to 100", ErrInvalidBackfill)
+	}
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return result, err
+	}
+	defer tx.Rollback(ctx)
+	item, err := scanSchedule(tx.QueryRow(ctx, `SELECT id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress FROM schedules WHERE id=$1 FOR UPDATE`, id))
+	if err != nil {
+		return result, err
+	}
+	spec := scheduleSpec(item)
+	first, exists, err := firstBackfillOccurrence(spec, from)
+	if err != nil {
+		return result, fmt.Errorf("%w: %v", ErrInvalidBackfill, err)
+	}
+	occurrences := make([]time.Time, 0, limit)
+	for exists && first.Before(through) {
+		if len(occurrences) == limit {
+			return result, ErrBackfillLimitExceeded
+		}
+		occurrences = append(occurrences, first.UTC())
+		first, exists, err = scheduler.NextOccurrence(spec, first)
+		if err != nil {
+			return result, fmt.Errorf("%w: %v", ErrInvalidBackfill, err)
+		}
+	}
+	active := 0
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM scheduled_occurrences o JOIN workflow_runs r ON r.id=o.workflow_run_id WHERE o.schedule_id=$1 AND r.state IN ('queued','running')`, id).Scan(&active); err != nil {
+		return result, err
+	}
+	maxActive := item.MaxConcurrent
+	if item.OverlapPolicy == string(scheduler.OverlapForbid) {
+		maxActive = 1
+	}
+	for _, occurrenceAt := range occurrences {
+		state, reason := "queued", "historical backfill"
+		if active >= maxActive {
+			state, reason = "skipped", "historical backfill skipped by overlap limit"
+		}
+		var occurrenceID uuid.UUID
+		err := tx.QueryRow(ctx, `INSERT INTO scheduled_occurrences(schedule_id,occurrence_at,state,reason) VALUES($1,$2,'skipped',$3) ON CONFLICT(schedule_id,occurrence_at) DO NOTHING RETURNING id`, id, occurrenceAt, reason).Scan(&occurrenceID)
+		if IsNoRows(err) {
+			result.AlreadyRecorded++
+			continue
+		}
+		if err != nil {
+			return result, err
+		}
+		if state == "skipped" {
+			result.SkippedOverlap++
+			continue
+		}
+		runID, err := createScheduledWorkflowRunTx(ctx, tx, item.WorkflowVersionID, time.Now().UTC())
+		if err != nil {
+			return result, err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE scheduled_occurrences SET state='queued',workflow_run_id=$2,reason=$3 WHERE id=$1`, occurrenceID, runID, reason); err != nil {
+			return result, err
+		}
+		active++
+		result.Queued++
+	}
+	if err := insertAudit(ctx, tx, actor, "schedule.backfilled", "schedule", id.String(), map[string]any{"from": result.From, "through": result.Through, "queued": result.Queued, "skipped_overlap": result.SkippedOverlap, "already_recorded": result.AlreadyRecorded}); err != nil {
+		return result, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func firstBackfillOccurrence(spec scheduler.Spec, from time.Time) (time.Time, bool, error) {
+	if err := scheduler.Validate(spec); err != nil {
+		return time.Time{}, false, err
+	}
+	loc, err := time.LoadLocation(spec.Timezone)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	switch spec.Kind {
+	case scheduler.KindOnce:
+		at := spec.OnceAt.UTC()
+		return at, !at.Before(from), nil
+	case scheduler.KindCron:
+		cursor := from.Add(-time.Nanosecond)
+		start := spec.StartsAt.In(loc)
+		if cursor.Before(start) {
+			cursor = start
+		}
+		return scheduler.NextOccurrence(spec, cursor)
+	case scheduler.KindInterval:
+		start := spec.StartsAt.UTC()
+		if !start.Before(from) {
+			return start, true, nil
+		}
+		elapsed := from.Sub(start)
+		maxDuration := time.Duration(1<<63 - 1)
+		if elapsed > maxDuration-spec.Interval {
+			return time.Time{}, false, errors.New("schedule interval is too old for safe backfill calculation")
+		}
+		steps := elapsed / spec.Interval
+		if elapsed%spec.Interval != 0 {
+			steps++
+		}
+		return start.Add(steps * spec.Interval), true, nil
+	default:
+		return time.Time{}, false, fmt.Errorf("unsupported schedule kind %q", spec.Kind)
+	}
 }
 
 func (s *Store) CreateSchedule(ctx context.Context, input ScheduleInput) (Schedule, error) {

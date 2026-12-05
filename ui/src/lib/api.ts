@@ -117,6 +117,7 @@ export interface ScheduledOccurrence {
   id: string; schedule_id: string; occurrence_at: string; state: string;
   workflow_run_id?: string | null; reason?: string; created_at: string;
 }
+export interface BackfillResult { schedule_id: string; from: string; through: string; queued: number; skipped_overlap: number; already_recorded: number }
 
 export class ApiError extends Error {
   status: number;
@@ -318,5 +319,8 @@ export class IntervalisApi {
   }
   setScheduleEnabled(id: string, enabled: boolean): Promise<ScheduleRecord> {
     return this.request('/schedules/' + encodeURIComponent(id) + '/enabled', { method: 'POST', body: JSON.stringify({ enabled }) });
+  }
+  backfillSchedule(id: string, input: { from: string; through: string; limit: number }): Promise<BackfillResult> {
+    return this.request('/schedules/' + encodeURIComponent(id) + '/backfill', { method: 'POST', body: JSON.stringify(input) });
   }
 }

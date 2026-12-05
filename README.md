@@ -11,6 +11,7 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. This reposi
 - Start manual workflow runs; independent tasks and dependencies are queued durably and workflow state advances transactionally.
 - Create cron, fixed interval, and one-time schedules pinned to published workflow versions; configure timezone, catch-up/skip, overlap policy, and concurrency; inspect occurrence history and pause/resume schedules.
 - Preview a bounded set of nominal schedule occurrences before creation, and inspect authenticated Runner capacity and admission telemetry from the Runs screen.
+- Request an explicit historical schedule backfill over a half-open range of up to 31 days and 100 nominal occurrences; occurrence identity is idempotent and overlap limits remain in force.
 - Administrators can provision instance-wide admin/operator/viewer accounts, reset passwords, deactivate accounts, and inspect the account audit trail. Viewers are read-only for public mutations.
 - Recover schedule cursors after downtime and coalesce excess stale occurrences into bounded summary rows.
 - Atomically claim queued work with a lease and fencing token.
@@ -19,7 +20,7 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. This reposi
 - Cancel queued ad-hoc runs or individual workflow task attempts immediately, or request termination of a running attempt; a running request remains pending until Runner confirms container termination and persists the result.
 - Serve the compiled frontend from Core with no persistent Node.js process.
 
-Execution uses one aggregate slot by default and represents uncertain outcomes as `unknown` instead of automatically replaying them. Cancellation is available for ad-hoc runs and individual workflow task attempts; cancellation of an entire workflow and operator reconciliation actions are not implemented yet. All accounts currently share the same instance data; workspaces and workspace isolation are not implemented. Provision accounts only for people trusted with every resource in the instance. Retry/rerun, backfill, task input/output mappings, connections/secrets, artifacts, structured outputs, retention administration, and multi-runner registration also remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
+Execution uses one aggregate slot by default and represents uncertain outcomes as `unknown` instead of automatically replaying them. Cancellation is available for ad-hoc runs and individual workflow task attempts; cancellation of an entire workflow and operator reconciliation actions are not implemented yet. Historical backfill is bounded and respects overlap policy, but richer range previews and calendar exceptions are not implemented. All accounts currently share the same instance data; workspaces and workspace isolation are not implemented. Provision accounts only for people trusted with every resource in the instance. Retry/rerun, task input/output mappings, connections/secrets, artifacts, structured outputs, retention administration, and multi-runner registration also remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
 
 ## Requirements
 
