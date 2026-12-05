@@ -195,7 +195,12 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if addMembership.Code != http.StatusNoContent {
 		t.Fatalf("administrator could not grant workspace membership: %d %s", addMembership.Code, addMembership.Body.String())
 	}
-	workspaceAudit := request(http.MethodGet, "/api/v1/workspace/audit-events", "", viewerSession)
+	workspaceAuditRequest := httptest.NewRequest(http.MethodGet, "/api/v1/workspace/audit-events", nil)
+	workspaceAuditRequest.Header.Set("X-Intervalis-Workspace-ID", workspacePayload.Workspace.ID.String())
+	workspaceAuditRequest.AddCookie(viewerSession)
+	workspaceAuditResponse := httptest.NewRecorder()
+	handler.ServeHTTP(workspaceAuditResponse, workspaceAuditRequest)
+	workspaceAudit := workspaceAuditResponse
 	if workspaceAudit.Code != http.StatusOK || !strings.Contains(workspaceAudit.Body.String(), "workspace.member_updated") {
 		t.Fatalf("workspace member could not inspect scoped audit history: %d %s", workspaceAudit.Code, workspaceAudit.Body.String())
 	}
@@ -218,23 +223,32 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if denied := request(http.MethodPost, "/api/v1/workflow-runs/"+uuid.NewString()+"/cancel", "{}", viewerSession, viewerCSRF); denied.Code != http.StatusForbidden {
 		t.Fatalf("viewer could request workflow cancellation: %d %s", denied.Code, denied.Body.String())
 	}
+	privateWorkspace, err := st.CreateWorkspace(ctx, userPayload.User.ID, "Private workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignWorkspaceCtx := store.WithWorkspace(ctx, privateWorkspace)
+	foreignAttempt, err := st.Create(foreignWorkspaceCtx, "python@sha256:"+strings.Repeat("a", 64), "print('private')", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cancellable, err := st.Create(ctx, "python@sha256:"+strings.Repeat("a", 64), "print('cancel me')", 30)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreignRunRead := httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+cancellable.ID.String(), nil)
-	foreignRunRead.Header.Set("X-Intervalis-Workspace-ID", workspacePayload.Workspace.ID.String())
+	foreignRunRead := httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+foreignAttempt.ID.String(), nil)
+	foreignRunRead.Header.Set("X-Intervalis-Workspace-ID", privateWorkspace.ID.String())
 	foreignRunRead.AddCookie(viewerSession)
 	foreignRunReadResponse := httptest.NewRecorder()
 	handler.ServeHTTP(foreignRunReadResponse, foreignRunRead)
 	if foreignRunReadResponse.Code != http.StatusNotFound {
 		t.Fatalf("viewer read a run by foreign workspace ID: %d %s", foreignRunReadResponse.Code, foreignRunReadResponse.Body.String())
 	}
-	foreignRunCancel := httptest.NewRequest(http.MethodPost, "/api/v1/runs/"+cancellable.ID.String()+"/cancel", strings.NewReader(`{}`))
+	foreignRunCancel := httptest.NewRequest(http.MethodPost, "/api/v1/runs/"+foreignAttempt.ID.String()+"/cancel", strings.NewReader(`{}`))
 	foreignRunCancel.Header.Set("Content-Type", "application/json")
 	foreignRunCancel.Header.Set("Origin", origin)
 	foreignRunCancel.Header.Set(csrfHeaderName, viewerCSRF.Value)
-	foreignRunCancel.Header.Set("X-Intervalis-Workspace-ID", workspacePayload.Workspace.ID.String())
+	foreignRunCancel.Header.Set("X-Intervalis-Workspace-ID", privateWorkspace.ID.String())
 	foreignRunCancel.AddCookie(viewerSession)
 	foreignRunCancel.AddCookie(viewerCSRF)
 	foreignRunCancelResponse := httptest.NewRecorder()

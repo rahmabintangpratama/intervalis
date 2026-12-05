@@ -314,7 +314,7 @@ func (s *Store) CreateSchedule(ctx context.Context, input ScheduleInput) (Schedu
 	}
 	query = `INSERT INTO schedules(workspace_id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at) VALUES($1,$2,$3,$4,$5,NULLIF($6,0),$7,$8,$9,$10,$11,$12,$13,$14,$15)`
 	args = []any{workspace, input.Name, input.WorkflowVersionID, input.Kind, input.CronExpression, input.IntervalSeconds, input.Timezone, input.StartsAt, input.OnceAt, input.MisfirePolicy, input.MisfireGraceSeconds, input.CatchupLimit, input.OverlapPolicy, input.MaxConcurrent, next}
-	result, err := scanSchedule(tx.QueryRow(ctx, query+` RETURNING id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at`, args...))
+	result, err := scanSchedule(tx.QueryRow(ctx, query+` RETURNING id,name,workflow_version_id,kind,cron_expression,interval_seconds,timezone,starts_at,once_at,misfire_policy,misfire_grace_seconds,catchup_limit,overlap_policy,max_concurrent,next_run_at,enabled,created_at,updated_at,catchup_progress`, args...))
 	if err != nil {
 		return Schedule{}, err
 	}

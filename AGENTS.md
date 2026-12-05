@@ -18,6 +18,7 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. `docs/PRODU
 - Keep Intervalis general-purpose; do not add unnecessary references to private products, organizations, or environments. Preserve unrelated workspace changes and never alter external production systems, user data, or the Doop canvas.
 - Write repository content in English. Other languages belong in an intentional i18n implementation.
 - Use synthetic data and disposable environments for destructive, failure, security, and resource tests.
+- Apply isolation requirements to the activity that needs them: specialized third-party security-audit procedures do not restrict ordinary development, functional tests, or non-destructive verification. If an audit-specific environment is unavailable, record that scope and continue other authorized work; never bypass actual host or sandbox controls.
 - Test changed behavior and integration boundaries. Report passed, failed, skipped, blocked, and unverified checks accurately.
 - Review rendered UI at desktop/tablet/mobile sizes and both themes; source inspection alone is not UI verification.
 - Follow `docs/DESIGN.md` and applicable session-provided Anti-Slop guidance for interface and user-facing copy. Verify actual rendered screens; automated checks do not replace visual review.

@@ -4,7 +4,7 @@
   export let value = '';
   export let id = '';
   export let ariaLabel: string | undefined = undefined;
-  export let autocomplete = 'off';
+  export let autocomplete: import('svelte/elements').HTMLInputAttributes['autocomplete'] = 'off';
   export let minlength: number | undefined = undefined;
   export let required = false;
   export let disabled = false;
