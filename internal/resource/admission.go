@@ -72,7 +72,7 @@ func DefaultTaskLimits() TaskLimits {
 }
 
 func (l TaskLimits) Validate() bool {
-	return l.MemoryBytes > 0 && l.MemoryBytes <= 256*MiB && finitePositive(l.CPUCores) && l.CPUCores <= 0.25 && l.PIDLimit > 0 && l.PIDLimit <= 256 && l.TmpfsBytes > 0 && l.TmpfsBytes <= 64*MiB
+	return l.MemoryBytes > 0 && l.MemoryBytes <= 256*MiB && finitePositive(l.CPUCores) && l.CPUCores >= 0.01 && l.CPUCores <= 0.25 && l.PIDLimit > 0 && l.PIDLimit <= 256 && l.TmpfsBytes > 0 && l.TmpfsBytes <= 64*MiB
 }
 
 // PolicyForProfile requires explicit opt-in for a missing host PSI fallback.

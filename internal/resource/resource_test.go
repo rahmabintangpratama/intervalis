@@ -16,6 +16,7 @@ func TestDefaultTaskLimitsAreValidAndBounded(t *testing.T) {
 		{},
 		{MemoryBytes: 512 * MiB, CPUCores: 0.10, PIDLimit: 64, TmpfsBytes: 16 * MiB},
 		{MemoryBytes: 128 * MiB, CPUCores: 1, PIDLimit: 64, TmpfsBytes: 16 * MiB},
+		{MemoryBytes: 128 * MiB, CPUCores: 0.001, PIDLimit: 64, TmpfsBytes: 16 * MiB},
 		{MemoryBytes: 128 * MiB, CPUCores: 0.10, PIDLimit: 0, TmpfsBytes: 16 * MiB},
 		{MemoryBytes: 128 * MiB, CPUCores: 0.10, PIDLimit: 64, TmpfsBytes: 128 * MiB},
 	} {

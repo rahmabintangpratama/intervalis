@@ -224,7 +224,7 @@ func TestCancellationBeforeOutputMarkerStaysCancelled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"--pids-limit=64", "--memory=134217728", "--memory-swap=134217728", "--cpus=0.10", "size=16777216"} {
+	for _, expected := range []string{"--pids-limit=64", "--memory=134217728", "--memory-swap=134217728", "--cpus=0.1", "size=16777216"} {
 		if !strings.Contains(string(args), expected) {
 			t.Errorf("Runner did not apply claimed task limit %q in Docker args: %s", expected, args)
 		}
