@@ -122,7 +122,7 @@ func main() {
 		logger.Error("configuration failed", "error", err)
 		os.Exit(2)
 	}
-	r := &runner{cfg: cfg, client: &http.Client{Timeout: 10 * time.Second}, logger: logger}
+	r := &runner{cfg: cfg, client: newRunnerHTTPClient(10 * time.Second), logger: logger}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	logger.Info("runner started", "runner_id", cfg.RunnerID, "core", cfg.RunnerAddr)
@@ -133,6 +133,18 @@ func main() {
 				break
 			}
 		}
+	}
+}
+
+// Runner requests carry a private bearer credential and may contain artifact
+// bytes. Never follow redirects, especially HTTPS-to-HTTP redirects that could
+// disclose either to an unencrypted endpoint.
+func newRunnerHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 }
 

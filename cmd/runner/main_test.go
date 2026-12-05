@@ -26,6 +26,41 @@ import (
 	"github.com/intervalis/intervalis/internal/store"
 )
 
+func TestRunnerHTTPClientDoesNotFollowRedirects(t *testing.T) {
+	var targetRequests atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetRequests.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		t.Errorf("redirect target received credentials or body: authorization=%q body=%q", r.Header.Get("Authorization"), body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	client := newRunnerHTTPClient(5 * time.Second)
+	client.Transport = origin.Client().Transport
+	req, err := http.NewRequest(http.MethodPost, origin.URL, strings.NewReader("synthetic-artifact-bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer synthetic-runner-token")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("redirect response status=%d, want %d", resp.StatusCode, http.StatusTemporaryRedirect)
+	}
+	if got := targetRequests.Load(); got != 0 {
+		t.Fatalf("redirect target received %d requests, want none", got)
+	}
+}
+
 func TestArtifactArchiveUploadsRegularFileWithFencedIdentity(t *testing.T) {
 	var uploads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
