@@ -122,7 +122,8 @@ func TestDeleteEmptyWorkspacePreservesAuditAndProtectsResourcesPostgres(t *testi
 	defer func() { _, _ = rootPool.Exec(context.Background(), `DROP SCHEMA `+schema+` CASCADE`) }()
 	schemaConfig := rootConfig.Copy()
 	schemaConfig.ConnConfig.RuntimeParams["search_path"] = schema
-	schemaConfig.ConnConfig.RuntimeParams["application_name"] = "intervalis_workspace_delete_test"
+	applicationName := "iv_wsdel_" + strings.TrimPrefix(schema, "workspace_delete_test_")
+	schemaConfig.ConnConfig.RuntimeParams["application_name"] = applicationName
 	pool, err := pgxpool.NewWithConfig(ctx, schemaConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -206,7 +207,7 @@ func TestDeleteEmptyWorkspacePreservesAuditAndProtectsResourcesPostgres(t *testi
 	waiting := false
 	for time.Now().Before(deadline) {
 		var count int
-		if err := rootPool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE application_name='intervalis_workspace_delete_test' AND wait_event_type='Lock'`).Scan(&count); err != nil {
+		if err := rootPool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock'`, applicationName).Scan(&count); err != nil {
 			t.Fatal(err)
 		}
 		if count > 0 {
@@ -217,7 +218,12 @@ func TestDeleteEmptyWorkspacePreservesAuditAndProtectsResourcesPostgres(t *testi
 	}
 	if !waiting {
 		_ = resourceTx.Rollback(ctx)
-		t.Fatalf("workspace deletion did not wait for an in-flight resource insert")
+		select {
+		case deleteErr := <-deleteResult:
+			t.Fatalf("workspace deletion did not wait for an in-flight resource insert; it returned %v after rollback", deleteErr)
+		case <-ctx.Done():
+			t.Fatalf("workspace deletion did not wait for an in-flight resource insert; its goroutine did not settle before the database test deadline: %v", ctx.Err())
+		}
 	}
 	if err := resourceTx.Commit(ctx); err != nil {
 		t.Fatal(err)
