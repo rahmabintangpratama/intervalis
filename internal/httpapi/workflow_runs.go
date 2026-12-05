@@ -17,6 +17,36 @@ type startWorkflowRequest struct {
 func RegisterWorkflowRunRoutes(mux *http.ServeMux, s *Server) {
 	mux.Handle("POST /api/v1/workflow-versions/{id}/runs", s.public(s.operatorOnly(http.HandlerFunc(s.startWorkflowRun))))
 	mux.Handle("GET /api/v1/workflow-runs/{id}", s.public(http.HandlerFunc(s.getWorkflowRun)))
+	mux.Handle("POST /api/v1/workflow-runs/{id}/cancel", s.public(s.operatorOnly(http.HandlerFunc(s.cancelWorkflowRun))))
+}
+
+func (s *Server) cancelWorkflowRun(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid workflow run id")
+		return
+	}
+	actor, ok := r.Context().Value(authUserContextKey{}).(store.AuthUser)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	ctx, cancel := httpTimeout(r, 10*time.Second)
+	defer cancel()
+	state, err := s.Store.RequestWorkflowCancel(ctx, id, actor.ID)
+	if store.IsNoRows(err) {
+		writeError(w, http.StatusNotFound, "workflow run not found")
+		return
+	}
+	if errors.Is(err, store.ErrNotCancelable) {
+		writeError(w, http.StatusConflict, "workflow run is already terminal")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not request workflow cancellation")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "state": state})
 }
 
 func (s *Server) startWorkflowRun(w http.ResponseWriter, r *http.Request) {

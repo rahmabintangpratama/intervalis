@@ -190,11 +190,53 @@ func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (
 	}
 	// An expired lease cannot prove whether external side effects occurred. Mark
 	// it unknown for explicit reconciliation instead of silently replaying it.
-	staleRows, err := tx.Query(ctx, `SELECT id,workflow_task_run_id,state FROM execution_attempts
-		WHERE state IN ('running','cancel_requested') AND lease_until < clock_timestamp()
-		ORDER BY lease_until,id FOR UPDATE SKIP LOCKED LIMIT 32`)
+	candidateRows, err := tx.Query(ctx, `SELECT e.id,task.workflow_run_id FROM execution_attempts e
+		LEFT JOIN workflow_task_runs task ON task.id=e.workflow_task_run_id
+		WHERE e.state IN ('running','cancel_requested') AND e.lease_until < clock_timestamp()
+		ORDER BY e.lease_until,e.id LIMIT 32`)
 	if err != nil {
 		return Attempt{}, err
+	}
+	type staleCandidate struct {
+		id    uuid.UUID
+		runID uuid.NullUUID
+	}
+	candidates := make([]staleCandidate, 0)
+	for candidateRows.Next() {
+		var item staleCandidate
+		if err := candidateRows.Scan(&item.id, &item.runID); err != nil {
+			candidateRows.Close()
+			return Attempt{}, err
+		}
+		candidates = append(candidates, item)
+	}
+	if err := candidateRows.Err(); err != nil {
+		candidateRows.Close()
+		return Attempt{}, err
+	}
+	candidateRows.Close()
+	// Completion locks the workflow row before its attempt. Lock candidate
+	// parents in stable order before stale attempts to keep recovery consistent.
+	runIDs := make([]uuid.UUID, 0)
+	seenRuns := make(map[uuid.UUID]struct{})
+	for _, item := range candidates {
+		if item.runID.Valid {
+			if _, ok := seenRuns[item.runID.UUID]; !ok {
+				seenRuns[item.runID.UUID] = struct{}{}
+				runIDs = append(runIDs, item.runID.UUID)
+			}
+		}
+	}
+	sort.Slice(runIDs, func(i, j int) bool { return runIDs[i].String() < runIDs[j].String() })
+	for _, runID := range runIDs {
+		var lockedID uuid.UUID
+		if err := tx.QueryRow(ctx, `SELECT id FROM workflow_runs WHERE id=$1 FOR UPDATE`, runID).Scan(&lockedID); err != nil {
+			return Attempt{}, err
+		}
+	}
+	staleIDs := make([]uuid.UUID, len(candidates))
+	for i, item := range candidates {
+		staleIDs[i] = item.id
 	}
 	type staleAttempt struct {
 		id     uuid.UUID
@@ -202,19 +244,27 @@ func (s *Store) Claim(ctx context.Context, runner string, lease time.Duration) (
 		state  string
 	}
 	stale := make([]staleAttempt, 0)
-	for staleRows.Next() {
-		var item staleAttempt
-		if err := staleRows.Scan(&item.id, &item.taskID, &item.state); err != nil {
+	if len(staleIDs) > 0 {
+		staleRows, err := tx.Query(ctx, `SELECT id,workflow_task_run_id,state FROM execution_attempts
+			WHERE id=ANY($1::uuid[]) AND state IN ('running','cancel_requested') AND lease_until < clock_timestamp()
+			ORDER BY lease_until,id FOR UPDATE SKIP LOCKED`, staleIDs)
+		if err != nil {
+			return Attempt{}, err
+		}
+		for staleRows.Next() {
+			var item staleAttempt
+			if err := staleRows.Scan(&item.id, &item.taskID, &item.state); err != nil {
+				staleRows.Close()
+				return Attempt{}, err
+			}
+			stale = append(stale, item)
+		}
+		if err := staleRows.Err(); err != nil {
 			staleRows.Close()
 			return Attempt{}, err
 		}
-		stale = append(stale, item)
-	}
-	if err := staleRows.Err(); err != nil {
 		staleRows.Close()
-		return Attempt{}, err
 	}
-	staleRows.Close()
 	for _, item := range stale {
 		message := "lease expired; outcome requires reconciliation"
 		if item.state == "cancel_requested" {
@@ -294,6 +344,18 @@ func (s *Store) RequestCancel(ctx context.Context, id, actor uuid.UUID) (string,
 		return "", err
 	}
 	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(716927104884)`); err != nil {
+		return "", err
+	}
+	var workflowRunID uuid.NullUUID
+	if err := tx.QueryRow(ctx, `SELECT task.workflow_run_id FROM execution_attempts attempt LEFT JOIN workflow_task_runs task ON task.id=attempt.workflow_task_run_id WHERE attempt.id=$1`, id).Scan(&workflowRunID); err != nil {
+		return "", err
+	}
+	if workflowRunID.Valid {
+		if err := tx.QueryRow(ctx, `SELECT id FROM workflow_runs WHERE id=$1 FOR UPDATE`, workflowRunID.UUID).Scan(&workflowRunID.UUID); err != nil {
+			return "", err
+		}
+	}
 	var state string
 	var taskID uuid.NullUUID
 	err = tx.QueryRow(ctx, `SELECT state,workflow_task_run_id FROM execution_attempts WHERE id=$1 FOR UPDATE`, id).Scan(&state, &taskID)
@@ -355,6 +417,15 @@ func (s *Store) Complete(ctx context.Context, id uuid.UUID, runner string, fence
 		return err
 	}
 	defer tx.Rollback(ctx)
+	var workflowRunID uuid.NullUUID
+	if err := tx.QueryRow(ctx, `SELECT task.workflow_run_id FROM execution_attempts attempt LEFT JOIN workflow_task_runs task ON task.id=attempt.workflow_task_run_id WHERE attempt.id=$1`, id).Scan(&workflowRunID); err != nil {
+		return err
+	}
+	if workflowRunID.Valid {
+		if err := tx.QueryRow(ctx, `SELECT id FROM workflow_runs WHERE id=$1 FOR UPDATE`, workflowRunID.UUID).Scan(&workflowRunID.UUID); err != nil {
+			return err
+		}
+	}
 	var a Attempt
 	var taskID uuid.NullUUID
 	var leaseValid bool

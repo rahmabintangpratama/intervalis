@@ -524,6 +524,21 @@
     });
   }
 
+  function askToCancelWorkflowRun() {
+    if (!canOperate || !workflowRun || !['queued', 'running'].includes(workflowRun.state)) return;
+    requestConfirmation({
+      title: 'Cancel this workflow run?',
+      description: 'Intervalis will prevent new dependent tasks from starting, cancel queued tasks, and request Runner termination for active attempts.',
+      resource: workflowRun.id,
+      consequence: 'The run remains in cancellation requested state until active containers stop and their outcomes are persisted. External side effects cannot be rolled back.',
+      confirmLabel: 'Request workflow cancellation'
+    }, async () => {
+      await api.cancelWorkflowRun(workflowRun!.id);
+      workflowRun = await api.getWorkflowRun(workflowRun!.id);
+      scheduleWorkflowRunPoll(workflowRun!.id);
+    });
+  }
+
   function scheduleWorkflowRunPoll(id: string) {
     if (workflowRunTimer) clearTimeout(workflowRunTimer);
     if (path !== '/workflow-runs/' + id) return;
@@ -585,9 +600,9 @@
 
   {#if loading}<div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading {resource}</span></div>
   {:else if resource === 'workflow-runs' && workflowRun}
-    <div class="definition-detail-heading run-detail-heading"><div class="run-identifiers"><div><span class="eyebrow">Workflow run</span><IdentifierValue value={workflowRun.id} label="workflow run ID" /></div><p class="detail-subtitle">Created {timeLabel(workflowRun.created_at)}</p><div><span class="eyebrow">Workflow version</span><IdentifierValue value={workflowRun.workflow_version_id} label="workflow version ID" /></div></div><div class="definition-actions"><button class="button quiet" onclick={refreshWorkflowRun}>Refresh</button><button class="button quiet" onclick={() => navigate('/workflows')}>All workflows</button></div></div>
+    <div class="definition-detail-heading run-detail-heading"><div class="run-identifiers"><div><span class="eyebrow">Workflow run</span><IdentifierValue value={workflowRun.id} label="workflow run ID" /></div><p class="detail-subtitle">Created {timeLabel(workflowRun.created_at)}</p><div><span class="eyebrow">Workflow version</span><IdentifierValue value={workflowRun.workflow_version_id} label="workflow version ID" /></div></div><div class="definition-actions">{#if canOperate && ['queued','running'].includes(workflowRun.state)}<button class="button danger" onclick={askToCancelWorkflowRun}>Cancel workflow</button>{/if}<button class="button quiet" onclick={refreshWorkflowRun}>Refresh</button><button class="button quiet" onclick={() => navigate('/workflows')}>All workflows</button></div></div>
     <section class="run-summary">
-      <div><span class="eyebrow">Workflow run state</span><span class="state-text large" class:success={workflowRun.state === 'succeeded'} class:danger={workflowRun.state === 'failed'} class:running={['queued','running'].includes(workflowRun.state)}><span class="state-dot"></span>{workflowRun.state.replaceAll('_', ' ')}</span></div>
+      <div><span class="eyebrow">Workflow run state</span><span class="state-text large" class:success={workflowRun.state === 'succeeded'} class:danger={workflowRun.state === 'failed'} class:running={['queued','running','cancel_requested'].includes(workflowRun.state)}><span class="state-dot"></span>{workflowRun.state.replaceAll('_', ' ')}</span></div>
       <div><span class="eyebrow">Started</span><span>{timeLabel(workflowRun.started_at)}</span></div>
       <div><span class="eyebrow">Finished</span><span>{timeLabel(workflowRun.finished_at)}</span></div>
     </section>

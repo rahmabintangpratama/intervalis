@@ -153,6 +153,9 @@ func TestPostgresCancellationRequestAndRunnerAcknowledgement(t *testing.T) {
 	if err != nil || unknown.State != "unknown" || !strings.Contains(unknown.Error, "termination was confirmed") {
 		t.Fatalf("expired cancellation was not preserved as unknown: %#v, %v", unknown, err)
 	}
+	if err := st.Complete(ctx, claimedNext.ID, claimedNext.RunnerID, claimedNext.FencingToken, "succeeded", &exitCode, "done", "", 1024); err != nil {
+		t.Fatalf("complete recovery fixture: %v", err)
+	}
 
 	image := "python:3.12-alpine@sha256:" + strings.Repeat("e", 64)
 	script, err := st.CreateScript(ctx, ScriptInput{Name: "cancellation-fixture", Runtime: "python", Image: image, Source: "print('task')"})
@@ -203,5 +206,84 @@ func TestPostgresCancellationRequestAndRunnerAcknowledgement(t *testing.T) {
 	}
 	if states["first"] != "cancelled" || states["dependent"] != "skipped" {
 		t.Fatalf("cancelled task did not stop its dependency chain: %#v", states)
+	}
+
+	wideWorkflow, err := st.CreateWorkflow(ctx, WorkflowInput{Name: "workflow-cancel-fixture", Definition: workflow.Definition{Tasks: []workflow.Task{
+		{ID: "active", Name: "Active task", ScriptVersionID: scriptVersion.ID.String()},
+		{ID: "queued", Name: "Independent queued task", ScriptVersionID: scriptVersion.ID.String()},
+		{ID: "waiting", Name: "Dependent waiting task", ScriptVersionID: scriptVersion.ID.String(), DependsOn: []string{"active"}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wideVersion, err := st.PublishWorkflow(ctx, wideWorkflow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	widesRun, err := st.StartWorkflow(ctx, wideVersion.ID, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeRun, err := st.Claim(ctx, "runner-workflow-cancel-test", time.Minute)
+	if err != nil || activeRun.WorkflowTaskRunID == uuid.Nil {
+		t.Fatalf("claim workflow task: %#v, %v", activeRun, err)
+	}
+	state, err = st.RequestWorkflowCancel(ctx, widesRun.ID, actor)
+	if err != nil || state != "cancel_requested" {
+		t.Fatalf("workflow cancellation state = %q, %v", state, err)
+	}
+	if repeat, repeatErr := st.RequestWorkflowCancel(ctx, widesRun.ID, actor); repeatErr != nil || repeat != "cancel_requested" {
+		t.Fatalf("workflow cancellation request was not idempotent: %q, %v", repeat, repeatErr)
+	}
+	requestedRun, err := st.GetWorkflowRun(ctx, widesRun.ID)
+	if err != nil || requestedRun.State != "cancel_requested" {
+		t.Fatalf("workflow did not expose pending cancellation: %#v, %v", requestedRun, err)
+	}
+	wideStates := map[string]string{}
+	for _, task := range requestedRun.Tasks {
+		wideStates[task.TaskKey] = task.State
+	}
+	if wideStates["active"] != "cancel_requested" || wideStates["queued"] != "cancelled" || wideStates["waiting"] != "cancelled" {
+		t.Fatalf("workflow cancellation did not cover active, queued, and waiting tasks: %#v", wideStates)
+	}
+	stopRequested, err = st.Heartbeat(ctx, activeRun.ID, activeRun.RunnerID, activeRun.FencingToken, time.Minute)
+	if err != nil || !stopRequested {
+		t.Fatalf("active workflow heartbeat did not receive cancellation: %t, %v", stopRequested, err)
+	}
+	if err := st.Complete(ctx, activeRun.ID, activeRun.RunnerID, activeRun.FencingToken, "succeeded", &exitCode, "finished before cancellation was observed", "", 1024); err != nil {
+		t.Fatalf("persist observed workflow task completion: %v", err)
+	}
+	finishedRun, err := st.GetWorkflowRun(ctx, widesRun.ID)
+	if err != nil || finishedRun.State != "cancelled" || finishedRun.FinishedAt == nil {
+		t.Fatalf("workflow cancellation did not finish after the final active task: %#v, %v", finishedRun, err)
+	}
+	finishedStates := map[string]string{}
+	for _, task := range finishedRun.Tasks {
+		finishedStates[task.TaskKey] = task.State
+	}
+	if finishedStates["active"] != "succeeded" || finishedStates["waiting"] != "cancelled" {
+		t.Fatalf("workflow cancellation lost the observed task outcome or started a dependent task: %#v", finishedStates)
+	}
+
+	uncertainRun, err := st.StartWorkflow(ctx, wideVersion.ID, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncertainActive, err := st.Claim(ctx, "runner-workflow-cancel-test", time.Minute)
+	if err != nil || uncertainActive.WorkflowTaskRunID == uuid.Nil {
+		t.Fatalf("claim uncertain workflow task: %#v, %v", uncertainActive, err)
+	}
+	if state, err := st.RequestWorkflowCancel(ctx, uncertainRun.ID, actor); err != nil || state != "cancel_requested" {
+		t.Fatalf("request cancellation for uncertain workflow: %q, %v", state, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE execution_attempts SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1`, uncertainActive.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Claim(ctx, "runner-workflow-cancel-recovery", time.Minute); !IsNoRows(err) {
+		t.Fatalf("expected no new task after recovery, got %v", err)
+	}
+	uncertainWorkflow, err := st.GetWorkflowRun(ctx, uncertainRun.ID)
+	if err != nil || uncertainWorkflow.State != "unknown" {
+		t.Fatalf("workflow cancellation hid an uncertain active task: %#v, %v", uncertainWorkflow, err)
 	}
 }

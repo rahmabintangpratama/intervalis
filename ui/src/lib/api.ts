@@ -300,6 +300,9 @@ export class IntervalisApi {
   getWorkflowRun(id: string): Promise<WorkflowRunRecord> {
     return this.request('/workflow-runs/' + encodeURIComponent(id));
   }
+  cancelWorkflowRun(id: string): Promise<{ id: string; state: string }> {
+    return this.request('/workflow-runs/' + encodeURIComponent(id) + '/cancel', { method: 'POST', body: '{}' });
+  }
   async listSchedules(): Promise<ScheduleRecord[]> {
     const payload = await this.request<{ items?: ScheduleRecord[] }>('/schedules');
     return payload.items ?? [];

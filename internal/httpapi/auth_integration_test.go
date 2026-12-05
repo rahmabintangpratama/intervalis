@@ -170,6 +170,9 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if denied := request(http.MethodPost, "/api/v1/schedules/"+uuid.NewString()+"/backfill", `{"from":"2026-01-01T00:00:00Z","through":"2026-01-01T01:00:00Z","limit":1}`, viewerSession, viewerCSRF); denied.Code != http.StatusForbidden {
 		t.Fatalf("viewer could request a schedule backfill: %d %s", denied.Code, denied.Body.String())
 	}
+	if denied := request(http.MethodPost, "/api/v1/workflow-runs/"+uuid.NewString()+"/cancel", "{}", viewerSession, viewerCSRF); denied.Code != http.StatusForbidden {
+		t.Fatalf("viewer could request workflow cancellation: %d %s", denied.Code, denied.Body.String())
+	}
 	cancellable, err := st.Create(ctx, "python@sha256:"+strings.Repeat("a", 64), "print('cancel me')", 30)
 	if err != nil {
 		t.Fatal(err)

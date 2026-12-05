@@ -201,6 +201,103 @@ func (s *Store) GetWorkflowRun(ctx context.Context, id uuid.UUID) (WorkflowRun, 
 	return result, rows.Err()
 }
 
+// RequestWorkflowCancel prevents new dependency tasks from being queued and
+// requests cancellation of every active attempt in the workflow run.
+func (s *Store) RequestWorkflowCancel(ctx context.Context, id, actor uuid.UUID) (string, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	// Serialize with claims before locking the workflow row so no Runner can
+	// claim queued work from this run while cancellation is being materialized.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(716927104884)`); err != nil {
+		return "", err
+	}
+	var state string
+	if err := tx.QueryRow(ctx, `SELECT state FROM workflow_runs WHERE id=$1 FOR UPDATE`, id).Scan(&state); err != nil {
+		return "", err
+	}
+	if state == "cancel_requested" {
+		if err := tx.Commit(ctx); err != nil {
+			return "", err
+		}
+		return state, nil
+	}
+	if state != "queued" && state != "running" {
+		return state, ErrNotCancelable
+	}
+	rows, err := tx.Query(ctx, `SELECT e.id,e.state,e.workflow_task_run_id
+		FROM execution_attempts e JOIN workflow_task_runs task ON task.id=e.workflow_task_run_id
+		WHERE task.workflow_run_id=$1 AND e.state IN ('queued','running','cancel_requested')
+		ORDER BY e.id FOR UPDATE OF e`, id)
+	if err != nil {
+		return "", err
+	}
+	type activeAttempt struct {
+		id     uuid.UUID
+		state  string
+		taskID uuid.UUID
+	}
+	active := make([]activeAttempt, 0)
+	for rows.Next() {
+		var item activeAttempt
+		if err := rows.Scan(&item.id, &item.state, &item.taskID); err != nil {
+			rows.Close()
+			return "", err
+		}
+		active = append(active, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return "", err
+	}
+	rows.Close()
+	running := 0
+	for _, item := range active {
+		switch item.state {
+		case "queued":
+			if _, err := tx.Exec(ctx, `UPDATE execution_attempts SET state='cancelled',error='workflow cancellation requested before execution',finished_at=clock_timestamp() WHERE id=$1 AND state='queued'`, item.id); err != nil {
+				return "", err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE workflow_task_runs SET state='cancelled',error='workflow cancellation requested before execution',finished_at=clock_timestamp() WHERE id=$1 AND state IN ('queued','waiting')`, item.taskID); err != nil {
+				return "", err
+			}
+		case "running":
+			running++
+			if _, err := tx.Exec(ctx, `UPDATE execution_attempts SET state='cancel_requested' WHERE id=$1 AND state='running'`, item.id); err != nil {
+				return "", err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE workflow_task_runs SET state='cancel_requested' WHERE id=$1 AND state='running'`, item.taskID); err != nil {
+				return "", err
+			}
+		case "cancel_requested":
+			running++
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_task_runs SET state='cancelled',error='workflow cancellation requested before execution',finished_at=clock_timestamp() WHERE workflow_run_id=$1 AND state='waiting'`, id); err != nil {
+		return "", err
+	}
+	state = "cancelled"
+	if running > 0 {
+		state = "cancel_requested"
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET state=$2,error='workflow cancellation requested',finished_at=CASE WHEN $2='cancelled' THEN clock_timestamp() ELSE NULL END WHERE id=$1`, id, state); err != nil {
+		return "", err
+	}
+	action := "workflow_run.cancel_requested"
+	if state == "cancelled" {
+		action = "workflow_run.cancelled"
+	}
+	if err := insertAudit(ctx, tx, actor, action, "workflow_run", id.String(), map[string]any{"state": state, "active_attempts": running}); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return state, nil
+}
+
 func completeWorkflowTaskTx(ctx context.Context, tx pgx.Tx, taskRunID uuid.UUID, state string, exitCode *int, logs, message string) error {
 	var runID uuid.UUID
 	var taskKey string
@@ -237,6 +334,7 @@ func completeWorkflowTaskTx(ctx context.Context, tx pgx.Tx, taskRunID uuid.UUID,
 func queueReadyDependentsTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) error {
 	rows, err := tx.Query(ctx, `SELECT t.id,t.timeout_seconds FROM workflow_task_runs t
 		WHERE t.workflow_run_id=$1 AND t.state='waiting'
+		AND EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id=t.workflow_run_id AND r.state IN ('queued','running'))
 		AND cardinality(t.depends_on)>0
 		AND NOT EXISTS (
 			SELECT 1 FROM unnest(t.depends_on) AS dependency(task_key)
@@ -342,6 +440,10 @@ func skipBlockedDependentsTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID, fa
 
 func closeWorkflowRunIfTerminalTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) error {
 	var pending, failures, unknown, cancelled, skipped int
+	var runState string
+	if err := tx.QueryRow(ctx, `SELECT state FROM workflow_runs WHERE id=$1`, runID).Scan(&runState); err != nil {
+		return err
+	}
 	err := tx.QueryRow(ctx, `SELECT
 		count(*) FILTER (WHERE state IN ('waiting','queued','running','cancel_requested')),
 		count(*) FILTER (WHERE state IN ('failed','timed_out')),
@@ -358,6 +460,8 @@ func closeWorkflowRunIfTerminalTx(ctx context.Context, tx pgx.Tx, runID uuid.UUI
 	state := "succeeded"
 	if unknown > 0 {
 		state = "unknown"
+	} else if runState == "cancel_requested" {
+		state = "cancelled"
 	} else if failures > 0 {
 		state = "failed"
 	} else if cancelled > 0 {
@@ -365,6 +469,6 @@ func closeWorkflowRunIfTerminalTx(ctx context.Context, tx pgx.Tx, runID uuid.UUI
 	} else if skipped > 0 {
 		state = "failed"
 	}
-	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET state=$2,finished_at=COALESCE(finished_at,clock_timestamp()),error=CASE WHEN $2='failed' THEN 'one or more tasks failed or were skipped' WHEN $2='unknown' THEN 'one or more task outcomes are unknown' WHEN $2='cancelled' THEN 'one or more tasks were cancelled' ELSE error END WHERE id=$1 AND state IN ('queued','running')`, runID, state)
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET state=$2,finished_at=COALESCE(finished_at,clock_timestamp()),error=CASE WHEN $2='failed' THEN 'one or more tasks failed or were skipped' WHEN $2='unknown' THEN 'one or more task outcomes are unknown' WHEN $2='cancelled' THEN 'workflow cancellation completed' ELSE error END WHERE id=$1 AND state IN ('queued','running','cancel_requested')`, runID, state)
 	return err
 }
