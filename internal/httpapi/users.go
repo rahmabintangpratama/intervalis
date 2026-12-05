@@ -4,7 +4,9 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/intervalis/intervalis/internal/store"
@@ -154,9 +156,14 @@ func (s *Server) listWorkspaceAuditEvents(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "limit must be between 1 and 200")
 		return
 	}
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	if utf8.RuneCountInString(query) > 120 {
+		writeError(w, http.StatusBadRequest, "search query must be at most 120 characters")
+		return
+	}
 	ctx, cancel := httpTimeout(r, 5*time.Second)
 	defer cancel()
-	events, err := s.Store.ListWorkspaceAuditEvents(ctx, limit)
+	events, err := s.Store.SearchWorkspaceAuditEvents(ctx, limit, query)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not list workspace audit events")
 		return

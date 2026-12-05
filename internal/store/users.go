@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -175,6 +176,10 @@ func (s *Store) ListAuditEvents(ctx context.Context, limit int) ([]AuditEvent, e
 }
 
 func (s *Store) ListWorkspaceAuditEvents(ctx context.Context, limit int) ([]AuditEvent, error) {
+	return s.SearchWorkspaceAuditEvents(ctx, limit, "")
+}
+
+func (s *Store) SearchWorkspaceAuditEvents(ctx context.Context, limit int, query string) ([]AuditEvent, error) {
 	workspace, scoped := workspaceID(ctx)
 	if !scoped {
 		return nil, ErrWorkspaceAccess
@@ -182,9 +187,11 @@ func (s *Store) ListWorkspaceAuditEvents(ctx context.Context, limit int) ([]Audi
 	if limit < 1 || limit > 200 {
 		limit = 100
 	}
+	query = strings.TrimSpace(query)
 	rows, err := s.Pool.Query(ctx, `SELECT e.id,e.workspace_id,e.actor_user_id,COALESCE(u.email,''),e.action,e.target_type,e.target_id,e.details,e.created_at
 		FROM intervalis_audit_events e LEFT JOIN intervalis_users u ON u.id=e.actor_user_id
-		WHERE e.workspace_id=$1 ORDER BY e.created_at DESC,e.id DESC LIMIT $2`, workspace, limit)
+		WHERE e.workspace_id=$1 AND ($2='' OR position(lower($2) in lower(e.action))>0 OR position(lower($2) in lower(e.target_type))>0 OR position(lower($2) in lower(e.target_id))>0 OR position(lower($2) in lower(COALESCE(u.email,'')))>0 OR position(lower($2) in lower(e.details::text))>0)
+		ORDER BY e.created_at DESC,e.id DESC LIMIT $3`, workspace, query, limit)
 	if err != nil {
 		return nil, err
 	}

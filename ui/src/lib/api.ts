@@ -409,8 +409,8 @@ export class IntervalisApi {
     return this.request(`/runtime-profiles/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) });
   }
 
-  async listWorkspaceAuditEvents(limit = 100): Promise<AuditEvent[]> {
-    const payload = await this.request<{ items?: AuditEvent[] }>('/workspace/audit-events?limit=' + limit);
+  async listWorkspaceAuditEvents(limit = 100, query = ''): Promise<AuditEvent[]> {
+    const payload = await this.request<{ items?: AuditEvent[] }>('/workspace/audit-events?limit=' + limit + '&q=' + encodeURIComponent(query));
     return payload.items ?? [];
   }
 

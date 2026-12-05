@@ -219,6 +219,18 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if workspaceAudit.Code != http.StatusOK || !strings.Contains(workspaceAudit.Body.String(), "workspace.member_updated") || !strings.Contains(workspaceAudit.Body.String(), "workspace.renamed") || !strings.Contains(workspaceAudit.Body.String(), "old_name") || !strings.Contains(workspaceAudit.Body.String(), "new_name") {
 		t.Fatalf("workspace member could not inspect scoped audit history: %d %s", workspaceAudit.Code, workspaceAudit.Body.String())
 	}
+	searchRequest := httptest.NewRequest(http.MethodGet, "/api/v1/workspace/audit-events?q=workspace.renamed", nil)
+	searchRequest.Header.Set("X-Intervalis-Workspace-ID", workspacePayload.Workspace.ID.String())
+	searchRequest.AddCookie(viewerSession)
+	searchResponse := httptest.NewRecorder()
+	handler.ServeHTTP(searchResponse, searchRequest)
+	if searchResponse.Code != http.StatusOK || !strings.Contains(searchResponse.Body.String(), "workspace.renamed") || strings.Contains(searchResponse.Body.String(), "workspace.member_updated") {
+		t.Fatalf("workspace audit search did not filter events within its scope: %d %s", searchResponse.Code, searchResponse.Body.String())
+	}
+	longAuditSearch := request(http.MethodGet, "/api/v1/workspace/audit-events?q="+strings.Repeat("x", 121), "", viewerSession)
+	if longAuditSearch.Code != http.StatusBadRequest {
+		t.Fatalf("oversized workspace audit search returned %d, expected 400", longAuditSearch.Code)
+	}
 	lastOwnerRemoval := request(http.MethodDelete, "/api/v1/workspaces/"+defaultWorkspaceID.String()+"/members/"+userPayload.User.ID.String(), "", session, csrf)
 	if lastOwnerRemoval.Code != http.StatusConflict {
 		t.Fatalf("last workspace owner could be removed: %d %s", lastOwnerRemoval.Code, lastOwnerRemoval.Body.String())
