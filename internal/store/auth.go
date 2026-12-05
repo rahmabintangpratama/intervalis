@@ -52,6 +52,9 @@ func (s *Store) CreateInitialAdmin(ctx context.Context, email, passwordHash, tok
 		Scan(&user.ID, &user.Email, &user.Role); err != nil {
 		return AuthUser{}, err
 	}
+	if err = insertAudit(ctx, tx, user.ID, "auth.initial_admin_created", "user", user.ID.String(), map[string]string{"email": user.Email}); err != nil {
+		return AuthUser{}, err
+	}
 	if _, err = tx.Exec(ctx, `INSERT INTO intervalis_sessions(token_hash,user_id,csrf_hash,expires_at)
 		VALUES($1,$2,$3,$4)`, tokenHash, user.ID, csrfHash, expires); err != nil {
 		return AuthUser{}, err
@@ -65,7 +68,7 @@ func (s *Store) CreateInitialAdmin(ctx context.Context, email, passwordHash, tok
 func (s *Store) PasswordHashByEmail(ctx context.Context, email string) (AuthUser, string, error) {
 	var user AuthUser
 	var passwordHash string
-	err := s.Pool.QueryRow(ctx, `SELECT id,email,role,password_hash FROM intervalis_users WHERE lower(email)=lower($1)`, email).
+	err := s.Pool.QueryRow(ctx, `SELECT id,email,role,password_hash FROM intervalis_users WHERE lower(email)=lower($1) AND is_active`, email).
 		Scan(&user.ID, &user.Email, &user.Role, &passwordHash)
 	return user, passwordHash, err
 }
@@ -83,7 +86,7 @@ func (s *Store) GetSession(ctx context.Context, tokenHash string) (AuthSession, 
 	var session AuthSession
 	err := s.Pool.QueryRow(ctx, `SELECT u.id,u.email,u.role,s.csrf_hash,s.expires_at
 		FROM intervalis_sessions s JOIN intervalis_users u ON u.id=s.user_id
-		WHERE s.token_hash=$1 AND s.expires_at > clock_timestamp()`, tokenHash).
+		WHERE s.token_hash=$1 AND s.expires_at > clock_timestamp() AND u.is_active`, tokenHash).
 		Scan(&session.User.ID, &session.User.Email, &session.User.Role, &session.CSRFHash, &session.Expires)
 	return session, err
 }

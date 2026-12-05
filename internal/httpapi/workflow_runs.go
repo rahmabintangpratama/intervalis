@@ -15,7 +15,7 @@ type startWorkflowRequest struct {
 }
 
 func RegisterWorkflowRunRoutes(mux *http.ServeMux, s *Server) {
-	mux.Handle("POST /api/v1/workflow-versions/{id}/runs", s.public(http.HandlerFunc(s.startWorkflowRun)))
+	mux.Handle("POST /api/v1/workflow-versions/{id}/runs", s.public(s.operatorOnly(http.HandlerFunc(s.startWorkflowRun))))
 	mux.Handle("GET /api/v1/workflow-runs/{id}", s.public(http.HandlerFunc(s.getWorkflowRun)))
 }
 

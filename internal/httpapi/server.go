@@ -54,7 +54,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/login", s.authLogin)
 	mux.Handle("POST /api/v1/auth/logout", s.public(http.HandlerFunc(s.authLogout)))
 	mux.Handle("GET /api/v1/auth/me", s.public(http.HandlerFunc(s.authMe)))
-	mux.Handle("POST /api/v1/runs", s.public(http.HandlerFunc(s.createRun)))
+	mux.Handle("GET /api/v1/users", s.public(s.adminOnly(http.HandlerFunc(s.listUsers))))
+	mux.Handle("POST /api/v1/users", s.public(s.adminOnly(http.HandlerFunc(s.createUser))))
+	mux.Handle("PATCH /api/v1/users/{id}", s.public(s.adminOnly(http.HandlerFunc(s.updateUser))))
+	mux.Handle("GET /api/v1/audit-events", s.public(s.adminOnly(http.HandlerFunc(s.listAuditEvents))))
+	mux.Handle("POST /api/v1/runs", s.public(s.operatorOnly(http.HandlerFunc(s.createRun))))
 	mux.Handle("GET /api/v1/runtime-images", s.public(http.HandlerFunc(s.runtimeImages)))
 	mux.Handle("GET /api/v1/runs", s.public(http.HandlerFunc(s.listRuns)))
 	mux.Handle("GET /api/v1/runs/{id}", s.public(http.HandlerFunc(s.getRun)))
@@ -140,6 +144,28 @@ func (s *Server) public(next http.Handler) http.Handler {
 			}
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authUserContextKey{}, session.User)))
+	})
+}
+
+func (s *Server) operatorOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, ok := r.Context().Value(authUserContextKey{}).(store.AuthUser)
+		if !ok || (user.Role != "admin" && user.Role != "operator") {
+			writeError(w, http.StatusForbidden, "operator role required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) adminOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, ok := r.Context().Value(authUserContextKey{}).(store.AuthUser)
+		if !ok || user.Role != "admin" {
+			writeError(w, http.StatusForbidden, "administrator role required")
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 func (s *Server) runner(next http.Handler) http.Handler { return bearer(s.Config.RunnerToken, next) }

@@ -13,11 +13,11 @@ import (
 // RegisterScheduleRoutes registers the public schedule endpoints. The caller must wrap
 // all routes in the existing public authentication middleware.
 func RegisterScheduleRoutes(mux *http.ServeMux, s *Server) {
-	mux.Handle("POST /api/v1/schedules", s.public(http.HandlerFunc(s.createSchedule)))
+	mux.Handle("POST /api/v1/schedules", s.public(s.operatorOnly(http.HandlerFunc(s.createSchedule))))
 	mux.Handle("POST /api/v1/schedules/preview", s.public(http.HandlerFunc(s.previewSchedule)))
 	mux.Handle("GET /api/v1/schedules", s.public(http.HandlerFunc(s.listSchedules)))
 	mux.Handle("GET /api/v1/schedules/{id}/occurrences", s.public(http.HandlerFunc(s.listScheduleOccurrences)))
-	mux.Handle("POST /api/v1/schedules/{id}/enabled", s.public(http.HandlerFunc(s.setScheduleEnabled)))
+	mux.Handle("POST /api/v1/schedules/{id}/enabled", s.public(s.operatorOnly(http.HandlerFunc(s.setScheduleEnabled))))
 }
 
 type schedulePreviewRequest struct {

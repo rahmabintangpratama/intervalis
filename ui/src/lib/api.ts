@@ -36,7 +36,9 @@ export interface RunPage {
 }
 
 export interface AuthStatus { setup_required: boolean }
-export interface SessionUser { id: string; email: string; role: 'admin' | string }
+export interface SessionUser { id: string; email: string; role: 'admin' | 'operator' | 'viewer' | string }
+export interface ManagedUser { id: string; email: string; role: 'admin' | 'operator' | 'viewer'; is_active: boolean; created_at: string; updated_at: string }
+export interface AuditEvent { id: string; actor_user_id?: string; actor_email?: string; action: string; target_type: string; target_id: string; details: Record<string, unknown>; created_at: string }
 export interface ResourceStatus {
   execution_enabled: boolean;
   available: boolean;
@@ -183,6 +185,26 @@ export class IntervalisApi {
 
   getResourceStatus(): Promise<ResourceStatus> {
     return this.request('/system/resources');
+  }
+
+  async listUsers(): Promise<ManagedUser[]> {
+    const payload = await this.request<{ items?: ManagedUser[] }>('/users');
+    return payload.items ?? [];
+  }
+
+  async createUser(input: { email: string; password: string; role: string }): Promise<ManagedUser> {
+    const payload = await this.request<{ user: ManagedUser }>('/users', { method: 'POST', body: JSON.stringify(input) });
+    return payload.user;
+  }
+
+  async updateUser(id: string, input: { role?: string; is_active?: boolean; password?: string }): Promise<ManagedUser> {
+    const payload = await this.request<{ user: ManagedUser }>('/users/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify(input) });
+    return payload.user;
+  }
+
+  async listAuditEvents(limit = 50): Promise<AuditEvent[]> {
+    const payload = await this.request<{ items?: AuditEvent[] }>('/audit-events?limit=' + limit);
+    return payload.items ?? [];
   }
 
   async setup(email: string, password: string, setupToken: string): Promise<void> {

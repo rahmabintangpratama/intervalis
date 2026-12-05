@@ -15,6 +15,7 @@
   export let navigate: (destination: string) => void;
   export let onConnect: () => void;
   export let authRevision = 0;
+  export let canOperate = true;
 
   type VersionOption = { id: string; label: string; runtime: string; image: string };
   let routeKey = '';
@@ -558,7 +559,7 @@
 <section class="definition-center">
   <div class="page-heading">
     <div><p class="eyebrow">{resource === 'scripts' ? 'Versioned source' : 'Declarative orchestration'}</p><h1>{title}</h1><p class="page-description">{resource === 'scripts' ? 'Manage source definitions and immutable published versions.' : 'Build a directed task graph from published script versions.'}</p></div>
-    {#if mode === 'list'}
+    {#if mode === 'list' && canOperate}
       <button class="button primary" onclick={() => navigate('/' + resource + '/new')}>Create {resource === 'scripts' ? 'script' : 'workflow'}</button>
     {/if}
   </div>
@@ -593,7 +594,7 @@
     {#if error}
       <div class="definition-empty"><h2>Scripts unavailable</h2><p>Use Try again after resolving the API error above.</p></div>
     {:else if scripts.length === 0}
-      <div class="definition-empty"><h2>No scripts</h2><p>Create a draft with its runtime and source. A published version can then be selected by a workflow.</p><button class="button primary" onclick={() => navigate('/scripts/new')}>Create script</button></div>
+      <div class="definition-empty"><h2>No scripts</h2><p>{canOperate ? 'Create a draft with its runtime and source. A published version can then be selected by a workflow.' : 'No script definitions are available in this instance.'}</p>{#if canOperate}<button class="button primary" onclick={() => navigate('/scripts/new')}>Create script</button>{/if}</div>
     {:else}
       <div class="definition-table-wrap"><table class="definition-table"><thead><tr><th>Name</th><th>Description</th><th>Updated</th><th></th></tr></thead><tbody>{#each scripts as record (record.id)}<tr><td><a href={'/scripts/' + record.id} onclick={(event) => { event.preventDefault(); navigate('/scripts/' + record.id); }}>{record.name}</a><span class="record-id mono">{record.id}</span></td><td>{record.description || 'No description'}</td><td>{timeLabel(record.updated_at)}</td><td><button class="button quiet compact" onclick={() => navigate('/scripts/' + record.id)}>Open</button></td></tr>{/each}</tbody></table></div>
     {/if}
@@ -612,19 +613,19 @@
     </form>
   {:else if resource === 'scripts' && mode === 'detail' && scriptDetail}
     <div class="definition-detail-heading"><div><p class="record-id mono">{scriptDetail.id}</p><p class="detail-subtitle">{scriptDetail.description || 'No description'}</p></div><div class="definition-actions">
-      {#if !scriptDraft && scriptDetail.versions?.length}<button class="button quiet" onclick={createScriptDraft} disabled={saving}>Create draft from latest</button>{/if}
-      {#if scriptDraft && !scriptReadOnly}<button class="button quiet" onclick={saveScript} disabled={saving || !scriptDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishScript} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
+      {#if canOperate && !scriptDraft && scriptDetail.versions?.length}<button class="button quiet" onclick={createScriptDraft} disabled={saving}>Create draft from latest</button>{/if}
+      {#if canOperate && scriptDraft && !scriptReadOnly}<button class="button quiet" onclick={saveScript} disabled={saving || !scriptDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishScript} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
     </div></div>
     <div class="version-bar"><label for="script-version">Version history</label><div class="select-control-wrap version-select"><select id="script-version" class="text-input select-control" bind:value={selectedScriptVersionId} onchange={(event) => chooseScriptVersion(event.currentTarget.value)}>{#each scriptDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if scriptReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
     {#if activeScriptVersion}<div class="definition-form">
       <section class="definition-panel"><div class="definition-panel-heading"><div><h2>{scriptReadOnly ? 'Published source' : 'Draft source'}</h2><p>Published versions are immutable. Create a new draft to make changes.</p></div></div>
-        <div class="form-grid"><div class="field full"><label for="script-name-detail">Name</label><input id="script-name-detail" class="text-input" bind:value={form.name} readonly={scriptReadOnly} /></div>
-        <div class="field full"><label for="script-description-detail">Description</label><textarea id="script-description-detail" class="text-input text-area" bind:value={form.description} rows="2" readonly={scriptReadOnly}></textarea></div>
-        <div class="field"><label for="script-runtime-detail">Runtime</label><input id="script-runtime-detail" class="text-input" bind:value={form.runtime} readonly={scriptReadOnly} /></div>
-        <div class="field"><label for="script-image-detail">OCI image</label><input id="script-image-detail" class="text-input mono" bind:value={form.image} readonly={scriptReadOnly} /></div>
-        <div class="field full"><label for="script-source-detail">Source</label><textarea id="script-source-detail" class="code-editor definition-code" bind:value={form.source} spellcheck="false" readonly={scriptReadOnly}></textarea></div>
-        <div class="field"><label for="script-parameters-detail">Parameters schema (JSON)</label><textarea id="script-parameters-detail" class="code-editor json-editor" bind:value={paramsText} spellcheck="false" readonly={scriptReadOnly}></textarea></div>
-        <div class="field"><label for="script-outputs-detail">Outputs schema (JSON)</label><textarea id="script-outputs-detail" class="code-editor json-editor" bind:value={outputsText} spellcheck="false" readonly={scriptReadOnly}></textarea></div>
+        <div class="form-grid"><div class="field full"><label for="script-name-detail">Name</label><input id="script-name-detail" class="text-input" bind:value={form.name} readonly={scriptReadOnly || !canOperate} /></div>
+        <div class="field full"><label for="script-description-detail">Description</label><textarea id="script-description-detail" class="text-input text-area" bind:value={form.description} rows="2" readonly={scriptReadOnly || !canOperate}></textarea></div>
+        <div class="field"><label for="script-runtime-detail">Runtime</label><input id="script-runtime-detail" class="text-input" bind:value={form.runtime} readonly={scriptReadOnly || !canOperate} /></div>
+        <div class="field"><label for="script-image-detail">OCI image</label><input id="script-image-detail" class="text-input mono" bind:value={form.image} readonly={scriptReadOnly || !canOperate} /></div>
+        <div class="field full"><label for="script-source-detail">Source</label><textarea id="script-source-detail" class="code-editor definition-code" bind:value={form.source} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
+        <div class="field"><label for="script-parameters-detail">Parameters schema (JSON)</label><textarea id="script-parameters-detail" class="code-editor json-editor" bind:value={paramsText} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
+        <div class="field"><label for="script-outputs-detail">Outputs schema (JSON)</label><textarea id="script-outputs-detail" class="code-editor json-editor" bind:value={outputsText} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
         <div class="field full"><label for="script-hash">Source SHA-256</label><code id="script-hash" class="hash-value">{activeScriptVersion.source_sha256}</code></div></div>
       </section>
     </div>{/if}
@@ -632,7 +633,7 @@
     {#if error}
       <div class="definition-empty"><h2>Workflows unavailable</h2><p>Use Try again after resolving the API error above.</p></div>
     {:else if workflows.length === 0}
-      <div class="definition-empty"><h2>No workflows</h2><p>Create a workflow, add tasks that use published script versions, then check and publish its graph.</p><button class="button primary" onclick={() => navigate('/workflows/new')}>Create workflow</button></div>
+      <div class="definition-empty"><h2>No workflows</h2><p>{canOperate ? 'Create a workflow, add tasks that use published script versions, then check and publish its graph.' : 'No workflow definitions are available in this instance.'}</p>{#if canOperate}<button class="button primary" onclick={() => navigate('/workflows/new')}>Create workflow</button>{/if}</div>
     {:else}
       <div class="definition-table-wrap"><table class="definition-table"><thead><tr><th>Name</th><th>Description</th><th>Updated</th><th></th></tr></thead><tbody>{#each workflows as record (record.id)}<tr><td><a href={'/workflows/' + record.id} onclick={(event) => { event.preventDefault(); navigate('/workflows/' + record.id); }}>{record.name}</a><span class="record-id mono">{record.id}</span></td><td>{record.description || 'No description'}</td><td>{timeLabel(record.updated_at)}</td><td><button class="button quiet compact" onclick={() => navigate('/workflows/' + record.id)}>Open</button></td></tr>{/each}</tbody></table></div>
     {/if}
@@ -646,24 +647,24 @@
     </form>
   {:else if resource === 'workflows' && mode === 'detail' && workflowDetail}
     <div class="definition-detail-heading"><div><p class="record-id mono">{workflowDetail.id}</p><p class="detail-subtitle">{workflowDetail.description || 'No description'}</p></div><div class="definition-actions">
-      {#if !workflowDraft && workflowDetail.versions?.length}<button class="button quiet" onclick={createWorkflowDraft} disabled={saving}>Create draft from latest</button>{/if}
-      {#if workflowReadOnly && activeWorkflowVersion?.published_at}
+      {#if canOperate && !workflowDraft && workflowDetail.versions?.length}<button class="button quiet" onclick={createWorkflowDraft} disabled={saving}>Create draft from latest</button>{/if}
+      {#if canOperate && workflowReadOnly && activeWorkflowVersion?.published_at}
         {#if workflowHasMappedInputs}<span class="run-unavailable">Run unavailable while task input mappings are present.</span>
         {:else}<button class="button primary" onclick={triggerWorkflowRun} disabled={saving}>{saving ? 'Starting…' : 'Start run'}</button>{/if}
       {/if}
-      {#if workflowDraft && !workflowReadOnly}<button class="button quiet" onclick={checkWorkflow} disabled={saving}>Check structure</button><button class="button quiet" onclick={saveWorkflow} disabled={saving || !workflowDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishWorkflow} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
+      {#if canOperate && workflowDraft && !workflowReadOnly}<button class="button quiet" onclick={checkWorkflow} disabled={saving}>Check structure</button><button class="button quiet" onclick={saveWorkflow} disabled={saving || !workflowDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishWorkflow} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
     </div></div>
     <div class="version-bar"><label for="workflow-version">Version history</label><div class="select-control-wrap version-select"><select id="workflow-version" class="text-input select-control" bind:value={selectedWorkflowVersionId} onchange={(event) => chooseWorkflowVersion(event.currentTarget.value)}>{#each workflowDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if workflowReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
     {#if activeWorkflowVersion}
-      <section class="definition-panel graph-panel"><div class="definition-panel-heading"><div><h2>{workflowReadOnly ? 'Published graph' : 'Workflow graph'}</h2><p>Each dependency connects a prerequisite task to the task that waits for it.</p></div>{#if !workflowReadOnly}<button class="button quiet compact" onclick={addTask} disabled={tasks.length >= 100}>Add task</button>{/if}</div>
-        {#if tasks.length === 0}<div class="graph-empty">No tasks in this version.{#if !workflowReadOnly}<span> Add a task to begin.</span>{/if}</div>{:else}
+      <section class="definition-panel graph-panel"><div class="definition-panel-heading"><div><h2>{workflowReadOnly ? 'Published graph' : 'Workflow graph'}</h2><p>Each dependency connects a prerequisite task to the task that waits for it.</p></div>{#if canOperate && !workflowReadOnly}<button class="button quiet compact" onclick={addTask} disabled={tasks.length >= 100}>Add task</button>{/if}</div>
+        {#if tasks.length === 0}<div class="graph-empty">No tasks in this version.{#if canOperate && !workflowReadOnly}<span> Add a task to begin.</span>{/if}</div>{:else}
           <ol class="task-list">{#each tasks as task, index (task.id)}
-              <li class="task-card"><div class="task-card-head"><span class="task-index">{String(index + 1).padStart(2, '0')}</span><div class="task-identity"><strong>{task.name || 'Unnamed task'}</strong><code>{task.id}</code></div>{#if !workflowReadOnly}<button class="button quiet compact remove-task" aria-label={'Remove task ' + task.id} onclick={() => removeTask(index)}>Remove</button>{/if}</div>
-              <div class="task-fields"><div class="field"><label for={'task-name-' + index}>Task name</label><input id={'task-name-' + index} class="text-input" value={task.name} readonly={workflowReadOnly} oninput={(event) => updateTask(index, { name: event.currentTarget.value })} /></div>
-                <div class="field"><label for={'task-id-' + index}>Task ID</label><input id={'task-id-' + index} class="text-input mono" value={task.id} readonly={workflowReadOnly} oninput={(event) => updateTask(index, { id: event.currentTarget.value })} /></div>
-                <div class="field full"><label for={'task-script-' + index}>Published script version</label><div class="select-control-wrap"><select id={'task-script-' + index} class="text-input select-control" value={task.script_version_id} disabled={workflowReadOnly || scriptVersions.length === 0} onchange={(event) => updateTask(index, { script_version_id: event.currentTarget.value })}><option value="">Choose a published version</option>{#each scriptVersions as option (option.id)}<option value={option.id}>{option.label} · {option.runtime} · {option.image}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !scriptVersions.length}<small>No published script versions found. <a href="/scripts" onclick={(event) => { event.preventDefault(); navigate('/scripts'); }}>Open scripts</a> to publish one.</small>{/if}</div>
-                <fieldset class="field full dependency-field" disabled={workflowReadOnly}><legend>Depends on</legend>{#if tasks.length < 2}<small>Add another task to connect dependencies.</small>{:else}<div class="dependency-options">{#each tasks as option (option.id)}{#if option.id !== task.id}<label class="check-option"><input type="checkbox" checked={(task.depends_on ?? []).includes(option.id)} onchange={(event) => toggleDependency(index, option.id, event.currentTarget.checked)} /><span>{option.name || option.id}</span></label>{/if}{/each}</div>{/if}</fieldset>
-                <div class="field full"><label for={'task-inputs-' + index}>Input mapping (JSON object)</label><textarea id={'task-inputs-' + index} class="code-editor json-editor" value={taskInputsText[task.id] ?? '{}'} readonly={workflowReadOnly} spellcheck="false" oninput={(event) => { taskInputsText = { ...taskInputsText, [task.id]: event.currentTarget.value }; error = ''; success = ''; validationIssues = []; issues = []; }}></textarea><small>Use JSON values supported by the script contract. Secret references are not exposed by this editor.</small></div>
+              <li class="task-card"><div class="task-card-head"><span class="task-index">{String(index + 1).padStart(2, '0')}</span><div class="task-identity"><strong>{task.name || 'Unnamed task'}</strong><code>{task.id}</code></div>{#if canOperate && !workflowReadOnly}<button class="button quiet compact remove-task" aria-label={'Remove task ' + task.id} onclick={() => removeTask(index)}>Remove</button>{/if}</div>
+              <div class="task-fields"><div class="field"><label for={'task-name-' + index}>Task name</label><input id={'task-name-' + index} class="text-input" value={task.name} readonly={workflowReadOnly || !canOperate} oninput={(event) => updateTask(index, { name: event.currentTarget.value })} /></div>
+                <div class="field"><label for={'task-id-' + index}>Task ID</label><input id={'task-id-' + index} class="text-input mono" value={task.id} readonly={workflowReadOnly || !canOperate} oninput={(event) => updateTask(index, { id: event.currentTarget.value })} /></div>
+                <div class="field full"><label for={'task-script-' + index}>Published script version</label><div class="select-control-wrap"><select id={'task-script-' + index} class="text-input select-control" value={task.script_version_id} disabled={workflowReadOnly || !canOperate || scriptVersions.length === 0} onchange={(event) => updateTask(index, { script_version_id: event.currentTarget.value })}><option value="">Choose a published version</option>{#each scriptVersions as option (option.id)}<option value={option.id}>{option.label} · {option.runtime} · {option.image}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !scriptVersions.length}<small>No published script versions found. <a href="/scripts" onclick={(event) => { event.preventDefault(); navigate('/scripts'); }}>Open scripts</a> to publish one.</small>{/if}</div>
+                <fieldset class="field full dependency-field" disabled={workflowReadOnly || !canOperate}><legend>Depends on</legend>{#if tasks.length < 2}<small>Add another task to connect dependencies.</small>{:else}<div class="dependency-options">{#each tasks as option (option.id)}{#if option.id !== task.id}<label class="check-option"><input type="checkbox" checked={(task.depends_on ?? []).includes(option.id)} onchange={(event) => toggleDependency(index, option.id, event.currentTarget.checked)} /><span>{option.name || option.id}</span></label>{/if}{/each}</div>{/if}</fieldset>
+                <div class="field full"><label for={'task-inputs-' + index}>Input mapping (JSON object)</label><textarea id={'task-inputs-' + index} class="code-editor json-editor" value={taskInputsText[task.id] ?? '{}'} readonly={workflowReadOnly || !canOperate} spellcheck="false" oninput={(event) => { taskInputsText = { ...taskInputsText, [task.id]: event.currentTarget.value }; error = ''; success = ''; validationIssues = []; issues = []; }}></textarea><small>Use JSON values supported by the script contract. Secret references are not exposed by this editor.</small></div>
                 <div class="task-edge-summary"><span class="eyebrow">Incoming edges</span><span>{(task.depends_on ?? []).length ? (task.depends_on ?? []).join(', ') : 'None, task is eligible at workflow start'}</span></div>
               </div>
             </li>
@@ -672,7 +673,7 @@
       </section>
       {#if validationIssues.length}<section class="validation-panel" role="alert"><h2>Structure needs changes</h2><ul>{#each validationIssues as issue}<li><strong>{issue.task_id ? issue.task_id + ' · ' : ''}{issue.field}:</strong> {issue.message}</li>{/each}</ul></section>{/if}
       {#if issues.length}<section class="validation-panel server-issues" role="alert"><h2>Core rejected publication</h2><ul>{#each issues as issue}<li><strong>{issue.task_id ? issue.task_id + ' · ' : ''}{issue.field}:</strong> {issue.message}</li>{/each}</ul></section>{/if}
-      {#if !workflowReadOnly}<div class="workflow-footnote">Save the draft before leaving. Publish revalidates every referenced version on Core.</div>{/if}
+      {#if canOperate && !workflowReadOnly}<div class="workflow-footnote">Save the draft before leaving. Publish revalidates every referenced version on Core.</div>{/if}
     {/if}
   {:else}
     <div class="definition-empty"><h2>{error ? 'Definition could not be loaded' : resource === 'workflow-runs' ? 'Workflow run was not found' : 'Definition was not found'}</h2><p>{error ? 'Retry the request or return to the resource list.' : 'It may have been removed or the API returned an incomplete response.'}</p><div class="definition-actions"><button class="button quiet" onclick={() => navigate(resource === 'scripts' ? '/scripts' : '/workflows')}>Return to {resource === 'scripts' ? 'scripts' : 'workflows'}</button>{#if error}<button class="button primary" onclick={loadRoute}>Try again</button>{/if}</div></div>

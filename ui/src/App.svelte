@@ -4,6 +4,7 @@
   import { elapsed, logText, stateLabel, timeLabel } from './lib/format';
   import Definitions from './Definitions.svelte';
   import Schedules from './Schedules.svelte';
+  import Users from './Users.svelte';
   import Icon from './lib/Icon.svelte';
 
   const api = new IntervalisApi();
@@ -42,8 +43,9 @@
   let healthTimer: ReturnType<typeof setInterval> | undefined;
 
   $: runId = path.startsWith('/runs/') && path !== '/runs/new' ? decodeURIComponent(path.slice(6)) : '';
-  $: activeView = path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
-  $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
+  $: activeView = path.startsWith('/admin/users') ? 'users' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
+  $: canOperate = identity?.role === 'admin' || identity?.role === 'operator';
+  $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : activeView === 'users' ? 'Users and access' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
   onMount(() => {
     isDark = localStorage.getItem('intervalis-theme') === 'dark';
     applyTheme();
@@ -298,9 +300,9 @@
   <main class="auth-page" id="main-content">
     <div class="auth-topline"><a class="brand" href="/runs" aria-label="Intervalis"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Intervalis</span></a><button class="theme-button" onclick={toggleTheme}><span>{isDark ? 'Light theme' : 'Dark theme'}</span><Icon name={isDark ? 'sun' : 'moon'} size="sm" /></button></div>
     <section class="auth-panel" aria-labelledby="auth-title">
-      <p class="eyebrow">{authState === 'setup' ? 'Initial setup' : authState === 'error' ? 'Core connection' : 'Operator access'}</p>
+      <p class="eyebrow">{authState === 'setup' ? 'Initial setup' : authState === 'error' ? 'Core connection' : 'Account access'}</p>
       <h1 id="auth-title">{authState === 'setup' ? 'Create the first administrator' : authState === 'error' ? 'Core is unavailable' : 'Sign in to Intervalis'}</h1>
-      <p class="auth-description">{authState === 'setup' ? 'Create the administrator account for this instance.' : authState === 'error' ? 'Check that Core is running, then try again.' : 'Use your administrator account to access this instance.'}</p>
+      <p class="auth-description">{authState === 'setup' ? 'Create the administrator account for this instance.' : authState === 'error' ? 'Check that Core is running, then try again.' : 'Sign in with your account to access this instance.'}</p>
       {#if authState === 'error'}
         <div class="auth-error" role="alert">{authError}</div>
         <button class="button primary auth-submit" onclick={initializeAuth}>Retry connection</button>
@@ -328,17 +330,18 @@
       <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Intervalis</span>
     </a>
     <div class="workspace-select">
-      <label for="workspace">Workspace</label>
-      <div class="workspace-value">Local instance</div>
+      <label for="workspace">Instance</label>
+      <div class="workspace-value">Shared instance</div>
     </div>
     <nav class="primary-nav">
       <p class="nav-group-label">Execution</p>
       <a href="/runs" class:active={activeView === 'runs' || activeView === 'detail'} aria-current={activeView === 'runs' || activeView === 'detail' ? 'page' : undefined} onclick={(event) => follow(event, '/runs')}><span class="nav-indicator" aria-hidden="true"></span>Runs</a>
-      <a href="/runs/new" class:active={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><span class="nav-indicator" aria-hidden="true"></span>New execution</a>
+      {#if canOperate}<a href="/runs/new" class:active={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><span class="nav-indicator" aria-hidden="true"></span>New execution</a>{/if}
       <p class="nav-group-label definition-nav-label">Definitions</p>
       <a href="/workflows" class:active={path.startsWith('/workflows')} aria-current={path.startsWith('/workflows') ? 'page' : undefined} onclick={(event) => follow(event, '/workflows')}><span class="nav-indicator" aria-hidden="true"></span>Workflows</a>
       <a href="/scripts" class:active={path.startsWith('/scripts')} aria-current={path.startsWith('/scripts') ? 'page' : undefined} onclick={(event) => follow(event, '/scripts')}><span class="nav-indicator" aria-hidden="true"></span>Scripts</a>
       <a href="/schedules" class:active={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><span class="nav-indicator" aria-hidden="true"></span>Schedules</a>
+      {#if identity?.role === 'admin'}<p class="nav-group-label definition-nav-label">Administration</p><a href="/admin/users" class:active={activeView === 'users'} aria-current={activeView === 'users' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/users')}><span class="nav-indicator" aria-hidden="true"></span>Users and access</a>{/if}
     </nav>
     <div class="sidebar-bottom">
       <div class="connection-state"><span class="connected"></span><span>{identity?.email}</span></div>
@@ -349,7 +352,7 @@
 
   <div class="main-column">
     <header class="topbar">
-      <div class="breadcrumbs"><span>Local instance</span><span aria-hidden="true">/</span><strong>{title}</strong></div>
+      <div class="breadcrumbs"><span>Shared instance</span><span aria-hidden="true">/</span><strong>{title}</strong></div>
       <div class="top-actions">
         <span class="system-health"><span class:connected={coreReachable === true}></span>{coreReachable === null ? 'Core status unknown' : coreReachable ? 'Core reachable' : 'Core unavailable'}</span>
         <span class="session-email">{identity?.email}</span><button class="button quiet compact" onclick={signOut}>Sign out</button>
@@ -360,24 +363,31 @@
     {#if mobileMenuOpen}
       <nav class="mobile-menu" aria-label="Mobile navigation">
         <a href="/runs" onclick={(event) => follow(event, '/runs')}>Runs</a>
-        <a href="/runs/new" onclick={(event) => follow(event, '/runs/new')}>New execution</a>
+        {#if canOperate}<a href="/runs/new" onclick={(event) => follow(event, '/runs/new')}>New execution</a>{/if}
         <a href="/workflows" onclick={(event) => follow(event, '/workflows')}>Workflows</a>
         <a href="/scripts" onclick={(event) => follow(event, '/scripts')}>Scripts</a>
         <a href="/schedules" onclick={(event) => follow(event, '/schedules')}>Schedules</a>
+        {#if identity?.role === 'admin'}<a href="/admin/users" onclick={(event) => follow(event, '/admin/users')}>Users and access</a>{/if}
         <button onclick={() => { mobileMenuOpen = false; void signOut(); }}>Sign out</button>
         <button onclick={toggleTheme}>{isDark ? 'Use light theme' : 'Use dark theme'}</button>
       </nav>
     {/if}
 
     <main id="main-content" class="page-content">
-      {#if activeView === 'definitions'}
-        <Definitions {api} {path} {navigate} onConnect={expireSession} {authRevision} />
+      {#if activeView === 'users' && identity?.role === 'admin'}
+        <Users {api} {identity} onConnect={expireSession} />
+      {:else if activeView === 'users'}
+        <section class="feedback error-panel" role="alert"><div><h2>Administrator access required</h2><p>Your account cannot manage instance users.</p></div></section>
+      {:else if activeView === 'definitions'}
+        {#if !canOperate && path.endsWith('/new')}<section class="feedback error-panel" role="alert"><div><h2>Operator access required</h2><p>Your account can inspect definitions but cannot create them.</p></div></section>
+        {:else}<Definitions {api} {path} {navigate} onConnect={expireSession} {authRevision} {canOperate} />{/if}
       {:else if activeView === 'schedules'}
-        <Schedules {api} {path} {navigate} onConnect={expireSession} {authRevision} />
+        {#if !canOperate && path.endsWith('/new')}<section class="feedback error-panel" role="alert"><div><h2>Operator access required</h2><p>Your account can inspect schedules but cannot create them.</p></div></section>
+        {:else}<Schedules {api} {path} {navigate} onConnect={expireSession} {authRevision} {canOperate} />{/if}
       {:else if activeView === 'runs'}
         <div class="page-heading">
           <div><p class="eyebrow">Execution control</p><h1>Runs</h1><p class="page-description">Inspect submitted task executions and their current state.</p></div>
-          <div class="heading-actions"><button class="button quiet" onclick={refreshRuns} disabled={loading}>Refresh</button><button class="button primary" onclick={() => navigate('/runs/new')}>New execution</button></div>
+          <div class="heading-actions"><button class="button quiet" onclick={refreshRuns} disabled={loading}>Refresh</button>{#if canOperate}<button class="button primary" onclick={() => navigate('/runs/new')}>New execution</button>{/if}</div>
         </div>
         <section class="resource-status" aria-labelledby="resource-status-title">
           <div class="resource-status-heading"><div><h2 id="resource-status-title">Runner capacity</h2><p>Resource admission for queued task attempts.</p></div><button class="button quiet compact" onclick={refreshResourceStatus}>Refresh status</button></div>
@@ -402,7 +412,7 @@
         {:else if loading}
           <div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading runs</span></div>
         {:else if runs.length === 0}
-          <section class="empty-state"><Icon className="empty-icon" name="runs" size="md" /><div><h2>No executions yet</h2><p>Submit a script to create the first run. The runner executes it in a temporary OCI container.</p></div><button class="button primary" onclick={() => navigate('/runs/new')}>Create an execution</button></section>
+          <section class="empty-state"><Icon className="empty-icon" name="runs" size="md" /><div><h2>No executions yet</h2><p>{canOperate ? 'Submit a script to create the first run. The runner executes it in a temporary OCI container.' : 'No executions have been submitted to this instance.'}</p></div>{#if canOperate}<button class="button primary" onclick={() => navigate('/runs/new')}>Create an execution</button>{/if}</section>
         {:else}
           <div class="list-meta"><span>{runs.length} {runs.length === 1 ? 'run' : 'runs'}</span><span>Newest first</span></div>
           <div class="run-table-wrap"><table class="run-table">
@@ -420,6 +430,8 @@
           </table></div>
           {#if nextRunCursor}<div class="load-older"><button class="button quiet" onclick={loadMoreRuns} disabled={loadingMore}>{loadingMore ? 'Loading…' : 'Load older runs'}</button></div>{/if}
         {/if}
+      {:else if activeView === 'new' && !canOperate}
+        <section class="feedback error-panel" role="alert"><div><h2>Operator access required</h2><p>Your account can inspect runs but cannot submit executions.</p></div></section>
       {:else if activeView === 'new'}
         <div class="page-heading"><div><p class="eyebrow">Manual trigger</p><h1>New execution</h1><p class="page-description">Run a script in an isolated container. Resource limits are set by the runner.</p></div><a class="button quiet back-link" href="/runs" onclick={(event) => follow(event, '/runs')}>Back to runs</a></div>
         <form class="execution-form" onsubmit={createRun}>
@@ -480,7 +492,7 @@
     <a href="/workflows" class:current={path.startsWith('/workflows')} aria-current={path.startsWith('/workflows') ? 'page' : undefined} onclick={(event) => follow(event, '/workflows')}><Icon name="workflow" size="sm" /><span>Workflows</span></a>
     <a href="/scripts" class:current={path.startsWith('/scripts')} aria-current={path.startsWith('/scripts') ? 'page' : undefined} onclick={(event) => follow(event, '/scripts')}><Icon name="file-code" size="sm" /><span>Scripts</span></a>
     <a href="/schedules" class:current={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><Icon name="calendar" size="sm" /><span>Schedule</span></a>
-    <a href="/runs/new" class:current={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><Icon name="plus" size="sm" /><span>New run</span></a>
+    {#if canOperate}<a href="/runs/new" class:current={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><Icon name="plus" size="sm" /><span>New run</span></a>{/if}
   </nav>
 </div>
 {/if}

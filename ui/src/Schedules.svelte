@@ -12,6 +12,7 @@
   export let navigate: (destination: string) => void;
   export let onConnect: () => void;
   export let authRevision = 0;
+  export let canOperate = true;
 
   type PublishedVersionOption = { id: string; label: string };
   let initialized = false;
@@ -270,7 +271,7 @@
 <section class="schedule-center">
   <div class="page-heading">
     <div><p class="eyebrow">Recurring automation</p><h1>{mode === 'detail' && selectedSchedule ? selectedSchedule.name : title}</h1><p class="page-description">Attach a published workflow version to a durable schedule.</p></div>
-    {#if mode === 'list'}<button class="button primary" onclick={() => navigate('/schedules/new')}>Create schedule</button>{/if}
+    {#if mode === 'list' && canOperate}<button class="button primary" onclick={() => navigate('/schedules/new')}>Create schedule</button>{/if}
   </div>
 
   {#if error}<div class="schedule-alert error" role="alert"><div><strong>Schedule request failed</strong><p>{error}</p></div>{#if mode !== 'new'}<button class="button quiet compact" onclick={loadRoute}>Try again</button>{/if}</div>{/if}
@@ -280,7 +281,7 @@
     <div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading schedules</span></div>
   {:else if mode === 'list'}
     {#if !schedules.length && !error}
-      <section class="schedule-empty"><h2>No schedules configured</h2><p>Create a cron, fixed-interval, or one-time schedule for a published workflow version.</p><button class="button primary" onclick={() => navigate('/schedules/new')}>Create schedule</button></section>
+      <section class="schedule-empty"><h2>No schedules configured</h2><p>{canOperate ? 'Create a cron, fixed-interval, or one-time schedule for a published workflow version.' : 'No schedules are configured for this instance.'}</p>{#if canOperate}<button class="button primary" onclick={() => navigate('/schedules/new')}>Create schedule</button>{/if}</section>
     {:else if schedules.length}
       <div class="schedule-list" aria-label="Schedules">
         {#each schedules as item (item.id)}
@@ -294,6 +295,8 @@
       </div>
       <p class="schedule-policy-note">Enabled schedules are eligible for the Core schedule loop. Each occurrence follows the configured misfire and overlap policies.</p>
     {/if}
+  {:else if mode === 'new' && !canOperate}
+    <section class="schedule-empty"><h2>Operator access required</h2><p>Your account can inspect schedules but cannot create them.</p></section>
   {:else if mode === 'new'}
     <form class="schedule-form" onsubmit={createSchedule}>
       <section class="schedule-panel">
@@ -333,7 +336,7 @@
       <div class="schedule-actions"><button type="button" class="button quiet" onclick={() => navigate('/schedules')}>Cancel</button><button type="submit" class="button primary" disabled={saving || !publishedVersions.length}>{saving ? 'Creating…' : 'Create schedule'}</button></div>
     </form>
   {:else if selectedSchedule}
-    <div class="schedule-detail-top"><div><p class="record-id mono">{selectedSchedule.id}</p><p class="schedule-detail-subtitle">Pinned workflow version <span class="mono">{selectedSchedule.workflow_version_id}</span></p></div><div class="schedule-actions inline-actions"><span class="state-text" class:success={selectedSchedule.enabled} class:muted={!selectedSchedule.enabled}><span class="state-dot"></span>{selectedSchedule.enabled ? 'Enabled' : 'Paused'}</span><button class="button quiet" disabled={saving} onclick={() => toggleEnabled(selectedSchedule!)}>{saving ? 'Updating…' : selectedSchedule.enabled ? 'Pause schedule' : 'Enable schedule'}</button><button class="button quiet" onclick={() => navigate('/schedules')}>All schedules</button></div></div>
+    <div class="schedule-detail-top"><div><p class="record-id mono">{selectedSchedule.id}</p><p class="schedule-detail-subtitle">Pinned workflow version <span class="mono">{selectedSchedule.workflow_version_id}</span></p></div><div class="schedule-actions inline-actions"><span class="state-text" class:success={selectedSchedule.enabled} class:muted={!selectedSchedule.enabled}><span class="state-dot"></span>{selectedSchedule.enabled ? 'Enabled' : 'Paused'}</span>{#if canOperate}<button class="button quiet" disabled={saving} onclick={() => toggleEnabled(selectedSchedule!)}>{saving ? 'Updating…' : selectedSchedule.enabled ? 'Pause schedule' : 'Enable schedule'}</button>{/if}<button class="button quiet" onclick={() => navigate('/schedules')}>All schedules</button></div></div>
     <section class="schedule-summary">
       <div><span class="eyebrow">Trigger</span><strong>{selectedSchedule.kind === 'cron' ? 'Cron' : selectedSchedule.kind === 'interval' ? 'Fixed interval' : 'One-time'}</strong><span class="mono">{schedulePattern(selectedSchedule)}</span></div>
       <div><span class="eyebrow">Timezone</span><strong>{selectedSchedule.timezone}</strong><span>Start {dateInTimezone(selectedSchedule.starts_at, selectedSchedule.timezone)}</span></div>

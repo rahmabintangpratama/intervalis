@@ -1,6 +1,6 @@
 # Intervalis
 
-Intervalis is a self-hosted workflow and data-pipeline orchestrator. This repository contains an early integrated slice: Go Core API, PostgreSQL-backed queue and scheduler, one authenticated Runner, constrained Python and Node.js OCI execution, immutable script/workflow versions, declarative DAG runs, cron/interval/one-time schedules, first-administrator authentication, and a responsive Svelte UI. It is not the complete product described in `docs/PRODUCT_SPEC.md` and is not production-ready.
+Intervalis is a self-hosted workflow and data-pipeline orchestrator. This repository contains an early integrated slice: Go Core API, PostgreSQL-backed queue and scheduler, one authenticated Runner, constrained Python and Node.js OCI execution, immutable script/workflow versions, declarative DAG runs, cron/interval/one-time schedules, first-administrator authentication, instance-level user roles, and a responsive Svelte UI. It is not the complete product described in `docs/PRODUCT_SPEC.md` and is not production-ready.
 
 ## Current capabilities
 
@@ -11,13 +11,14 @@ Intervalis is a self-hosted workflow and data-pipeline orchestrator. This reposi
 - Start manual workflow runs; independent tasks and dependencies are queued durably and workflow state advances transactionally.
 - Create cron, fixed interval, and one-time schedules pinned to published workflow versions; configure timezone, catch-up/skip, overlap policy, and concurrency; inspect occurrence history and pause/resume schedules.
 - Preview a bounded set of nominal schedule occurrences before creation, and inspect authenticated Runner capacity and admission telemetry from the Runs screen.
+- Administrators can provision instance-wide admin/operator/viewer accounts, reset passwords, deactivate accounts, and inspect the account audit trail. Viewers are read-only for public mutations.
 - Recover schedule cursors after downtime and coalesce excess stale occurrences into bounded summary rows.
 - Atomically claim queued work with a lease and fencing token.
 - Execute Python or Node.js source from stdin in an isolated Docker container with no network, read-only root filesystem, non-root UID, PID/memory/CPU limits, timeout, no persistent Docker log driver, and bounded captured output.
 - Inspect run status and output, including timeout outcomes.
 - Serve the compiled frontend from Core with no persistent Node.js process.
 
-Execution uses one aggregate slot by default and represents uncertain outcomes as `unknown` instead of automatically replaying them. Authentication currently supports one administrator account; user management, workspace isolation, and RBAC are not implemented. Cancellation/retry actions, backfill, task input/output mappings, connections/secrets, artifacts, structured outputs, retention administration, and multi-runner registration also remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
+Execution uses one aggregate slot by default and represents uncertain outcomes as `unknown` instead of automatically replaying them. All accounts currently share the same instance data; workspaces and workspace isolation are not implemented. Provision accounts only for people trusted with every resource in the instance. Cancellation/retry actions, backfill, task input/output mappings, connections/secrets, artifacts, structured outputs, retention administration, and multi-runner registration also remain incomplete. See `docs/PRODUCT_SPEC.md` for the target scope.
 
 ## Requirements
 

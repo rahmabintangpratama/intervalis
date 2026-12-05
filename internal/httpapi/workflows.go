@@ -16,19 +16,19 @@ import (
 // RegisterWorkflowRoutes registers script/version and workflow/version endpoints on the
 // public API mux. The caller must wrap every route with the public authentication middleware.
 func RegisterWorkflowRoutes(mux *http.ServeMux, s *Server) {
-	mux.Handle("POST /api/v1/scripts", s.public(http.HandlerFunc(s.createScript)))
+	mux.Handle("POST /api/v1/scripts", s.public(s.operatorOnly(http.HandlerFunc(s.createScript))))
 	mux.Handle("GET /api/v1/scripts", s.public(http.HandlerFunc(s.listScripts)))
 	mux.Handle("GET /api/v1/scripts/{id}", s.public(http.HandlerFunc(s.getScript)))
-	mux.Handle("POST /api/v1/scripts/{id}/draft", s.public(http.HandlerFunc(s.createScriptDraft)))
-	mux.Handle("PATCH /api/v1/scripts/{id}/draft", s.public(http.HandlerFunc(s.updateScriptDraft)))
-	mux.Handle("POST /api/v1/scripts/{id}/publish", s.public(http.HandlerFunc(s.publishScript)))
+	mux.Handle("POST /api/v1/scripts/{id}/draft", s.public(s.operatorOnly(http.HandlerFunc(s.createScriptDraft))))
+	mux.Handle("PATCH /api/v1/scripts/{id}/draft", s.public(s.operatorOnly(http.HandlerFunc(s.updateScriptDraft))))
+	mux.Handle("POST /api/v1/scripts/{id}/publish", s.public(s.operatorOnly(http.HandlerFunc(s.publishScript))))
 
-	mux.Handle("POST /api/v1/workflows", s.public(http.HandlerFunc(s.createWorkflow)))
+	mux.Handle("POST /api/v1/workflows", s.public(s.operatorOnly(http.HandlerFunc(s.createWorkflow))))
 	mux.Handle("GET /api/v1/workflows", s.public(http.HandlerFunc(s.listWorkflows)))
 	mux.Handle("GET /api/v1/workflows/{id}", s.public(http.HandlerFunc(s.getWorkflow)))
-	mux.Handle("POST /api/v1/workflows/{id}/draft", s.public(http.HandlerFunc(s.createWorkflowDraft)))
-	mux.Handle("PATCH /api/v1/workflows/{id}/draft", s.public(http.HandlerFunc(s.updateWorkflowDraft)))
-	mux.Handle("POST /api/v1/workflows/{id}/publish", s.public(http.HandlerFunc(s.publishWorkflow)))
+	mux.Handle("POST /api/v1/workflows/{id}/draft", s.public(s.operatorOnly(http.HandlerFunc(s.createWorkflowDraft))))
+	mux.Handle("PATCH /api/v1/workflows/{id}/draft", s.public(s.operatorOnly(http.HandlerFunc(s.updateWorkflowDraft))))
+	mux.Handle("POST /api/v1/workflows/{id}/publish", s.public(s.operatorOnly(http.HandlerFunc(s.publishWorkflow))))
 }
 
 func (s *Server) createScript(w http.ResponseWriter, r *http.Request) {

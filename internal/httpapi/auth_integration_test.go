@@ -126,6 +126,57 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if me.Code != http.StatusOK || !strings.Contains(me.Body.String(), `"role":"admin"`) {
 		t.Fatalf("authenticated profile failed: %d %s", me.Code, me.Body.String())
 	}
+	createdUser := request(http.MethodPost, "/api/v1/users", `{"email":"viewer@example.com","password":"a secure initial password","role":"viewer"}`, session, csrf)
+	if createdUser.Code != http.StatusCreated || strings.Contains(createdUser.Body.String(), "a secure initial password") {
+		t.Fatalf("administrator could not create a safe viewer account: %d %s", createdUser.Code, createdUser.Body.String())
+	}
+	var viewerPayload struct {
+		User store.ManagedUser `json:"user"`
+	}
+	if err := json.Unmarshal(createdUser.Body.Bytes(), &viewerPayload); err != nil || viewerPayload.User.Role != "viewer" {
+		t.Fatalf("unexpected created user: %#v, err=%v", viewerPayload, err)
+	}
+	if viewerList := request(http.MethodGet, "/api/v1/users", "", session, csrf); viewerList.Code != http.StatusOK {
+		t.Fatalf("administrator user list failed: %d %s", viewerList.Code, viewerList.Body.String())
+	}
+	if lastAdmin := request(http.MethodPatch, "/api/v1/users/"+userPayload.User.ID.String(), `{"is_active":false}`, session, csrf); lastAdmin.Code != http.StatusConflict {
+		t.Fatalf("last active administrator could be disabled: %d %s", lastAdmin.Code, lastAdmin.Body.String())
+	}
+	viewerLogin := request(http.MethodPost, "/api/v1/auth/login", `{"email":"viewer@example.com","password":"a secure initial password"}`)
+	if viewerLogin.Code != http.StatusOK {
+		t.Fatalf("viewer login failed: %d %s", viewerLogin.Code, viewerLogin.Body.String())
+	}
+	var viewerSession, viewerCSRF *http.Cookie
+	for _, cookie := range viewerLogin.Result().Cookies() {
+		if cookie.Name == sessionCookieName {
+			viewerSession = cookie
+		}
+		if cookie.Name == csrfCookieName {
+			viewerCSRF = cookie
+		}
+	}
+	if viewerSession == nil || viewerCSRF == nil {
+		t.Fatal("viewer login did not issue session and CSRF cookies")
+	}
+	if readable := request(http.MethodGet, "/api/v1/runs", "", viewerSession); readable.Code != http.StatusOK {
+		t.Fatalf("viewer should be able to inspect runs: %d %s", readable.Code, readable.Body.String())
+	}
+	if denied := request(http.MethodPost, "/api/v1/runs", `{"image":"python@sha256:`+strings.Repeat("a", 64)+`","script":"print(1)"}`, viewerSession, viewerCSRF); denied.Code != http.StatusForbidden {
+		t.Fatalf("viewer could submit work: %d %s", denied.Code, denied.Body.String())
+	}
+	if denied := request(http.MethodGet, "/api/v1/audit-events", "", viewerSession); denied.Code != http.StatusForbidden {
+		t.Fatalf("viewer could inspect administrative audit events: %d %s", denied.Code, denied.Body.String())
+	}
+	if disabled := request(http.MethodPatch, "/api/v1/users/"+viewerPayload.User.ID.String(), `{"is_active":false}`, session, csrf); disabled.Code != http.StatusOK {
+		t.Fatalf("administrator could not disable a viewer: %d %s", disabled.Code, disabled.Body.String())
+	}
+	if revoked := request(http.MethodGet, "/api/v1/runs", "", viewerSession); revoked.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled user's session remained active: %d %s", revoked.Code, revoked.Body.String())
+	}
+	audit := request(http.MethodGet, "/api/v1/audit-events", "", session)
+	if audit.Code != http.StatusOK || strings.Contains(audit.Body.String(), "a secure initial password") || !strings.Contains(audit.Body.String(), "user.created") {
+		t.Fatalf("audit events missing or leaked credentials: %d %s", audit.Code, audit.Body.String())
+	}
 	legacy := httptest.NewRequest(http.MethodGet, "/api/v1/runtime-images", nil)
 	legacy.Header.Set("Authorization", "Bearer legacy-api-token")
 	legacyResponse := httptest.NewRecorder()
