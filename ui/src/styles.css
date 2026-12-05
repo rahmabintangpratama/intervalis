@@ -228,7 +228,7 @@ button { color: inherit; }
   .top-actions { margin-left: auto; }
   .session-email { display: none; }
   .menu-toggle { display: inline-flex; min-height: 44px; align-items: center; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 0 12px; }
-  .mobile-menu { position: absolute; top: 54px; right: 12px; z-index: 20; display: grid; min-width: 190px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 6px; box-shadow: 0 8px 22px rgb(10 20 24 / 12%); }
+  .mobile-menu { position: fixed; top: 54px; right: 12px; z-index: 20; display: grid; min-width: 190px; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 6px; box-shadow: 0 8px 22px rgb(10 20 24 / 12%); }
   .mobile-menu a, .mobile-menu button { display: flex; min-height: 44px; align-items: center; border: 0; border-radius: 3px; background: transparent; padding: 0 10px; color: var(--ink); text-align: left; text-decoration: none; }
   .mobile-menu a:hover, .mobile-menu button:hover { background: var(--accent-soft); }
   .page-content { padding: 22px 18px 32px; }

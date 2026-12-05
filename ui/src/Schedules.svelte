@@ -325,7 +325,7 @@
   .schedule-field small a { color: var(--accent); }
   .schedule-select-wrap { position: relative; min-width: 0; }
   .schedule-select-wrap .select-control { appearance: none; padding-right: 36px; }
-  .schedule-select-wrap .select-indicator { position: absolute; top: 50%; right: 12px; pointer-events: none; color: var(--muted); transform: translateY(-50%); }
+  .schedule-select-wrap :global(.select-indicator) { position: absolute; top: 50%; right: 12px; pointer-events: none; color: var(--muted); transform: translateY(-50%); }
   .number-suffix { position: relative; }
   .number-suffix input { padding-right: 72px; }
   .number-suffix span { position: absolute; inset: 0 10px 0 auto; display: flex; align-items: center; color: var(--muted); font-size: 11px; pointer-events: none; }

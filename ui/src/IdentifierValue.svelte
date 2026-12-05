@@ -1,5 +1,6 @@
 <script lang="ts">
-  import Icon from './Icon.svelte';
+  import { onMount } from 'svelte';
+  import Icon from './lib/Icon.svelte';
 
   export let value: string;
   export let label = 'identifier';
@@ -8,6 +9,17 @@
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   let disclosure: HTMLDetailsElement;
   let fullIDOpen = false;
+
+  onMount(() => {
+    const closeOnViewportChange = () => { fullIDOpen = false; };
+    window.addEventListener('scroll', closeOnViewportChange, true);
+    window.addEventListener('resize', closeOnViewportChange);
+    return () => {
+      window.removeEventListener('scroll', closeOnViewportChange, true);
+      window.removeEventListener('resize', closeOnViewportChange);
+      if (copyTimer) clearTimeout(copyTimer);
+    };
+  });
 
   function positionFullID() {
     if (!disclosure?.open || window.innerWidth > 560) return;
@@ -35,7 +47,7 @@
 <div class="identifier-value">
   <code class="identifier-short" title={value}>{value}</code>
   <details class="identifier-disclosure" bind:this={disclosure} bind:open={fullIDOpen} ontoggle={positionFullID}>
-    <summary><span>{fullIDOpen ? 'Hide full ID' : 'Show full ID'}</span><Icon name="chevron-down" size="sm" /></summary>
+    <summary aria-label={(fullIDOpen ? 'Hide full ' : 'Show full ') + label}><span>{fullIDOpen ? 'Hide full ID' : 'Show full ID'}</span><Icon name="chevron-down" size="sm" /></summary>
     <code class="identifier-full">{value}</code>
   </details>
   <button type="button" class="identifier-copy" onclick={copyValue} aria-label={'Copy ' + label} title={'Copy ' + label}><Icon name="copy" size="xs" />Copy</button>

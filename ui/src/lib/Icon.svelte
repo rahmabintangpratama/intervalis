@@ -1,5 +1,5 @@
 <script lang="ts">
-  export type IconName =
+  type IconName =
     | 'alert-triangle'
     | 'calendar'
     | 'chevron-down'
@@ -65,7 +65,7 @@
 </svg>
 
 <style>
-  .icon { display: block; flex: 0 0 auto; overflow: visible; color: currentColor; }
+  .icon { display: block; flex: 0 0 auto; overflow: visible; }
   .icon-xs { width: 12px; height: 12px; }
   .icon-sm { width: 16px; height: 16px; }
   .icon-md { width: 20px; height: 20px; }

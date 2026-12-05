@@ -729,7 +729,7 @@
   .text-input[readonly], .code-editor[readonly] { opacity: .84; }
   .select-control { appearance: none; padding-right: 36px; }
   .select-control-wrap { position: relative; min-width: 0; }
-  .select-control-wrap .select-indicator { position: absolute; top: 50%; right: 12px; pointer-events: none; color: var(--muted); transform: translateY(-50%); }
+  .select-control-wrap :global(.select-indicator) { position: absolute; top: 50%; right: 12px; pointer-events: none; color: var(--muted); transform: translateY(-50%); }
   .definition-code { min-height: 250px; }
   .json-editor { min-height: 116px; resize: vertical; font-size: 11px; }
   .definition-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
