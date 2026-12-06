@@ -9,6 +9,7 @@
     | 'file-code'
     | 'info'
     | 'moon'
+    | 'more-horizontal'
     | 'plus'
     | 'refresh'
     | 'settings'
@@ -61,6 +62,10 @@
     <path d="M12 11v5m0-8h.01" />
   {:else if name === 'moon'}
     <path d="M20.9 13A9 9 0 0 1 11 3.1 9 9 0 1 0 20.9 13Z" />
+  {:else if name === 'more-horizontal'}
+    <circle cx="5" cy="12" r="1" />
+    <circle cx="12" cy="12" r="1" />
+    <circle cx="19" cy="12" r="1" />
   {:else if name === 'plus'}
     <path d="M12 5v14M5 12h14" />
   {:else if name === 'refresh'}

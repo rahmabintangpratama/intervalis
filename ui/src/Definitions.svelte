@@ -979,17 +979,17 @@
   {:else if resource === 'scripts' && mode === 'new'}
     <form class="definition-form" onsubmit={createScript}>
       <section class="definition-panel"><div class="definition-panel-heading"><div><h2>Script definition</h2><p>Source and runtime settings are saved together as a draft.</p></div></div>
-        <div class="form-grid"><div class="field full"><label for="script-name">Name</label><input id="script-name" class="text-input" bind:value={form.name} maxlength="120" required /></div>
-        <div class="field full"><label for="script-description">Description</label><textarea id="script-description" class="text-input text-area" bind:value={form.description} rows="2"></textarea></div>
+        <div class="form-grid script-editor-grid"><div class="field full script-name-field"><label for="script-name">Name</label><input id="script-name" class="text-input" bind:value={form.name} maxlength="120" required /></div>
+        <div class="field full script-description-field"><label for="script-description">Description</label><textarea id="script-description" class="text-input text-area" bind:value={form.description} rows="2"></textarea></div>
         {#if runtimeProfiles.some((profile) => profile.active)}
-          <div class="field full"><label for="script-runtime-profile">Runtime profile version</label><div class="select-control-wrap"><select id="script-runtime-profile" class="text-input select-control" value={form.runtime_profile_version_id ?? ''} onchange={(event) => selectRuntimeProfileVersion(event.currentTarget.value)} required>{#each runtimeProfiles.filter((profile) => profile.active) as profile (profile.id)}{#each profile.versions as version (version.id)}<option value={version.id}>{profile.name} · v{version.version} · {version.runtime}</option>{/each}{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div><small>Published scripts pin the selected immutable version and its digest-pinned image.</small></div>
+          <div class="field full script-runtime-field"><label for="script-runtime-profile">Runtime profile version</label><div class="select-control-wrap"><select id="script-runtime-profile" class="text-input select-control" value={form.runtime_profile_version_id ?? ''} onchange={(event) => selectRuntimeProfileVersion(event.currentTarget.value)} required>{#each runtimeProfiles.filter((profile) => profile.active) as profile (profile.id)}{#each profile.versions as version (version.id)}<option value={version.id}>{profile.name} · v{version.version} · {version.runtime}</option>{/each}{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div><small>Published scripts pin the selected immutable version and its digest-pinned image.</small></div>
         {:else}
-          <div class="field"><label for="script-runtime">Runtime</label><input id="script-runtime" class="text-input" bind:value={form.runtime} placeholder="python" required /></div>
-          <div class="field"><label for="script-image">Approved image</label><div class="select-control-wrap"><select id="script-image" class="text-input select-control" bind:value={form.image} required disabled={!allowedImages.length}>{#each allowedImages as allowed}<option value={allowed}>{allowed}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !allowedImages.length}<small>Sign in and configure an approved runtime image before creating a script.</small>{/if}</div>
+          <div class="field script-runtime-field"><label for="script-runtime">Runtime</label><input id="script-runtime" class="text-input" bind:value={form.runtime} placeholder="python" required /></div>
+          <div class="field script-image-field"><label for="script-image">Approved image</label><div class="select-control-wrap"><select id="script-image" class="text-input select-control" bind:value={form.image} required disabled={!allowedImages.length}>{#each allowedImages as allowed}<option value={allowed}>{allowed}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if !allowedImages.length}<small>Sign in and configure an approved runtime image before creating a script.</small>{/if}</div>
         {/if}
-        <div class="field full"><label for="script-source-new">Source</label><textarea id="script-source-new" class="code-editor definition-code" bind:value={form.source} spellcheck="false" required></textarea></div>
-        <div class="field"><label for="script-parameters-new">Parameters schema (JSON)</label><textarea id="script-parameters-new" class="code-editor json-editor" bind:value={paramsText} spellcheck="false"></textarea></div>
-        <div class="field"><label for="script-outputs-new">Outputs schema (JSON)</label><textarea id="script-outputs-new" class="code-editor json-editor" bind:value={outputsText} spellcheck="false"></textarea></div></div>
+        <div class="field full script-source-field"><label for="script-source-new">Source</label><textarea id="script-source-new" class="code-editor definition-code" bind:value={form.source} spellcheck="false" required></textarea></div>
+        <div class="field script-parameters-field"><label for="script-parameters-new">Parameters schema (JSON)</label><textarea id="script-parameters-new" class="code-editor json-editor" bind:value={paramsText} spellcheck="false"></textarea></div>
+        <div class="field script-outputs-field"><label for="script-outputs-new">Outputs schema (JSON)</label><textarea id="script-outputs-new" class="code-editor json-editor" bind:value={outputsText} spellcheck="false"></textarea></div></div>
       </section>
       <div class="definition-actions"><button type="button" class="button quiet" onclick={() => navigate('/scripts')}>Cancel</button><button type="submit" class="button primary" disabled={saving || (!allowedImages.length && !runtimeProfiles.some((profile) => profile.active))}>{saving ? 'Creating…' : 'Create draft'}</button></div>
     </form>
@@ -1003,17 +1003,17 @@
     {#if canOperate && scriptDraft && scriptReadOnly}<p class="version-note">A draft already exists. Publish or finish that draft before creating another one from version history.</p>{/if}
     {#if activeScriptVersion}<div class="definition-form">
       <section class="definition-panel"><div class="definition-panel-heading"><div><h2>{scriptReadOnly ? 'Published source' : 'Draft source'}</h2><p>Published versions are immutable. Create a new draft to make changes.</p>{#if !scriptReadOnly && canOperate}<p>Save and test uses the workspace-scoped saved draft. Inputs are validated against its declared parameter schema, and testing does not publish a version.</p>{/if}</div></div>
-        <div class="form-grid"><div class="field full"><label for="script-name-detail">Name</label><input id="script-name-detail" class="text-input" bind:value={form.name} readonly={scriptReadOnly || !canOperate} /></div>
-        <div class="field full"><label for="script-description-detail">Description</label><textarea id="script-description-detail" class="text-input text-area" bind:value={form.description} rows="2" readonly={scriptReadOnly || !canOperate}></textarea></div>
+        <div class="form-grid script-editor-grid"><div class="field full script-name-field"><label for="script-name-detail">Name</label><input id="script-name-detail" class="text-input" bind:value={form.name} readonly={scriptReadOnly || !canOperate} /></div>
+        <div class="field full script-description-field"><label for="script-description-detail">Description</label><textarea id="script-description-detail" class="text-input text-area" bind:value={form.description} rows="2" readonly={scriptReadOnly || !canOperate}></textarea></div>
         {#if !scriptReadOnly && (runtimeProfiles.some((profile) => profile.active) || pinnedProfileInactive)}
-          <div class="field full"><label for="script-runtime-profile-detail">Runtime profile version</label><div class="select-control-wrap"><select id="script-runtime-profile-detail" class="text-input select-control" value={form.runtime_profile_version_id ?? ''} onchange={(event) => selectRuntimeProfileVersion(event.currentTarget.value)}>{#if pinnedProfileInactive}<option value={form.runtime_profile_version_id ?? ''} disabled>{pinnedProfile?.name} · pinned inactive version</option>{/if}{#each runtimeProfiles.filter((profile) => profile.active) as profile (profile.id)}{#each profile.versions as version (version.id)}<option value={version.id}>{profile.name} · v{version.version} · {version.runtime}</option>{/each}{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if pinnedProfileInactive}<small>This draft can retain its pinned version, but cannot be published while the profile is inactive. Select an active version to migrate it, or reactivate the profile in administration.</small>{/if}</div>
-        {:else}<div class="field"><label for="script-runtime-detail">Runtime</label><input id="script-runtime-detail" class="text-input" bind:value={form.runtime} readonly={scriptReadOnly || !canOperate} /></div>{/if}
-        <div class="field"><label for="script-image-detail">OCI image</label><input id="script-image-detail" class="text-input mono" bind:value={form.image} readonly /></div>
-        <div class="field full"><label for="script-source-detail">Source</label><textarea id="script-source-detail" class="code-editor definition-code" bind:value={form.source} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
-        <div class="field"><label for="script-parameters-detail">Parameters schema (JSON)</label><textarea id="script-parameters-detail" class="code-editor json-editor" bind:value={paramsText} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
-        <div class="field"><label for="script-outputs-detail">Outputs schema (JSON)</label><textarea id="script-outputs-detail" class="code-editor json-editor" bind:value={outputsText} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
-        {#if scriptDraft && !scriptReadOnly && canOperate}<div class="field full"><label for="script-test-inputs">Test inputs (JSON object)</label><textarea id="script-test-inputs" class="code-editor json-editor script-test-inputs" value={scriptTestInputsText} spellcheck="false" readonly={saving} aria-describedby="script-test-inputs-help" oninput={(event) => { scriptTestInputsText = event.currentTarget.value; scriptTestInputsByScriptId = { ...scriptTestInputsByScriptId, [scriptDetail!.id]: scriptTestInputsText }; }}></textarea><small id="script-test-inputs-help">Provide the inputs for this test. Core validates them against the declared parameter schema when you save and test. Maximum size: 32 KiB ({scriptTestInputBytes} bytes).</small></div>{/if}
-        <div class="field full"><label for="script-hash">Source SHA-256</label><code id="script-hash" class="hash-value">{activeScriptVersion.source_sha256}</code></div></div>
+          <div class="field full script-runtime-field"><label for="script-runtime-profile-detail">Runtime profile version</label><div class="select-control-wrap"><select id="script-runtime-profile-detail" class="text-input select-control" value={form.runtime_profile_version_id ?? ''} onchange={(event) => selectRuntimeProfileVersion(event.currentTarget.value)}>{#if pinnedProfileInactive}<option value={form.runtime_profile_version_id ?? ''} disabled>{pinnedProfile?.name} · pinned inactive version</option>{/if}{#each runtimeProfiles.filter((profile) => profile.active) as profile (profile.id)}{#each profile.versions as version (version.id)}<option value={version.id}>{profile.name} · v{version.version} · {version.runtime}</option>{/each}{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if pinnedProfileInactive}<small>This draft can retain its pinned version, but cannot be published while the profile is inactive. Select an active version to migrate it, or reactivate the profile in administration.</small>{/if}</div>
+        {:else}<div class="field script-runtime-field"><label for="script-runtime-detail">Runtime</label><input id="script-runtime-detail" class="text-input" bind:value={form.runtime} readonly={scriptReadOnly || !canOperate} /></div>{/if}
+        <div class="field script-image-field"><label for="script-image-detail">OCI image</label><input id="script-image-detail" class="text-input mono" bind:value={form.image} readonly /></div>
+        <div class="field full script-source-field"><label for="script-source-detail">Source</label><textarea id="script-source-detail" class="code-editor definition-code" bind:value={form.source} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
+        <div class="field script-parameters-field"><label for="script-parameters-detail">Parameters schema (JSON)</label><textarea id="script-parameters-detail" class="code-editor json-editor" bind:value={paramsText} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
+        <div class="field script-outputs-field"><label for="script-outputs-detail">Outputs schema (JSON)</label><textarea id="script-outputs-detail" class="code-editor json-editor" bind:value={outputsText} spellcheck="false" readonly={scriptReadOnly || !canOperate}></textarea></div>
+        {#if scriptDraft && !scriptReadOnly && canOperate}<div class="field full script-test-inputs-field"><label for="script-test-inputs">Test inputs (JSON object)</label><textarea id="script-test-inputs" class="code-editor json-editor script-test-inputs" value={scriptTestInputsText} spellcheck="false" readonly={saving} aria-describedby="script-test-inputs-help" oninput={(event) => { scriptTestInputsText = event.currentTarget.value; scriptTestInputsByScriptId = { ...scriptTestInputsByScriptId, [scriptDetail!.id]: scriptTestInputsText }; }}></textarea><small id="script-test-inputs-help">Provide the inputs for this test. Core validates them against the declared parameter schema. Maximum size: 32 KiB ({scriptTestInputBytes} bytes).</small></div>{/if}
+        <div class="field full script-hash-field"><label for="script-hash">Source SHA-256</label><code id="script-hash" class="hash-value">{activeScriptVersion.source_sha256}</code></div></div>
       </section>
     </div>{/if}
   {:else if resource === 'workflows' && mode === 'list'}
@@ -1156,8 +1156,27 @@
   .definition-panel-heading h2 { margin: 0; font-size: 14px; font-weight: 600; }
   .definition-panel-heading p { margin: 4px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
   .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px 17px; }
+  .script-editor-grid { grid-template-columns: minmax(0, 1.45fr) minmax(270px, .9fr); align-items: start; gap: 14px 18px; }
+  .script-editor-grid > .script-name-field { grid-column: 1 / -1; grid-row: 1; }
+  .script-editor-grid > .script-description-field { grid-column: 1 / -1; grid-row: 2; }
+  .script-editor-grid > .script-runtime-field { grid-column: 2; grid-row: 3; }
+  .script-editor-grid > .script-source-field { grid-column: 1; grid-row: 3 / span 4; }
+  .script-editor-grid > .script-image-field { grid-column: 2; grid-row: 4; }
+  .script-editor-grid > .script-parameters-field { grid-column: 2; grid-row: 5; }
+  .script-editor-grid > .script-outputs-field { grid-column: 2; grid-row: 6; }
+  .script-editor-grid > .script-test-inputs-field { grid-column: 2; grid-row: 7; }
+  .script-editor-grid > .script-hash-field { grid-column: 1 / -1; grid-row: 8; }
+  .script-editor-grid:not(:has(.script-image-field)) > .script-source-field { grid-row: 3 / span 3; }
+  .script-editor-grid:not(:has(.script-image-field)) > .script-parameters-field { grid-row: 4; }
+  .script-editor-grid:not(:has(.script-image-field)) > .script-outputs-field { grid-row: 5; }
+  .script-editor-grid:has(.script-test-inputs-field) > .script-source-field { grid-row: 3 / span 5; }
+  .script-editor-grid:has(.script-image-field):not(:has(.script-test-inputs-field)) > .script-hash-field { grid-row: 7; }
+  .script-editor-grid .script-source-field .definition-code { min-height: 430px; }
   .field { display: grid; min-width: 0; align-content: start; gap: 7px; }
   .field.full { grid-column: 1 / -1; }
+  .script-editor-grid > .script-name-field, .script-editor-grid > .script-description-field, .script-editor-grid > .script-hash-field { grid-column: 1 / -1; }
+  .script-editor-grid > .script-runtime-field, .script-editor-grid > .script-image-field, .script-editor-grid > .script-parameters-field, .script-editor-grid > .script-outputs-field, .script-editor-grid > .script-test-inputs-field { grid-column: 2; }
+  .script-editor-grid > .script-source-field { grid-column: 1; }
   .field > label, .version-bar > label { color: var(--ink); font-size: 12px; font-weight: 500; }
   .field small { color: var(--muted); font-size: 11px; line-height: 1.45; }
   .field small a { color: var(--accent); }
@@ -1297,6 +1316,10 @@
     .definition-panel { padding: 13px; }
     .form-grid { grid-template-columns: minmax(0, 1fr); gap: 13px; }
     .field.full { grid-column: 1; }
+    .script-editor-grid { grid-template-columns: minmax(0, 1fr); }
+    .script-editor-grid > .script-name-field, .script-editor-grid > .script-description-field, .script-editor-grid > .script-runtime-field, .script-editor-grid > .script-image-field, .script-editor-grid > .script-source-field, .script-editor-grid > .script-parameters-field, .script-editor-grid > .script-outputs-field, .script-editor-grid > .script-test-inputs-field, .script-editor-grid > .script-hash-field { grid-column: 1; grid-row: auto; }
+    .script-editor-grid:not(:has(.script-image-field)) > .script-source-field, .script-editor-grid:has(.script-image-field) > .script-source-field, .script-editor-grid:not(:has(.script-image-field)) > .script-parameters-field, .script-editor-grid:not(:has(.script-image-field)) > .script-outputs-field, .script-editor-grid:has(.script-test-inputs-field) > .script-source-field, .script-editor-grid:has(.script-image-field):not(:has(.script-test-inputs-field)) > .script-hash-field { grid-row: auto; }
+    .script-editor-grid .script-source-field .definition-code { min-height: 230px; }
     .definition-code { min-height: 230px; }
     .json-editor { min-height: 100px; }
     .definition-actions { width: 100%; }

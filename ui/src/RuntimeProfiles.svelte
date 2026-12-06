@@ -134,7 +134,7 @@
     <label class="profile-field" for="profile-image"><span>OCI image digest</span><input class="text-input mono" id="profile-image" bind:value={image} placeholder="docker.io/library/python:3.12-alpine@sha256:…" maxlength="512" required disabled={!trustedRegistries.length} /></label>
     <label class="profile-field" for="profile-source"><span>Source filename</span><input class="text-input mono" id="profile-source" bind:value={sourceFilename} maxlength="128" required /></label>
     <label class="profile-field" for="profile-executable"><span>Executable</span><input class="text-input mono" id="profile-executable" bind:value={executable} maxlength="256" required /></label>
-    <label class="profile-field" for="profile-arguments"><span>Arguments (JSON string array)</span><textarea class="text-input mono" id="profile-arguments" bind:value={argumentsJSON} rows="3" spellcheck="false"></textarea></label>
+    <label class="profile-field" for="profile-arguments"><span>Arguments (JSON string array)</span><textarea class="text-input mono" id="profile-arguments" aria-describedby="profile-arguments-help" bind:value={argumentsJSON} rows="3" spellcheck="false"></textarea><small id="profile-arguments-help" class="field-hint">Pass /tmp/&lt;source filename&gt; where the runtime expects the script path.</small></label>
     <div class="profile-create-actions"><button class="button primary" type="submit" disabled={saving || !trustedRegistries.length}>{saving ? 'Publishing…' : 'Publish runtime'}</button></div>
   </form>
 </details>

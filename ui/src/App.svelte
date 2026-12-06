@@ -497,21 +497,15 @@
     <p class="auth-footer">Self-hosted instance · Session expires after 12 hours</p>
   </main>
 {:else}
-<div class="app-shell" class:mobile-menu-open={mobileMenuOpen}>
+<div class="app-shell">
   <aside class="sidebar" aria-label="Main navigation">
     <a class="brand" href="/runs" onclick={(event) => follow(event, '/runs')} aria-label="Intervalis runs">
       <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Intervalis</span>
     </a>
-    <div class="workspace-select">
-      <span class="workspace-label">Workspace</span>
-      <div class="workspace-value">{workspaces.find((item) => item.id === selectedWorkspaceID)?.name ?? (workspaceLoading ? 'Loading workspaces…' : 'No workspace selected')}</div>
-      {#if workspaces.find((item) => item.id === selectedWorkspaceID)}<small>{workspaces.find((item) => item.id === selectedWorkspaceID)?.role} access</small>{/if}
-    </div>
     <nav class="primary-nav">
       <p class="nav-group-label">Execution</p>
       <a href="/runs" class:active={activeView === 'runs' || activeView === 'detail'} aria-current={activeView === 'runs' || activeView === 'detail' ? 'page' : undefined} onclick={(event) => follow(event, '/runs')}><span class="nav-indicator" aria-hidden="true"></span>Runs</a>
       <a href="/workflow-runs" class:active={activeView === 'workflow-run-history'} aria-current={activeView === 'workflow-run-history' ? 'page' : undefined} onclick={(event) => follow(event, '/workflow-runs')}><span class="nav-indicator" aria-hidden="true"></span>Workflow runs</a>
-      {#if canOperate}<a href="/runs/new" class:active={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><span class="nav-indicator" aria-hidden="true"></span>New execution</a>{/if}
       <p class="nav-group-label definition-nav-label">Definitions</p>
       <a href="/workflows" class:active={path.startsWith('/workflows')} aria-current={path.startsWith('/workflows') ? 'page' : undefined} onclick={(event) => follow(event, '/workflows')}><span class="nav-indicator" aria-hidden="true"></span>Workflows</a>
       <a href="/scripts" class:active={path.startsWith('/scripts')} aria-current={path.startsWith('/scripts') ? 'page' : undefined} onclick={(event) => follow(event, '/scripts')}><span class="nav-indicator" aria-hidden="true"></span>Scripts</a>
@@ -525,7 +519,7 @@
 
   <div class="main-column">
     <header class="topbar">
-      <div class="breadcrumbs"><span>{workspaces.find((item) => item.id === selectedWorkspaceID)?.name ?? 'Workspace'}</span><span aria-hidden="true">/</span><strong>{title}</strong></div>
+      <div class="breadcrumbs"><strong>{title}</strong></div>
       <div class="top-actions">
         {#if !workspaceLoading && workspaces.length}<div class="workspace-switcher select-control-wrap"><label class="sr-only" for="workspace">Current workspace</label><select id="workspace" class="text-input select-control" value={selectedWorkspaceID} onchange={selectWorkspace} aria-label="Select workspace">{#each workspaces as workspace (workspace.id)}<option value={workspace.id}>{workspace.name} · {workspace.role}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{/if}
         {#if activeWorkspaceRole === 'owner'}<button class="button quiet compact workspace-manage-toggle" onclick={() => { workspaceMembersOpen = !workspaceMembersOpen; mobileMenuOpen = false; }}>Members</button>{/if}
@@ -534,7 +528,6 @@
         <span class="session-email">{identity?.email}</span><button class="button quiet compact" onclick={signOut}>Sign out</button>
         <button class="icon-button theme-toggle" onclick={toggleTheme} aria-label={isDark ? 'Use light theme' : 'Use dark theme'}><Icon name={isDark ? 'sun' : 'moon'} size="sm" /></button>
       </div>
-      <button class="menu-toggle" aria-label="Open navigation" aria-expanded={mobileMenuOpen} onclick={() => mobileMenuOpen = !mobileMenuOpen}>Menu</button>
     </header>
     {#if mobileMenuOpen}
       <nav class="mobile-menu" aria-label="Mobile navigation">
@@ -543,7 +536,6 @@
         {#if selectedWorkspaceID}<button onclick={() => { mobileMenuOpen = false; workspaceCreateOpen = true; workspaceError = ''; }}>New workspace</button>{/if}
         <a href="/runs" onclick={(event) => follow(event, '/runs')}>Runs</a>
         <a href="/workflow-runs" onclick={(event) => follow(event, '/workflow-runs')}>Workflow runs</a>
-        {#if canOperate}<a href="/runs/new" onclick={(event) => follow(event, '/runs/new')}>New execution</a>{/if}
         <a href="/workflows" onclick={(event) => follow(event, '/workflows')}>Workflows</a>
         <a href="/scripts" onclick={(event) => follow(event, '/scripts')}>Scripts</a>
         <a href="/schedules" onclick={(event) => follow(event, '/schedules')}>Schedules</a>
@@ -635,15 +627,14 @@
         {:else}
           <div class="list-meta"><span>{runs.length} {runs.length === 1 ? 'run' : 'runs'}</span><span>Newest first</span></div>
           <div class="run-table-wrap"><table class="run-table">
-            <thead><tr><th scope="col">Run ID</th><th scope="col">State</th><th scope="col">Runtime image</th><th scope="col">Created</th><th scope="col">Duration</th><th scope="col"><span class="visually-hidden">Open</span></th></tr></thead>
+            <thead><tr><th scope="col">Run ID</th><th scope="col">State</th><th scope="col">Runtime image</th><th scope="col">Created</th><th scope="col">Duration</th></tr></thead>
             <tbody>{#each runs as run (run.id)}
               <tr>
-                <td data-label="Run ID"><a class="mono run-link" href={'/runs/' + encodeURIComponent(run.id)} onclick={(event) => follow(event, '/runs/' + encodeURIComponent(run.id))}>{run.id}</a></td>
+                <td data-label="Run ID"><a class="mono run-link" title={run.id} href={'/runs/' + encodeURIComponent(run.id)} onclick={(event) => follow(event, '/runs/' + encodeURIComponent(run.id))}>{run.id}</a></td>
                 <td data-label="State"><span class="state-text" class:success={run.state === 'succeeded'} class:danger={run.state === 'failed'} class:running={['queued','starting','running'].includes(run.state)}><span class="state-dot"></span>{stateLabel(run.state)}</span></td>
-                <td data-label="Runtime image"><span class="mono muted-text">{run.image ?? 'Not recorded'}</span></td>
+                <td data-label="Runtime image"><span class="mono muted-text" title={run.image ?? 'Not recorded'}>{run.image ?? 'Not recorded'}</span></td>
                 <td data-label="Created">{timeLabel(run.created_at)}</td>
                 <td data-label="Duration">{elapsed(run.started_at, runEnd(run))}</td>
-                <td class="row-action"><a href={'/runs/' + encodeURIComponent(run.id)} aria-label={'Open run ' + run.id} onclick={(event) => follow(event, '/runs/' + encodeURIComponent(run.id))}>Inspect</a></td>
               </tr>
             {/each}</tbody>
           </table></div>
@@ -717,8 +708,7 @@
     <a href="/runs" class:current={activeView === 'runs' || activeView === 'detail'} aria-current={activeView === 'runs' || activeView === 'detail' ? 'page' : undefined} onclick={(event) => follow(event, '/runs')}><Icon name="runs" size="sm" /><span>Runs</span></a>
     <a href="/workflows" class:current={path.startsWith('/workflows')} aria-current={path.startsWith('/workflows') ? 'page' : undefined} onclick={(event) => follow(event, '/workflows')}><Icon name="workflow" size="sm" /><span>Workflows</span></a>
     <a href="/scripts" class:current={path.startsWith('/scripts')} aria-current={path.startsWith('/scripts') ? 'page' : undefined} onclick={(event) => follow(event, '/scripts')}><Icon name="file-code" size="sm" /><span>Scripts</span></a>
-    <a href="/schedules" class:current={path.startsWith('/schedules')} aria-current={path.startsWith('/schedules') ? 'page' : undefined} onclick={(event) => follow(event, '/schedules')}><Icon name="calendar" size="sm" /><span>Schedule</span></a>
-    {#if canOperate}<a href="/runs/new" class:current={activeView === 'new'} aria-current={activeView === 'new' ? 'page' : undefined} onclick={(event) => follow(event, '/runs/new')}><Icon name="plus" size="sm" /><span>New run</span></a>{/if}
+    <button class:current={mobileMenuOpen} aria-expanded={mobileMenuOpen} aria-label="More navigation" onclick={() => mobileMenuOpen = !mobileMenuOpen}><Icon name="more-horizontal" size="sm" /><span>More</span></button>
   </nav>
   <ConfirmDialog
     open={cancelDialogOpen}
@@ -739,8 +729,6 @@
 <style>
   .unlimited-timeout { display: flex; align-items: center; gap: 8px; min-height: 36px; margin-bottom: 8px; font-size: 12px; cursor: pointer; }
   .unlimited-timeout input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
-  :global(.workspace-select small) { color: var(--muted); padding-left: 3px; font-size: 10px; }
-  :global(.workspace-label) { color: var(--muted); font-size: 11px; padding-left: 3px; }
   :global(.workspace-switcher) { width: min(250px, 28vw); min-width: 120px; }
   :global(.workspace-switcher .select-control) { width: 100%; min-width: 0; height: 34px; font-size: 11px; }
   :global(.workspace-create-toggle) { min-height: 32px; }
