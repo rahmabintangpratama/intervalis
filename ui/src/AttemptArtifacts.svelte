@@ -19,6 +19,8 @@
   let requestSequence = 0;
   let activeAttemptID = '';
   let mounted = true;
+  let activeRefreshStarted = false;
+  let refreshAfterActive = false;
 
   $: if (attemptID && attemptID !== activeAttemptID) {
     activeAttemptID = attemptID;
@@ -29,10 +31,20 @@
     void loadArtifacts();
   }
 
+  $: if (refreshWhileActive) activeRefreshStarted = true;
+  $: if (!refreshWhileActive && activeRefreshStarted) {
+    activeRefreshStarted = false;
+    refreshAfterActive = true;
+    if (!requestInFlight) {
+      refreshAfterActive = false;
+      void loadArtifacts(true);
+    }
+  }
+
   onMount(() => {
     refreshTimer = setInterval(() => {
       if (refreshWhileActive) void loadArtifacts(true);
-    }, 3000);
+    }, 5000);
     return () => {
       mounted = false;
       if (refreshTimer) clearInterval(refreshTimer);
@@ -59,6 +71,10 @@
         requestInFlight = false;
         requestAttemptID = '';
         if (mounted) loading = false;
+        if (mounted && refreshAfterActive) {
+          refreshAfterActive = false;
+          void loadArtifacts(true);
+        }
       }
     }
   }

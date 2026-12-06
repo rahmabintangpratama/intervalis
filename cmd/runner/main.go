@@ -52,6 +52,7 @@ type runner struct {
 	storageTelemetry             resource.StorageTelemetryState
 	storageFreeBytes             int64
 	storageObservedAt            time.Time
+	idlePollInterval             time.Duration
 }
 
 type dockerRuntimeInfo struct {
@@ -231,6 +232,7 @@ func (r *runner) poll(ctx context.Context) error {
 	}
 	clear(payload)
 	r.execute(ctx, attempt, claim.SecretValues)
+	r.idlePollInterval = 0
 	r.waitReason = ""
 	return nil
 }
@@ -507,7 +509,23 @@ func (r *runner) wait(ctx context.Context, reason string) {
 		r.logger.Info("runner waiting", "reason", reason)
 		r.waitReason = reason
 	}
-	sleep(ctx, r.cfg.PollInterval)
+	interval := r.cfg.PollInterval
+	if reason == "queue_empty" {
+		if r.idlePollInterval > 0 {
+			interval = r.idlePollInterval
+		}
+		if interval < 8*time.Second {
+			r.idlePollInterval = interval * 2
+			if r.idlePollInterval > 8*time.Second {
+				r.idlePollInterval = 8 * time.Second
+			}
+		} else {
+			r.idlePollInterval = interval
+		}
+	} else {
+		r.idlePollInterval = 0
+	}
+	sleep(ctx, interval)
 }
 
 func (r *runner) execute(parent context.Context, a store.Attempt, secretValues map[string]string) {

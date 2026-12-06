@@ -61,6 +61,22 @@ func TestRunnerHTTPClientDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
+func TestQueueEmptyPollingBacksOffAndResets(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := &runner{cfg: config.Config{PollInterval: 2 * time.Second}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	for index, want := range []time.Duration{4 * time.Second, 8 * time.Second, 8 * time.Second} {
+		r.wait(ctx, "queue_empty")
+		if r.idlePollInterval != want {
+			t.Fatalf("idle interval after empty poll %d = %s, want %s", index+1, r.idlePollInterval, want)
+		}
+	}
+	r.wait(ctx, "capacity")
+	if r.idlePollInterval != 0 {
+		t.Fatalf("idle interval after capacity wait = %s, want reset", r.idlePollInterval)
+	}
+}
+
 func TestArtifactArchiveUploadsRegularFileWithFencedIdentity(t *testing.T) {
 	var uploads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

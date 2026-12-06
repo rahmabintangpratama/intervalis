@@ -79,7 +79,7 @@
     const onPopState = () => { path = window.location.pathname.replace(/\/$/, '') || '/runs'; if (authState === 'authenticated') void loadCurrentRoute(); };
     window.addEventListener('popstate', onPopState);
     void refreshHealth();
-    healthTimer = setInterval(() => void refreshHealth(), 15000);
+    healthTimer = setInterval(() => void refreshHealth(), 30000);
     void initializeAuth();
     return () => {
       window.removeEventListener('popstate', onPopState);
@@ -319,7 +319,7 @@
               refreshTimer = undefined;
             }
           } catch (error) { detailError = errorMessage(error); }
-        }, 2000);
+        }, 5000);
       }
     } catch (error) {
       detailError = errorMessage(error);
@@ -483,7 +483,6 @@
     </nav>
     <div class="sidebar-bottom">
       <div class="connection-state"><span class="connected"></span><span>{identity?.email}</span></div>
-      <button class="text-button" onclick={signOut}>Sign out</button>
       <button class="theme-button" onclick={toggleTheme}><span>{isDark ? 'Light theme' : 'Dark theme'}</span><Icon name={isDark ? 'sun' : 'moon'} size="sm" /></button>
     </div>
   </aside>
@@ -503,7 +502,7 @@
     </header>
     {#if mobileMenuOpen}
       <nav class="mobile-menu" aria-label="Mobile navigation">
-        {#if workspaces.length}<label class="mobile-workspace-label" for="mobile-workspace">Workspace</label><select id="mobile-workspace" class="text-input select-control" value={selectedWorkspaceID} onchange={selectWorkspace}>{#each workspaces as workspace (workspace.id)}<option value={workspace.id}>{workspace.name} · {workspace.role}</option>{/each}</select>{/if}
+        {#if workspaces.length}<label class="mobile-workspace-label" for="mobile-workspace">Workspace</label><div class="select-control-wrap"><select id="mobile-workspace" class="text-input select-control" value={selectedWorkspaceID} onchange={selectWorkspace}>{#each workspaces as workspace (workspace.id)}<option value={workspace.id}>{workspace.name} · {workspace.role}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{/if}
         {#if activeWorkspaceRole === 'owner'}<button onclick={() => { mobileMenuOpen = false; workspaceMembersOpen = !workspaceMembersOpen; }}>Manage members</button>{/if}
         <button onclick={() => { mobileMenuOpen = false; workspaceCreateOpen = true; workspaceError = ''; }}>New workspace</button>
         <a href="/runs" onclick={(event) => follow(event, '/runs')}>Runs</a>
@@ -722,7 +721,6 @@
   }
   @media (max-width: 560px) {
     :global(.workspace-switcher) { width: min(160px, 40vw); min-width: 100px; }
-    :global(.workspace-switcher .select-control) { padding-right: 28px; }
     :global(.workspace-create-panel) { align-items: stretch; flex-direction: column; }
     :global(.workspace-create-actions .button) { flex: 1; }
   }

@@ -8,7 +8,9 @@ import (
 	"github.com/intervalis/intervalis/internal/resource"
 )
 
-const dockerUsageSampleInterval = time.Second
+// Usage is diagnostic only; a five-second sample keeps Docker CLI overhead low
+// without changing the OCI limits that enforce task resource boundaries.
+const dockerUsageSampleInterval = 5 * time.Second
 const dockerUsageCommandTimeout = 3 * time.Second
 
 // startDockerUsageSampler tracks maxima from best-effort Docker stats samples.
