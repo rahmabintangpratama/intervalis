@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Clarified that restore is limited to empty database and artifact targets; populated-target replacement is intentionally unsupported.
 - Added owner/admin-authorized deletion for empty non-default workspaces only. Resource-bearing workspaces are rejected, memberships are removed, audit records remain in instance history, and the default workspace is protected; PostgreSQL foreign keys guard concurrent resource creation.
 - Show the protected default-workspace state in settings, and keep the full sidebar navigation scrollable above its fixed footer on short viewports.
 - Require both instance-operator authority and workspace-editor access to reconcile unknown task outcomes; API/PostgreSQL coverage now checks viewer and cross-workspace denial.
