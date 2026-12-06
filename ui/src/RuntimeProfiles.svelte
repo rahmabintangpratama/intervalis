@@ -111,8 +111,8 @@
 {#if error}<div class="profile-feedback error" role="alert"><Icon name="alert-triangle" size="sm" />{error}</div>{/if}
 {#if success}<div class="profile-feedback success" role="status">{success}</div>{/if}
 
-<section class="profile-panel" aria-labelledby="new-profile-title">
-  <div class="panel-heading"><div><p class="eyebrow">Approved environments</p><h2 id="new-profile-title">Create a runtime profile</h2></div></div>
+<details class="profile-panel profile-create">
+  <summary class="panel-heading"><div><p class="eyebrow">Approved environments</p><h2 id="new-profile-title">Publish a runtime</h2></div></summary>
       <p class="profile-note">New versions use digest-pinned images from the trusted registries configured for this deployment.</p>
   {#if !trustedRegistries.length}<p class="profile-feedback error" role="status">No trusted registries are configured for runtime profiles.</p>{:else}<p class="profile-registries">Trusted registries: <span class="mono">{trustedRegistries.join(', ')}</span></p>{/if}
   <form class="profile-create-form" onsubmit={create}>
@@ -124,7 +124,7 @@
     <label class="profile-field" for="profile-arguments"><span>Arguments (JSON string array)</span><textarea class="text-input mono" id="profile-arguments" bind:value={argumentsJSON} rows="3" spellcheck="false"></textarea></label>
     <div class="profile-create-actions"><button class="button primary" type="submit" disabled={saving || !trustedRegistries.length}>{saving ? 'Publishing…' : 'Publish runtime'}</button></div>
   </form>
-</section>
+</details>
 
 <section class="profile-panel" aria-labelledby="profiles-title">
   <div class="panel-heading"><div><p class="eyebrow">Versioned catalog</p><h2 id="profiles-title">Runtime profiles</h2></div><span class="profile-count">{items.length}</span></div>
@@ -137,11 +137,13 @@
         <p class="profile-image mono">{profile.current_version.image}</p>
         <div class="profile-meta"><span>Updated {timeLabel(profile.updated_at)}</span><span>{profile.versions.length} immutable {profile.versions.length === 1 ? 'version' : 'versions'}</span></div>
         <details class="profile-history"><summary>Version history</summary><ol>{#each profile.versions as version (version.id)}<li><strong>v{version.version}</strong><span>{version.runtime} · {version.executable}</span><code>{version.image}</code><time>{timeLabel(version.created_at)}</time></li>{/each}</ol></details>
-        <div class="profile-editors">
+        <details class="profile-editor">
+          <summary>Edit profile</summary>
+          <div class="profile-editors">
           <label for={'profile-rename-' + profile.id}>Profile name<input class="text-input" id={'profile-rename-' + profile.id} value={renameDraft[profile.id] ?? profile.name} oninput={(event) => renameDraft = { ...renameDraft, [profile.id]: event.currentTarget.value }} maxlength="120" /></label>
           <button class="button quiet compact" type="button" onclick={() => void rename(profile)} disabled={saving || !renameDraft[profile.id]?.trim() || renameDraft[profile.id]?.trim() === profile.name}>Rename</button>
-        </div>
-        <div class="profile-editors version-editor">
+          </div>
+          <div class="profile-editors version-editor">
           <label for={'profile-version-runtime-' + profile.id}>Runtime key<input class="text-input" id={'profile-version-runtime-' + profile.id} value={versionRuntime[profile.id] ?? profile.current_version.runtime} oninput={(event) => versionRuntime = { ...versionRuntime, [profile.id]: event.currentTarget.value }} maxlength="40" /></label>
           <label for={'profile-version-image-' + profile.id}>OCI image digest<input class="text-input mono" id={'profile-version-image-' + profile.id} value={versionImage[profile.id] ?? profile.current_version.image} oninput={(event) => versionImage = { ...versionImage, [profile.id]: event.currentTarget.value }} maxlength="512" /></label>
           <label for={'profile-version-source-' + profile.id}>Source filename<input class="text-input mono" id={'profile-version-source-' + profile.id} value={versionSourceFilename[profile.id] ?? profile.current_version.source_filename} oninput={(event) => versionSourceFilename = { ...versionSourceFilename, [profile.id]: event.currentTarget.value }} maxlength="128" /></label>
@@ -149,7 +151,8 @@
           <label for={'profile-version-arguments-' + profile.id}>Arguments<textarea class="text-input mono" id={'profile-version-arguments-' + profile.id} value={versionArguments[profile.id] ?? '[]'} oninput={(event) => versionArguments = { ...versionArguments, [profile.id]: event.currentTarget.value }} rows="2" spellcheck="false"></textarea></label>
           <button class="button quiet compact" type="button" onclick={() => void addVersion(profile)} disabled={saving || !versionImage[profile.id]?.trim()} >Publish version</button>
           <button class="button quiet compact" type="button" onclick={() => void toggle(profile)} disabled={saving}>{profile.active ? 'Deactivate' : 'Activate'}</button>
-        </div>
+          </div>
+        </details>
       </article>
     {/each}
   </div>{/if}
@@ -168,19 +171,26 @@
   .profile-create-actions { grid-column: 1 / -1; display: flex; justify-content: end; border-top: 1px solid var(--line); padding-top: 12px; }
   .profile-count { color: var(--muted); font-size: 12px; }
   .profile-list { display: grid; margin-top: 12px; }
-  .profile-row { min-width: 0; border-top: 1px solid var(--line); padding: 15px 0; }
-  .profile-identity { display: flex; align-items: start; justify-content: space-between; gap: 10px; }
+  .profile-row { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(260px, 2fr) minmax(145px, 1fr) auto; align-items: center; gap: 12px; min-width: 0; border-top: 1px solid var(--line); padding: 10px 0; }
+  .profile-identity { display: flex; align-items: start; justify-content: space-between; gap: 8px; min-width: 0; }
   .profile-identity h3 { margin: 0; font-size: 14px; }
   .profile-version, .profile-meta { color: var(--muted); font-size: 11px; }
   .profile-state { border: 1px solid var(--line); border-radius: 999px; padding: 4px 8px; font-size: 10px; }
   .profile-state.active { color: var(--success); }
-  .profile-image { margin: 10px 0; font-size: 11px; overflow-wrap: anywhere; }
-  .profile-meta { display: flex; flex-wrap: wrap; gap: 14px; }
-  .profile-history { margin-top: 10px; color: var(--muted); font-size: 11px; }
+  .profile-image { margin: 0; font-size: 11px; overflow-wrap: anywhere; }
+  .profile-meta { display: grid; gap: 4px; color: var(--muted); font-size: 11px; }
+  .profile-history, .profile-editor { grid-column: 1 / -1; }
+  .profile-history { color: var(--muted); font-size: 11px; }
   .profile-history summary { cursor: pointer; width: fit-content; }
   .profile-history ol { display: grid; gap: 7px; padding-left: 20px; }
   .profile-history li { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; gap: 10px; align-items: start; }
   .profile-history code { min-width: 0; overflow-wrap: anywhere; }
+  .profile-editor { border-top: 1px solid var(--line); padding-top: 9px; color: var(--muted); font-size: 11px; }
+  .profile-editor > summary { cursor: pointer; width: fit-content; }
+  .profile-create > summary { cursor: pointer; list-style: none; }
+  .profile-create > summary::-webkit-details-marker { display: none; }
+  .profile-create > summary::after { content: '+'; color: var(--accent); font-size: 16px; }
+  .profile-create[open] > summary::after { content: '−'; }
   .profile-editors { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; margin-top: 12px; }
   .profile-editors label { display: grid; min-width: 0; gap: 5px; color: var(--muted); font-size: 10px; }
   .profile-editors input { width: 100%; min-width: 0; }
@@ -193,5 +203,6 @@
   .profile-feedback.success { color: var(--success); }
   @media (max-width: 800px) { .profile-create-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (max-width: 800px) { .version-editor { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @media (max-width: 560px) { .profile-create-form { grid-template-columns: 1fr; } .profile-create-actions { justify-content: stretch; } .profile-create-actions .button { width: 100%; min-height: 42px; } .profile-history li { grid-template-columns: auto auto minmax(0, 1fr); } .profile-history time { grid-column: 3; } .profile-editors, .version-editor { grid-template-columns: 1fr 1fr; } .profile-editors label { grid-column: 1 / -1; } .profile-editors .button { min-height: 40px; } }
+  @media (max-width: 800px) { .profile-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .profile-identity, .profile-image { grid-column: 1 / -1; } .profile-meta { grid-column: 1; } }
+  @media (max-width: 560px) { .profile-create-form { grid-template-columns: 1fr; } .profile-create-actions { justify-content: stretch; } .profile-create-actions .button { width: 100%; min-height: 42px; } .profile-row { grid-template-columns: 1fr; } .profile-identity, .profile-image, .profile-meta, .profile-history, .profile-editor { grid-column: 1; } .profile-history li { grid-template-columns: auto auto minmax(0, 1fr); } .profile-history time { grid-column: 3; } .profile-editors, .version-editor { grid-template-columns: 1fr 1fr; } .profile-editors label { grid-column: 1 / -1; } .profile-editors .button { min-height: 40px; } }
 </style>
