@@ -369,7 +369,7 @@ func (s *Store) ClaimSecure(ctx context.Context, runner string, lease time.Durat
 	FROM claimed c
 	LEFT JOIN workflow_task_runs wtr ON wtr.id=c.workflow_task_run_id
 		LEFT JOIN script_versions sv ON sv.id=wtr.script_version_id
-		LEFT JOIN runtime_profile_versions rpv ON rpv.id=sv.runtime_profile_version_id`, runner, lease.String(), maxConcurrent, allowSecretDelivery, limitsJSON).
+		LEFT JOIN runtime_profile_versions rpv ON rpv.id=COALESCE(sv.runtime_profile_version_id,c.runtime_profile_version_id)`, runner, lease.String(), maxConcurrent, allowSecretDelivery, limitsJSON).
 		Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.WorkflowTaskRunID, &a.InputSnapshot, &a.OutputSchema, &a.EffectiveLimits, &a.RuntimeSourceFilename, &a.RuntimeExecutable, &a.RuntimeArguments, &a.RuntimeContract)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

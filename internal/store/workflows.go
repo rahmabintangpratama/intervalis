@@ -136,9 +136,9 @@ func (s *Store) CreateScriptDraftTest(ctx context.Context, scriptID uuid.UUID, i
 	if err := workflow.ValidateSchema(outputs); err != nil {
 		return attempt, fmt.Errorf("saved draft output schema is invalid: %w", err)
 	}
-	err = tx.QueryRow(ctx, `INSERT INTO execution_attempts(workspace_id,image,runtime,script,timeout_seconds,state,input_snapshot,output_schema)
-		VALUES($1,$2,$3,$4,300,'queued',$5::jsonb,$6::jsonb)
-		RETURNING id,image,runtime,script,timeout_seconds,state,created_at,fencing_token,attempt_number,logs,input_snapshot,output_schema`, workspace, image, runtime, source, inputs, outputs).
+	err = tx.QueryRow(ctx, `INSERT INTO execution_attempts(workspace_id,image,runtime,script,timeout_seconds,state,input_snapshot,output_schema,runtime_profile_version_id)
+		VALUES($1,$2,$3,$4,300,'queued',$5::jsonb,$6::jsonb,$7)
+		RETURNING id,image,runtime,script,timeout_seconds,state,created_at,fencing_token,attempt_number,logs,input_snapshot,output_schema`, workspace, image, runtime, source, inputs, outputs, nullableRuntimeProfileID(runtimeProfileVersionID)).
 		Scan(&attempt.ID, &attempt.Image, &attempt.Runtime, &attempt.Script, &attempt.TimeoutSeconds, &attempt.State, &attempt.CreatedAt, &attempt.FencingToken, &attempt.AttemptNumber, &attempt.Logs, &attempt.InputSnapshot, &attempt.OutputSchema)
 	if err != nil {
 		return Attempt{}, err

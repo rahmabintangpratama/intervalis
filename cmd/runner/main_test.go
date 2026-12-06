@@ -350,6 +350,38 @@ func TestRuntimeWrappersUseOnlyBoundedTmpfsPaths(t *testing.T) {
 	}
 }
 
+func TestDeclarativeTaskArchiveStagesTheCommonContract(t *testing.T) {
+	envelope, err := marshalTaskEnvelopeWithSecrets("printf test", json.RawMessage(`{"value":7}`), map[string]string{"API_TOKEN": "synthetic-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveBytes, err := declarativeTaskArchive(envelope, "task.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(archiveBytes)
+	reader := tar.NewReader(bytes.NewReader(archiveBytes))
+	files := map[string][]byte{}
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header.Typeflag == tar.TypeReg {
+			files[header.Name], err = io.ReadAll(reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if string(files["task.sh"]) != "printf test" || string(files["intervalis-input.json"]) != `{"value":7}` || string(files["intervalis-secrets.json"]) != `{"API_TOKEN":"synthetic-secret"}` || string(files["intervalis-output.json"]) != `{}` {
+		t.Fatalf("unexpected staged task files: %#v", files)
+	}
+}
+
 func TestTaskWrappersOCI(t *testing.T) {
 	if os.Getenv("INTERVALIS_TEST_OCI") != "true" {
 		t.Skip("set INTERVALIS_TEST_OCI=true to exercise task wrappers in disposable OCI containers")

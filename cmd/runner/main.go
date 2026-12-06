@@ -542,15 +542,19 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 			err = supportErr
 			output.Write([]byte(supportErr.Error()))
 		} else {
-			taskRan = true
 			stopUsageSampling = startDockerUsageSampler(taskCtx, name)
-			execArgs := []string{"exec", "-i", name, entrypoint}
-			execArgs = append(execArgs, wrapper...)
-			cmd := exec.CommandContext(taskCtx, "docker", execArgs...)
-			cmd.Stdin = bytes.NewReader(envelope)
-			cmd.Stdout = output
-			cmd.Stderr = output
-			err = cmd.Run()
+			if a.Runtime == "python" || a.Runtime == "node" {
+				taskRan = true
+				execArgs := []string{"exec", "-i", name, entrypoint}
+				execArgs = append(execArgs, wrapper...)
+				cmd := exec.CommandContext(taskCtx, "docker", execArgs...)
+				cmd.Stdin = bytes.NewReader(envelope)
+				cmd.Stdout = output
+				cmd.Stderr = output
+				err = cmd.Run()
+			} else if err = runDeclarativeRuntime(taskCtx, name, a, envelope, entrypoint, wrapper, output); err == nil {
+				taskRan = true
+			}
 		}
 	}
 	state := "succeeded"
@@ -681,6 +685,114 @@ type taskExecutionEnvelope struct {
 	Source  string            `json:"source"`
 	Input   json.RawMessage   `json:"input"`
 	Secrets map[string]string `json:"secrets,omitempty"`
+}
+
+func runDeclarativeRuntime(ctx context.Context, containerName string, attempt store.Attempt, envelope []byte, executable string, arguments []string, output io.Writer) error {
+	archive, err := declarativeTaskArchive(envelope, attempt.RuntimeSourceFilename)
+	if err != nil {
+		return err
+	}
+	defer clear(archive)
+	stage := exec.CommandContext(ctx, "docker", "exec", "-i", containerName, "/bin/sh", "-c", "umask 000; tar -C /tmp -xf -")
+	stage.Stdin = bytes.NewReader(archive)
+	var stageOutput cappedBuffer
+	stageOutput.max = 4096
+	stage.Stdout = &stageOutput
+	stage.Stderr = &stageOutput
+	if err := stage.Run(); err != nil {
+		return fmt.Errorf("could not stage task files in runtime container: %s", strings.TrimSpace(stageOutput.String()))
+	}
+	command := append([]string{"exec", containerName, executable}, arguments...)
+	task := exec.CommandContext(ctx, "docker", command...)
+	task.Stdout = output
+	task.Stderr = output
+	if err := task.Run(); err != nil {
+		return err
+	}
+	encodedOutput, err := readDeclarativeTaskOutput(ctx, containerName)
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(output, taskOutputMarker+base64.StdEncoding.EncodeToString(encodedOutput)+"\n")
+	return err
+}
+
+func declarativeTaskArchive(encodedEnvelope []byte, sourceFilename string) ([]byte, error) {
+	var envelope taskExecutionEnvelope
+	if err := json.Unmarshal(encodedEnvelope, &envelope); err != nil || envelope.Source == "" {
+		return nil, errors.New("task execution payload is invalid")
+	}
+	if sourceFilename == "" || strings.Contains(sourceFilename, "..") || strings.ContainsAny(sourceFilename, "/\\\x00") {
+		return nil, errors.New("runtime source filename is invalid")
+	}
+	input := envelope.Input
+	if len(input) == 0 {
+		input = json.RawMessage(`{}`)
+	}
+	if !json.Valid(input) || len(input) > maxTaskInputSnapshot {
+		return nil, errors.New("task input is invalid")
+	}
+	secrets, err := json.Marshal(envelope.Secrets)
+	if err != nil {
+		return nil, errors.New("task secrets could not be encoded")
+	}
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	entries := []struct {
+		name string
+		data []byte
+		mode int64
+	}{
+		{name: sourceFilename, data: []byte(envelope.Source), mode: 0444},
+		{name: strings.TrimPrefix(taskInputFilePath, "/tmp/"), data: input, mode: 0444},
+		{name: strings.TrimPrefix(taskSecretsFilePath, "/tmp/"), data: secrets, mode: 0444},
+		{name: strings.TrimPrefix(taskOutputFilePath, "/tmp/"), data: []byte(`{}`), mode: 0666},
+		{name: strings.TrimPrefix(taskArtifactDirPath, "/tmp/") + "/", mode: 0777},
+	}
+	for _, entry := range entries {
+		typeflag := byte(tar.TypeReg)
+		size := int64(len(entry.data))
+		if strings.HasSuffix(entry.name, "/") {
+			typeflag = tar.TypeDir
+			size = 0
+		}
+		if err := writer.WriteHeader(&tar.Header{Name: entry.name, Mode: entry.mode, Size: size, Typeflag: typeflag, Format: tar.FormatUSTAR}); err != nil {
+			return nil, err
+		}
+		if size > 0 {
+			if _, err := writer.Write(entry.data); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	clear(secrets)
+	return archive.Bytes(), nil
+}
+
+func readDeclarativeTaskOutput(ctx context.Context, containerName string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "docker", "exec", containerName, "tar", "-C", "/tmp", "-cf", "-", strings.TrimPrefix(taskOutputFilePath, "/tmp/"))
+	var archive cappedBuffer
+	archive.max = maxTaskOutputSnapshot + 8192
+	var stderr cappedBuffer
+	stderr.max = 4096
+	cmd.Stdout = &archive
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("could not collect task output: %s", strings.TrimSpace(stderr.String()))
+	}
+	reader := tar.NewReader(bytes.NewReader([]byte(archive.rawString())))
+	header, err := reader.Next()
+	if err != nil || header.Name != strings.TrimPrefix(taskOutputFilePath, "/tmp/") || header.Typeflag != tar.TypeReg || header.Size > maxTaskOutputSnapshot {
+		return nil, errors.New("task output file is invalid or exceeds the size limit")
+	}
+	content, err := io.ReadAll(io.LimitReader(reader, maxTaskOutputSnapshot+1))
+	if err != nil || int64(len(content)) != header.Size {
+		return nil, errors.New("task output file could not be read")
+	}
+	return content, nil
 }
 
 func marshalTaskEnvelope(source string, input json.RawMessage) ([]byte, error) {

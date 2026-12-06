@@ -81,6 +81,13 @@ func TestRuntimeProfileVersionsAreImmutableAndPinnedByScriptsPostgres(t *testing
 	if err != nil || draftTest.Image != imageV1 || draftTest.Runtime != "ruby" || draftTest.RuntimeExecutable != "ruby" {
 		t.Fatalf("draft test did not use the selected runtime image and launcher: %#v err=%v", draftTest, err)
 	}
+	claimedDraftTest, err := st.Claim(workspaceCtx, "runtime-profile-test-runner", time.Minute)
+	if err != nil || claimedDraftTest.ID != draftTest.ID || claimedDraftTest.RuntimeSourceFilename != "task.rb" || claimedDraftTest.RuntimeExecutable != "ruby" || len(claimedDraftTest.RuntimeArguments) != 1 || claimedDraftTest.RuntimeArguments[0] != "/tmp/task.rb" || claimedDraftTest.RuntimeContract != "intervalis-task-v1" {
+		t.Fatalf("Runner claim did not retain the draft's pinned runtime contract: %#v err=%v", claimedDraftTest, err)
+	}
+	if err := st.CompleteWithOutputs(workspaceCtx, claimedDraftTest.ID, claimedDraftTest.RunnerID, claimedDraftTest.FencingToken, "succeeded", intPointer(0), "synthetic runtime profile test complete", "", json.RawMessage(`{}`), 64*1024); err != nil {
+		t.Fatalf("complete synthetic runtime profile test: %v", err)
+	}
 	if _, err := st.PublishScript(workspaceCtx, script.ID, nil); err != nil {
 		t.Fatalf("profile-approved image could not be published independently of the legacy image list: %v", err)
 	}
