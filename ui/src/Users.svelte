@@ -123,7 +123,7 @@
     <div class="field"><label for="new-user-email">Email</label><input class="text-input" id="new-user-email" type="email" bind:value={email} autocomplete="off" maxlength="320" required /></div>
     <div class="field"><label for="new-user-password">Initial password</label><VisibilityInput id="new-user-password" ariaLabel="initial password" bind:value={password} autocomplete="new-password" minlength={12} required /><small>At least 12 characters. Share it with the user through a separate secure channel.</small></div>
     <div class="field"><label for="new-user-role">Role</label><select class="text-input" id="new-user-role" bind:value={role}><option value="operator">Operator</option><option value="viewer">Viewer</option><option value="admin">Administrator</option></select></div>
-    <button class="button primary form-grid-action" type="submit" disabled={saving}>{saving ? 'Creating…' : 'Create account'}</button>
+    <div class="field field-action"><span aria-hidden="true"></span><button class="button primary form-grid-action" type="submit" disabled={saving}>{saving ? 'Creating…' : 'Create account'}</button></div>
   </form>
 </section>
 
@@ -209,7 +209,7 @@
   @media (max-width: 560px) {
     .user-panel { padding: 14px; }
     .user-create-form { grid-template-columns: minmax(0, 1fr); }
-    .user-create-form > button { min-height: 44px; }
+    .user-create-form .form-grid-action { min-height: 44px; }
     .user-row { grid-template-columns: minmax(0, 1fr); gap: 10px; }
     .user-identity, .user-actions { grid-column: auto; }
     .user-actions .button { min-height: 40px; }

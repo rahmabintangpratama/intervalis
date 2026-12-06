@@ -14,7 +14,7 @@ import (
 )
 
 var (
-	ErrInvalidRuntimeProfile  = errors.New("runtime profile requires a name, supported runtime, and digest-pinned image")
+	ErrInvalidRuntimeProfile  = errors.New("runtime profile requires a name, valid runtime key, digest-pinned image, and launcher")
 	ErrInactiveRuntimeProfile = errors.New("runtime profile is inactive")
 )
 

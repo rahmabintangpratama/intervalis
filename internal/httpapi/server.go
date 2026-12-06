@@ -42,9 +42,10 @@ func currentRunnerID(r *http.Request) (string, bool) {
 }
 
 type createRequest struct {
-	Image          string `json:"image"`
-	Script         string `json:"script"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
+	Image             string `json:"image"`
+	Script            string `json:"script"`
+	TimeoutSeconds    int    `json:"timeout_seconds"`
+	UnlimitedDuration bool   `json:"unlimited_duration"`
 }
 type completionRequest struct {
 	RunnerID      string                  `json:"runner_id"`
@@ -296,12 +297,21 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "script must be between 1 byte and 128 KiB")
 		return
 	}
-	if req.TimeoutSeconds == 0 {
-		req.TimeoutSeconds = 30
-	}
-	if req.TimeoutSeconds < 1 || req.TimeoutSeconds > 3600 {
-		writeError(w, http.StatusBadRequest, "timeout_seconds must be between 1 and 3600")
-		return
+	if req.UnlimitedDuration {
+		user, ok := currentUser(r)
+		if !ok || user.Role != "admin" {
+			writeError(w, http.StatusForbidden, "administrator permission is required for unlimited execution")
+			return
+		}
+		req.TimeoutSeconds = 0
+	} else {
+		if req.TimeoutSeconds == 0 {
+			req.TimeoutSeconds = 30
+		}
+		if req.TimeoutSeconds < 1 || req.TimeoutSeconds > 3600 {
+			writeError(w, http.StatusBadRequest, "timeout_seconds must be between 1 and 3600")
+			return
+		}
 	}
 	ctx, cancel := httpTimeout(r, 5*time.Second)
 	defer cancel()
@@ -621,13 +631,14 @@ type runSummary struct {
 	Logs            string                  `json:"logs"`
 	Error           string                  `json:"error,omitempty"`
 	AttemptNumber   int                     `json:"attempt_number"`
+	TimeoutSeconds  int                     `json:"timeout_seconds"`
 	Output          json.RawMessage         `json:"output,omitempty"`
 	EffectiveLimits *resource.TaskLimits    `json:"effective_limits,omitempty"`
 	ObservedUsage   *resource.ObservedUsage `json:"observed_usage,omitempty"`
 }
 
 func summary(a store.Attempt) runSummary {
-	return runSummary{ID: a.ID.String(), State: a.State, Image: a.Image, CreatedAt: a.CreatedAt, StartedAt: a.StartedAt, FinishedAt: a.FinishedAt, ExitCode: a.ExitCode, Logs: a.Logs, Error: a.Error, AttemptNumber: a.AttemptNumber, Output: a.OutputSnapshot, EffectiveLimits: a.EffectiveLimits, ObservedUsage: a.ObservedUsage}
+	return runSummary{ID: a.ID.String(), State: a.State, Image: a.Image, CreatedAt: a.CreatedAt, StartedAt: a.StartedAt, FinishedAt: a.FinishedAt, ExitCode: a.ExitCode, Logs: a.Logs, Error: a.Error, AttemptNumber: a.AttemptNumber, TimeoutSeconds: a.TimeoutSeconds, Output: a.OutputSnapshot, EffectiveLimits: a.EffectiveLimits, ObservedUsage: a.ObservedUsage}
 }
 func queryInt(r *http.Request, key string, fallback int) int {
 	n, err := strconv.Atoi(r.URL.Query().Get(key))

@@ -126,6 +126,48 @@ func TestLoadCoreRequiresRunnerCredentialAndDefaultsCookieSecurity(t *testing.T)
 	}
 }
 
+func TestTrustedRegistryImagePolicy(t *testing.T) {
+	images := []string{
+		"python:3.12-alpine@sha256:" + strings.Repeat("a", 64),
+		"docker.io/library/node:22-alpine@sha256:" + strings.Repeat("b", 64),
+		"registry.example:5443/team/runtime:v1@sha256:" + strings.Repeat("c", 64),
+	}
+	want := []string{"docker.io", "docker.io", "registry.example:5443"}
+	for i, image := range images {
+		if !ImagePinned(image) || ImageRegistry(image) != want[i] {
+			t.Fatalf("image registry parse: %q => pinned=%t registry=%q", image, ImagePinned(image), ImageRegistry(image))
+		}
+	}
+	if !ImageInTrustedRegistry(images[0], []string{"docker.io"}) || ImageInTrustedRegistry(images[2], []string{"docker.io"}) {
+		t.Fatal("trusted registry matching accepted or rejected an unexpected image")
+	}
+	for _, invalid := range []string{
+		"--help@sha256:" + strings.Repeat("a", 64),
+		"docker.io/team/../image@sha256:" + strings.Repeat("a", 64),
+		"docker.io/team image@sha256:" + strings.Repeat("a", 64),
+		"registry.example:70000/team/runtime@sha256:" + strings.Repeat("a", 64),
+	} {
+		if ImagePinned(invalid) {
+			t.Fatalf("invalid OCI reference accepted: %q", invalid)
+		}
+	}
+	t.Setenv("DATABASE_URL", "postgres://intervalis:secret@localhost/intervalis")
+	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")
+	t.Setenv("INTERVALIS_ALLOWED_IMAGES", images[0])
+	t.Setenv("INTERVALIS_TRUSTED_REGISTRIES", "docker.io,registry.example:5443")
+	t.Setenv("INTERVALIS_SECRET_KEY", "")
+	t.Setenv("CORE_TLS_CERT_FILE", "")
+	t.Setenv("CORE_TLS_KEY_FILE", "")
+	c, err := LoadCore()
+	if err != nil || len(c.TrustedRegistries) != 2 {
+		t.Fatalf("trusted registries not loaded: %+v err=%v", c.TrustedRegistries, err)
+	}
+	t.Setenv("INTERVALIS_TRUSTED_REGISTRIES", "https://docker.io")
+	if _, err := LoadCore(); err == nil {
+		t.Fatal("registry URL accepted as a registry host")
+	}
+}
+
 func TestLoadCoreSecretEncryptionKeyID(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://intervalis:secret@localhost/intervalis")
 	t.Setenv("INTERVALIS_RUNNER_TOKEN", "runner-secret")

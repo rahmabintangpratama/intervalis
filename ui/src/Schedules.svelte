@@ -558,7 +558,7 @@
     <div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading schedules</span></div>
   {:else if mode === 'list'}
     {#if !schedules.length && !error}
-      <section class="schedule-empty"><h2>No schedules configured</h2><p>{canOperate ? 'Create a cron, fixed-interval, or one-time schedule for a published workflow version.' : 'No schedules are configured for this instance.'}</p>{#if canOperate}<button class="button primary" onclick={() => navigate('/schedules/new')}>Create schedule</button>{/if}</section>
+      <section class="schedule-empty"><h2>No schedules configured</h2><p>{canOperate ? 'Create a cron, fixed-interval, or one-time schedule for a published workflow version.' : 'No schedules are configured for this instance.'}</p></section>
     {:else if schedules.length}
       <div class="schedule-list" aria-label="Schedules">
         {#each schedules as item (item.id)}

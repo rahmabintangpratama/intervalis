@@ -6,9 +6,9 @@
 
   export let api: IntervalisApi;
   export let onConnect: () => void;
-  export let allowedImages: string[] = [];
 
   let items: RuntimeProfileRecord[] = [];
+  let trustedRegistries: string[] = [];
   let name = '';
   let runtime = 'python';
   let image = '';
@@ -26,8 +26,6 @@
   let versionArguments: Record<string, string> = {};
   let renameDraft: Record<string, string> = {};
 
-  $: if (allowedImages.length && !allowedImages.includes(image)) image = allowedImages[0];
-
   onMount(() => { void load(); });
 
   function message(value: unknown) { return value instanceof Error ? value.message : 'Runtime profiles could not be loaded.'; }
@@ -42,7 +40,7 @@
     loading = true;
     error = '';
     try {
-      items = await api.listRuntimeProfiles();
+      [items, trustedRegistries] = await Promise.all([api.listRuntimeProfiles(), api.listRuntimeRegistries()]);
       versionRuntime = Object.fromEntries(items.map((profile) => [profile.id, profile.current_version.runtime]));
       versionImage = Object.fromEntries(items.map((profile) => [profile.id, profile.current_version.image]));
       versionSourceFilename = Object.fromEntries(items.map((profile) => [profile.id, profile.current_version.source_filename]));
@@ -60,7 +58,7 @@
       const created = await api.createRuntimeProfile({ name: name.trim(), runtime, image, source_filename: sourceFilename, executable, arguments: parseArguments(argumentsJSON) });
       items = [...items, created].sort((a, b) => a.name.localeCompare(b.name));
       name = '';
-      success = `Runtime profile ${created.name} created at version ${created.current_version.version}.`;
+      success = `Runtime profile ${created.name} published at version ${created.current_version.version}.`;
     } catch (value) { error = message(value); if (value instanceof ApiError && value.status === 401) onConnect(); }
     finally { saving = false; }
   }
@@ -75,7 +73,7 @@
         executable: versionExecutable[profile.id] ?? profile.current_version.executable,
         arguments: parseArguments(versionArguments[profile.id] ?? '[]')
       });
-      await load(); success = `A new immutable version was added to ${profile.name}.`;
+      await load(); success = `A new immutable version was published for ${profile.name}.`;
     } catch (value) { error = message(value); if (value instanceof ApiError && value.status === 401) onConnect(); }
     finally { saving = false; }
   }
@@ -115,23 +113,23 @@
 
 <section class="profile-panel" aria-labelledby="new-profile-title">
   <div class="panel-heading"><div><p class="eyebrow">Approved environments</p><h2 id="new-profile-title">Create a runtime profile</h2></div></div>
-  <p class="profile-note">The launcher reads a JSON envelope from stdin and writes structured output to the Intervalis output path. Arguments run directly; image approval and isolation remain Runner-managed.</p>
-  {#if !allowedImages.length}<p class="profile-feedback error" role="status">No allowlisted images are available. Configure digest-pinned images in Core before creating runtime profiles.</p>{/if}
+      <p class="profile-note">New versions use digest-pinned images from the trusted registries configured for this deployment.</p>
+  {#if !trustedRegistries.length}<p class="profile-feedback error" role="status">No trusted registries are configured for runtime profiles.</p>{:else}<p class="profile-registries">Trusted registries: <span class="mono">{trustedRegistries.join(', ')}</span></p>{/if}
   <form class="profile-create-form" onsubmit={create}>
     <label class="profile-field" for="profile-name"><span>Name</span><input class="text-input" id="profile-name" bind:value={name} maxlength="120" required /></label>
-    <label class="profile-field" for="profile-runtime"><span>Runtime key</span><input class="text-input" id="profile-runtime" bind:value={runtime} pattern="[a-z][a-z0-9_-]*" maxlength="40" required /></label>
-    <label class="profile-field" for="profile-image"><span>Allowlisted OCI image</span><select class="text-input mono" id="profile-image" bind:value={image} disabled={!allowedImages.length} required>{#each allowedImages as allowed (allowed)}<option value={allowed}>{allowed}</option>{/each}</select></label>
+    <label class="profile-field" for="profile-runtime"><span>Runtime key</span><input class="text-input" id="profile-runtime" bind:value={runtime} pattern="[a-z][a-z0-9_\-]*" maxlength="40" required /></label>
+    <label class="profile-field" for="profile-image"><span>OCI image digest</span><input class="text-input mono" id="profile-image" bind:value={image} placeholder="docker.io/library/python:3.12-alpine@sha256:…" maxlength="512" required disabled={!trustedRegistries.length} /></label>
     <label class="profile-field" for="profile-source"><span>Source filename</span><input class="text-input mono" id="profile-source" bind:value={sourceFilename} maxlength="128" required /></label>
     <label class="profile-field" for="profile-executable"><span>Executable</span><input class="text-input mono" id="profile-executable" bind:value={executable} maxlength="256" required /></label>
     <label class="profile-field" for="profile-arguments"><span>Arguments (JSON string array)</span><textarea class="text-input mono" id="profile-arguments" bind:value={argumentsJSON} rows="3" spellcheck="false"></textarea></label>
-    <div class="profile-create-actions"><button class="button primary" type="submit" disabled={saving || !allowedImages.length}>{saving ? 'Creating…' : 'Create profile'}</button></div>
+    <div class="profile-create-actions"><button class="button primary" type="submit" disabled={saving || !trustedRegistries.length}>{saving ? 'Publishing…' : 'Publish runtime'}</button></div>
   </form>
 </section>
 
 <section class="profile-panel" aria-labelledby="profiles-title">
   <div class="panel-heading"><div><p class="eyebrow">Versioned catalog</p><h2 id="profiles-title">Runtime profiles</h2></div><span class="profile-count">{items.length}</span></div>
   {#if loading}<div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading runtime profiles</span></div>
-  {:else if !items.length}<div class="profile-empty"><h3>No runtime profiles</h3><p>Create a profile from an allowlisted digest-pinned image. Existing scripts continue to use their published runtime version.</p></div>
+  {:else if !items.length}<div class="profile-empty"><h3>No runtime profiles</h3><p>Published scripts keep their pinned runtime version.</p></div>
   {:else}<div class="profile-list">
     {#each items as profile (profile.id)}
       <article class="profile-row">
@@ -145,11 +143,11 @@
         </div>
         <div class="profile-editors version-editor">
           <label for={'profile-version-runtime-' + profile.id}>Runtime key<input class="text-input" id={'profile-version-runtime-' + profile.id} value={versionRuntime[profile.id] ?? profile.current_version.runtime} oninput={(event) => versionRuntime = { ...versionRuntime, [profile.id]: event.currentTarget.value }} maxlength="40" /></label>
-          <label for={'profile-version-image-' + profile.id}>Approved image<select class="text-input mono" id={'profile-version-image-' + profile.id} value={versionImage[profile.id] ?? profile.current_version.image} onchange={(event) => versionImage = { ...versionImage, [profile.id]: event.currentTarget.value }}>{#each allowedImages as allowed (allowed)}<option value={allowed}>{allowed}</option>{/each}</select></label>
+          <label for={'profile-version-image-' + profile.id}>OCI image digest<input class="text-input mono" id={'profile-version-image-' + profile.id} value={versionImage[profile.id] ?? profile.current_version.image} oninput={(event) => versionImage = { ...versionImage, [profile.id]: event.currentTarget.value }} maxlength="512" /></label>
           <label for={'profile-version-source-' + profile.id}>Source filename<input class="text-input mono" id={'profile-version-source-' + profile.id} value={versionSourceFilename[profile.id] ?? profile.current_version.source_filename} oninput={(event) => versionSourceFilename = { ...versionSourceFilename, [profile.id]: event.currentTarget.value }} maxlength="128" /></label>
           <label for={'profile-version-executable-' + profile.id}>Executable<input class="text-input mono" id={'profile-version-executable-' + profile.id} value={versionExecutable[profile.id] ?? profile.current_version.executable} oninput={(event) => versionExecutable = { ...versionExecutable, [profile.id]: event.currentTarget.value }} maxlength="256" /></label>
           <label for={'profile-version-arguments-' + profile.id}>Arguments<textarea class="text-input mono" id={'profile-version-arguments-' + profile.id} value={versionArguments[profile.id] ?? '[]'} oninput={(event) => versionArguments = { ...versionArguments, [profile.id]: event.currentTarget.value }} rows="2" spellcheck="false"></textarea></label>
-          <button class="button quiet compact" type="button" onclick={() => void addVersion(profile)} disabled={saving || !allowedImages.includes(versionImage[profile.id] ?? profile.current_version.image)}>Add version</button>
+          <button class="button quiet compact" type="button" onclick={() => void addVersion(profile)} disabled={saving || !versionImage[profile.id]?.trim()} >Publish version</button>
           <button class="button quiet compact" type="button" onclick={() => void toggle(profile)} disabled={saving}>{profile.active ? 'Deactivate' : 'Activate'}</button>
         </div>
       </article>
@@ -162,9 +160,10 @@
   .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .panel-heading h2 { margin: 3px 0 0; font-size: 15px; line-height: 1.35; }
   .profile-note { margin: 13px 0; border-left: 2px solid var(--accent); padding: 5px 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+  .profile-registries { margin: -5px 0 13px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
   .profile-create-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 13px; }
   .profile-field { display: grid; align-content: start; gap: 6px; min-width: 0; font-size: 12px; font-weight: 550; }
-  .profile-field input, .profile-field select { width: 100%; min-width: 0; }
+  .profile-field input { width: 100%; min-width: 0; }
   .profile-field textarea, .profile-editors textarea { width: 100%; min-width: 0; resize: vertical; font-size: 11px; }
   .profile-create-actions { grid-column: 1 / -1; display: flex; justify-content: end; border-top: 1px solid var(--line); padding-top: 12px; }
   .profile-count { color: var(--muted); font-size: 12px; }
@@ -184,7 +183,7 @@
   .profile-history code { min-width: 0; overflow-wrap: anywhere; }
   .profile-editors { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; margin-top: 12px; }
   .profile-editors label { display: grid; min-width: 0; gap: 5px; color: var(--muted); font-size: 10px; }
-  .profile-editors input, .profile-editors select { width: 100%; min-width: 0; }
+  .profile-editors input { width: 100%; min-width: 0; }
   .version-editor { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .version-editor button { justify-self: start; }
   .profile-empty { padding: 20px 0 8px; color: var(--muted); }

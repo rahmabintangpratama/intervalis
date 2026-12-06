@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ type Config struct {
 	AllowedOrigins         []string
 	SessionCookieSecure    bool
 	AllowedImages          []string
+	TrustedRegistries      []string
 	AllowMutableImages     bool
 	PollInterval           time.Duration
 	LeaseDuration          time.Duration
@@ -70,6 +72,7 @@ func LoadCore() (Config, error) {
 		AllowedOrigins:        split(os.Getenv("INTERVALIS_ALLOWED_ORIGINS")),
 		SessionCookieSecure:   env("INTERVALIS_COOKIE_SECURE", "true") != "false",
 		AllowedImages:         split(os.Getenv("INTERVALIS_ALLOWED_IMAGES")),
+		TrustedRegistries:     split(os.Getenv("INTERVALIS_TRUSTED_REGISTRIES")),
 		AllowMutableImages:    os.Getenv("DEV_ALLOW_MUTABLE_IMAGES") == "true",
 		PollInterval:          2 * time.Second,
 		LeaseDuration:         30 * time.Second,
@@ -92,6 +95,19 @@ func LoadCore() (Config, error) {
 	for _, image := range c.AllowedImages {
 		if !ImagePinned(image) && !c.AllowMutableImages {
 			return c, fmt.Errorf("image %q is not digest-pinned; use name@sha256:<64 hex> or set DEV_ALLOW_MUTABLE_IMAGES=true for development only", image)
+		}
+	}
+	if len(c.TrustedRegistries) == 0 {
+		for _, image := range c.AllowedImages {
+			registry := ImageRegistry(image)
+			if !contains(c.TrustedRegistries, registry) {
+				c.TrustedRegistries = append(c.TrustedRegistries, registry)
+			}
+		}
+	}
+	for _, registry := range c.TrustedRegistries {
+		if !validRegistry(registry) {
+			return Config{}, fmt.Errorf("invalid INTERVALIS_TRUSTED_REGISTRIES entry %q", registry)
 		}
 	}
 	return c, nil
@@ -200,7 +216,7 @@ func split(v string) []string {
 
 func ImagePinned(ref string) bool {
 	parts := strings.Split(ref, "@sha256:")
-	if len(parts) != 2 || parts[0] == "" || len(parts[1]) != 64 {
+	if len(parts) != 2 || !validImageName(parts[0]) || len(parts[1]) != 64 {
 		return false
 	}
 	for _, r := range parts[1] {
@@ -209,4 +225,88 @@ func ImagePinned(ref string) bool {
 		}
 	}
 	return true
+}
+
+var imagePathPattern = regexp.MustCompile(`^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)*$`)
+var imageTagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+
+func validImageName(value string) bool {
+	if value == "" || strings.Contains(value, "//") {
+		return false
+	}
+	path := value
+	lastSlash := strings.LastIndex(path, "/")
+	if colon := strings.LastIndex(path, ":"); colon > lastSlash {
+		if !imageTagPattern.MatchString(path[colon+1:]) {
+			return false
+		}
+		path = path[:colon]
+	}
+	if path == "" {
+		return false
+	}
+	if slash := strings.IndexByte(path, '/'); slash >= 0 {
+		first := path[:slash]
+		if strings.ContainsAny(first, ".:") || first == "localhost" {
+			if !validRegistry(first) || slash == len(path)-1 {
+				return false
+			}
+			path = path[slash+1:]
+		}
+	}
+	return imagePathPattern.MatchString(path)
+}
+
+func ImageRegistry(ref string) string {
+	name := strings.SplitN(ref, "@", 2)[0]
+	if colon := strings.LastIndex(name, ":"); colon > strings.LastIndex(name, "/") {
+		name = name[:colon]
+	}
+	first, _, _ := strings.Cut(name, "/")
+	explicitRegistry := strings.Contains(first, ".") || first == "localhost"
+	if host, port, hasPort := strings.Cut(first, ":"); hasPort {
+		if _, err := strconv.Atoi(port); err == nil && host != "" {
+			explicitRegistry = true
+		}
+	}
+	if explicitRegistry {
+		return strings.ToLower(first)
+	}
+	return "docker.io"
+}
+
+func ImageInTrustedRegistry(ref string, registries []string) bool {
+	if !ImagePinned(ref) {
+		return false
+	}
+	registry := ImageRegistry(ref)
+	for _, trusted := range registries {
+		if registry == strings.ToLower(strings.TrimSpace(trusted)) {
+			return true
+		}
+	}
+	return false
+}
+
+var registryPattern = regexp.MustCompile(`^(localhost|[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)(:[0-9]{1,5})?$`)
+
+func validRegistry(value string) bool {
+	if value != strings.ToLower(strings.TrimSpace(value)) || len(value) > 260 || !registryPattern.MatchString(value) {
+		return false
+	}
+	if _, port, found := strings.Cut(value, ":"); found {
+		port = strings.TrimPrefix(port, ":")
+		number, err := strconv.Atoi(port)
+		return err == nil && number >= 1 && number <= 65535
+	}
+	return true
+}
+
+func contains(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }

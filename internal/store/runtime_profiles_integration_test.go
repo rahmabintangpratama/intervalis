@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -72,19 +73,27 @@ func TestRuntimeProfileVersionsAreImmutableAndPinnedByScriptsPostgres(t *testing
 	if _, err := st.CreateRuntimeProfile(ctx, admin, RuntimeProfileInput{Name: "Ruby Adapter", Runtime: "ruby", Image: imageV1, SourceFilename: "task.rb", Executable: "ruby"}); err != nil {
 		t.Fatalf("runtime profile with an argument-free launcher: %v", err)
 	}
-	if _, err := st.CreateScript(workspaceCtx, ScriptInput{Name: "ruby-profile-script", RuntimeProfileVersionID: custom.CurrentVersion.ID.String(), Source: "puts 'ok'"}); err != nil {
+	script, err := st.CreateScript(workspaceCtx, ScriptInput{Name: "ruby-profile-script", RuntimeProfileVersionID: custom.CurrentVersion.ID.String(), Source: "puts 'ok'"})
+	if err != nil {
 		t.Fatalf("script could not pin additional runtime: %v", err)
+	}
+	draftTest, err := st.CreateScriptDraftTest(workspaceCtx, script.ID, json.RawMessage(`{}`), nil)
+	if err != nil || draftTest.Image != imageV1 || draftTest.Runtime != "ruby" || draftTest.RuntimeExecutable != "ruby" {
+		t.Fatalf("draft test did not use the selected runtime image and launcher: %#v err=%v", draftTest, err)
+	}
+	if _, err := st.PublishScript(workspaceCtx, script.ID, nil); err != nil {
+		t.Fatalf("profile-approved image could not be published independently of the legacy image list: %v", err)
 	}
 	profile, err := st.CreateRuntimeProfile(ctx, admin, RuntimeProfileInput{Name: "Primary", Runtime: "python", Image: imageV1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	v1 := profile.CurrentVersion
-	script, err := st.CreateScript(workspaceCtx, ScriptInput{Name: "profile-pinned-script", RuntimeProfileVersionID: v1.ID.String(), Source: "print('v1')"})
+	profileScript, err := st.CreateScript(workspaceCtx, ScriptInput{Name: "profile-pinned-script", RuntimeProfileVersionID: v1.ID.String(), Source: "print('v1')"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishedV1, err := st.PublishScript(workspaceCtx, script.ID, []string{imageV1, imageV2})
+	publishedV1, err := st.PublishScript(workspaceCtx, profileScript.ID, []string{imageV1, imageV2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,14 +134,14 @@ func TestRuntimeProfileVersionsAreImmutableAndPinnedByScriptsPostgres(t *testing
 	if _, err := st.AddRuntimeProfileVersion(ctx, admin, profile.ID, RuntimeProfileInput{Runtime: "python", Image: imageV1}); !errors.Is(err, ErrInactiveRuntimeProfile) {
 		t.Fatalf("inactive profile accepted a new version: %v", err)
 	}
-	cloned, err := st.CreateScriptDraft(workspaceCtx, script.ID)
+	cloned, err := st.CreateScriptDraft(workspaceCtx, profileScript.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cloned.RuntimeProfileVersionID != v1.ID.String() || cloned.Runtime != "python" || cloned.Image != imageV1 {
 		t.Fatalf("draft did not preserve its prior runtime pin: %#v", cloned)
 	}
-	if _, err := st.PublishScript(workspaceCtx, script.ID, []string{imageV1}); !errors.Is(err, ErrInactiveRuntimeProfile) {
+	if _, err := st.PublishScript(workspaceCtx, profileScript.ID, []string{imageV1}); !errors.Is(err, ErrInactiveRuntimeProfile) {
 		t.Fatalf("published a new script from an inactive profile: %v", err)
 	}
 	if _, err := st.CreateScriptDraft(workspaceCtx, nextScript.ID); err != nil {

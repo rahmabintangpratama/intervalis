@@ -65,6 +65,7 @@
   let script = 'print("Intervalis task started")\n';
   let image = '';
   let timeoutSeconds = 300;
+  let unlimitedDuration = false;
   let refreshTimer: ReturnType<typeof setInterval> | undefined;
   let healthTimer: ReturnType<typeof setInterval> | undefined;
   let healthRequestPending = false;
@@ -73,6 +74,7 @@
   $: activeView = path.startsWith('/admin/usage') ? 'usage' : path.startsWith('/admin/retention') ? 'retention' : path.startsWith('/admin/resources') ? 'resources' : path.startsWith('/admin/users') ? 'users' : path.startsWith('/admin/runners') ? 'runners' : path.startsWith('/admin/runtime-profiles') ? 'runtime-profiles' : path === '/workspace/settings' ? 'workspace-settings' : path === '/workspace/audit' ? 'audit' : path.startsWith('/connections') ? 'connections' : path === '/workflow-runs' ? 'workflow-run-history' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
   $: activeWorkspaceRole = workspaces.find((item) => item.id === selectedWorkspaceID)?.role ?? '';
   $: canOperate = activeWorkspaceRole === 'owner' || activeWorkspaceRole === 'editor';
+  $: canRequestUnlimited = identity?.role === 'admin';
   $: title = authState === 'setup' ? 'Initial setup' : authState === 'login' ? 'Sign in' : authState === 'error' ? 'Core unavailable' : activeView === 'usage' ? 'Usage' : activeView === 'workflow-run-history' ? 'Workflow runs' : activeView === 'workspace-settings' ? 'Workspace settings' : activeView === 'resources' ? 'Resource policy' : activeView === 'retention' ? 'Retention' : activeView === 'users' ? 'Users and access' : activeView === 'runners' ? 'Runners' : activeView === 'runtime-profiles' ? 'Runtime profiles' : activeView === 'audit' ? 'Audit history' : activeView === 'connections' ? 'Connections' : path.startsWith('/schedules') ? (path.endsWith('/new') ? 'New schedule' : path === '/schedules' ? 'Schedules' : 'Schedule details') : path.startsWith('/workflow-runs/') ? 'Workflow run' : activeView === 'definitions' ? (path.endsWith('/new') ? (path.startsWith('/scripts') ? 'New script' : 'New workflow') : path.startsWith('/scripts') ? 'Scripts' : 'Workflows') : activeView === 'new' ? 'New execution' : activeView === 'detail' ? 'Execution detail' : 'Runs';
   onMount(() => {
     isDark = localStorage.getItem('intervalis-theme') === 'dark';
@@ -384,13 +386,13 @@
     createError = '';
     if (!script.trim()) { createError = 'Script source is required.'; return; }
     if (!image || !allowedImages.includes(image)) { createError = 'Choose an approved runtime image.'; return; }
-    if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 3600) {
+    if (!unlimitedDuration && (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 3600)) {
       createError = 'Timeout must be between 1 and 3600 seconds.';
       return;
     }
     saving = true;
     try {
-      const result = await api.createRun({ image, script, timeout_seconds: timeoutSeconds });
+      const result = await api.createRun({ image, script, timeout_seconds: unlimitedDuration ? 0 : timeoutSeconds, unlimited_duration: unlimitedDuration });
       navigate('/runs/' + encodeURIComponent(result.id));
     } catch (error) {
       createError = errorMessage(error);
@@ -583,7 +585,7 @@
       {:else if activeView === 'runners' && identity?.role === 'admin'}
         <Runners {api} onConnect={expireSession} />
       {:else if activeView === 'runtime-profiles' && identity?.role === 'admin'}
-        <RuntimeProfiles {api} onConnect={expireSession} {allowedImages} />
+        <RuntimeProfiles {api} onConnect={expireSession} />
       {:else if activeView === 'resources' && identity?.role === 'admin'}
         <Resources {api} onConnect={expireSession} />
       {:else if activeView === 'runners' || activeView === 'runtime-profiles' || activeView === 'resources'}
@@ -629,7 +631,7 @@
         {:else if loading}
           <div class="loading-state" role="status"><span class="spinner" aria-hidden="true"></span><span>Loading runs</span></div>
         {:else if runs.length === 0}
-          <section class="empty-state"><Icon className="empty-icon" name="runs" size="md" /><div><h2>No executions yet</h2><p>{canOperate ? 'Submit a script to create the first run. The runner executes it in a temporary OCI container.' : 'No executions have been submitted to this instance.'}</p></div>{#if canOperate}<button class="button primary" onclick={() => navigate('/runs/new')}>Create an execution</button>{/if}</section>
+          <section class="empty-state"><Icon className="empty-icon" name="runs" size="md" /><div><h2>No executions yet</h2><p>{canOperate ? 'Submit a script to create the first run. The runner executes it in a temporary OCI container.' : 'No executions have been submitted to this instance.'}</p></div></section>
         {:else}
           <div class="list-meta"><span>{runs.length} {runs.length === 1 ? 'run' : 'runs'}</span><span>Newest first</span></div>
           <div class="run-table-wrap"><table class="run-table">
@@ -671,8 +673,9 @@
           </div>
           <aside class="form-inspector">
             <div class="inspector-heading"><h2>Execution settings</h2></div>
-            <label for="timeout">Timeout</label><div class="input-suffix"><input id="timeout" class="text-input" type="number" min="1" max="3600" step="1" bind:value={timeoutSeconds} required /><span>seconds</span></div>
-            <p class="field-hint">The runner terminates the container when this limit is reached.</p>
+            {#if canRequestUnlimited}<label class="unlimited-timeout" for="unlimited-duration"><input id="unlimited-duration" type="checkbox" bind:checked={unlimitedDuration} /><span>No wall-clock timeout</span></label>{/if}
+            {#if unlimitedDuration}<p class="field-hint">The execution remains subject to Runner resource limits and can be cancelled by an operator.</p>
+            {:else}<label for="timeout">Timeout</label><div class="input-suffix"><input id="timeout" class="text-input" type="number" min="1" max="3600" step="1" bind:value={timeoutSeconds} required /><span>seconds</span></div><p class="field-hint">The runner terminates the container when this limit is reached.</p>{/if}
             <div class="policy-note"><Icon className="policy-mark" name="info" size="xs" /><p>CPU and memory are controlled by the active runner policy.</p></div>
             {#if createError}<p class="form-error" role="alert">{createError}</p>{/if}
             <button class="button primary submit-button" type="submit" disabled={saving}>{saving ? 'Submitting…' : 'Submit execution'}</button>
@@ -686,6 +689,7 @@
             <div class="summary-state"><span class="eyebrow">Current state</span><span class="state-text large" class:success={selectedRun.state === 'succeeded'} class:danger={selectedRun.state === 'failed'} class:running={['queued','starting','running'].includes(selectedRun.state)}><span class="state-dot"></span>{stateLabel(selectedRun.state)}</span></div>
             <div><span class="eyebrow">Runtime image</span><span class="mono value-line">{selectedRun.image ?? 'Not recorded'}</span></div>
             <div><span class="eyebrow">Duration</span><span class="value-line">{elapsed(selectedRun.started_at, runEnd(selectedRun))}</span></div>
+            <div><span class="eyebrow">Wall-clock limit</span><span class="value-line">{selectedRun.timeout_seconds === 0 ? 'Unlimited' : `${selectedRun.timeout_seconds}s`}</span></div>
             <div><span class="eyebrow">Exit code</span><span class="mono value-line">{selectedRun.exit_code == null ? 'Not recorded' : selectedRun.exit_code}</span></div>
             <div><span class="eyebrow">Effective task limits</span><span class="value-line">{#if selectedRun.effective_limits}{resourceBytes(selectedRun.effective_limits.memory_bytes)} memory · {selectedRun.effective_limits.cpu_cores.toFixed(2)} CPU · {selectedRun.effective_limits.pid_limit} PIDs · {resourceBytes(selectedRun.effective_limits.tmpfs_bytes)} tmpfs{:else}Not recorded{/if}</span></div>
             <div><span class="eyebrow">Container peak observed (sampled)</span><span class="value-line">{#if selectedRun.observed_usage}{(selectedRun.observed_usage.peak_cpu_millicores / 1000).toFixed(2)} CPU cores · {resourceBytes(selectedRun.observed_usage.peak_memory_bytes)} memory · {selectedRun.observed_usage.samples} samples{:else}No samples recorded{/if}</span><span class="field-hint">Samples can miss spikes between readings; enforced limits are shown separately.</span></div>
@@ -733,6 +737,8 @@
 {/if}
 
 <style>
+  .unlimited-timeout { display: flex; align-items: center; gap: 8px; min-height: 36px; margin-bottom: 8px; font-size: 12px; cursor: pointer; }
+  .unlimited-timeout input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
   :global(.workspace-select small) { color: var(--muted); padding-left: 3px; font-size: 10px; }
   :global(.workspace-label) { color: var(--muted); font-size: 11px; padding-left: 3px; }
   :global(.workspace-switcher) { width: min(250px, 28vw); min-width: 120px; }

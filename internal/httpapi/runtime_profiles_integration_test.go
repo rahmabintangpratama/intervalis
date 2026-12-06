@@ -70,7 +70,7 @@ func TestRuntimeProfileRoutesAdminAndScriptSelectionPostgres(t *testing.T) {
 	}
 	imageV1 := "python:3.12-alpine@sha256:" + strings.Repeat("a", 64)
 	imageV2 := "node:22-alpine@sha256:" + strings.Repeat("b", 64)
-	srv := &Server{Store: st, Config: config.Config{AllowedOrigins: []string{"https://intervalis.example"}, AllowedImages: []string{imageV1, imageV2}}}
+	srv := &Server{Store: st, Config: config.Config{AllowedOrigins: []string{"https://intervalis.example"}, AllowedImages: []string{imageV1, imageV2}, TrustedRegistries: []string{"docker.io"}}}
 	handler := srv.Handler()
 	request := func(method, path, body, session, csrf, workspaceID string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -110,9 +110,21 @@ func TestRuntimeProfileRoutesAdminAndScriptSelectionPostgres(t *testing.T) {
 	if badRuntime.Code != http.StatusBadRequest {
 		t.Fatalf("invalid runtime key status=%d body=%s", badRuntime.Code, badRuntime.Body.String())
 	}
-	badImage := request(http.MethodPost, "/api/v1/runtime-profiles", `{"name":"Untrusted image","runtime":"python","image":"python:3.12-alpine@sha256:`+strings.Repeat("c", 64)+`"}`, adminSession, adminCSRF, "")
+	newRegistryImage := "python:3.11-alpine@sha256:" + strings.Repeat("c", 64)
+	newRuntimeImage := request(http.MethodPost, "/api/v1/runtime-profiles", `{"name":"Python 3.11","runtime":"python311","image":"`+newRegistryImage+`","source_filename":"task.py","executable":"python","arguments":[]}`, adminSession, adminCSRF, "")
+	if newRuntimeImage.Code != http.StatusCreated || !strings.Contains(newRuntimeImage.Body.String(), newRegistryImage) {
+		t.Fatalf("administrator could not publish an additional trusted-registry image: %d %s", newRuntimeImage.Code, newRuntimeImage.Body.String())
+	}
+	badImage := request(http.MethodPost, "/api/v1/runtime-profiles", `{"name":"Untrusted image","runtime":"python","image":"quay.io/library/python:3.12-alpine@sha256:`+strings.Repeat("c", 64)+`"}`, adminSession, adminCSRF, "")
 	if badImage.Code != http.StatusBadRequest {
-		t.Fatalf("unallowlisted image status=%d body=%s", badImage.Code, badImage.Body.String())
+		t.Fatalf("untrusted registry image status=%d body=%s", badImage.Code, badImage.Body.String())
+	}
+	registries := request(http.MethodGet, "/api/v1/runtime-registries", "", adminSession, "", "")
+	if registries.Code != http.StatusOK || !strings.Contains(registries.Body.String(), "docker.io") {
+		t.Fatalf("administrator could not inspect registry policy: %d %s", registries.Code, registries.Body.String())
+	}
+	if denied := request(http.MethodGet, "/api/v1/runtime-registries", "", viewerSession, "", ""); denied.Code != http.StatusForbidden {
+		t.Fatalf("non-administrator could inspect registry policy: %d %s", denied.Code, denied.Body.String())
 	}
 
 	createScript := request(http.MethodPost, "/api/v1/scripts", `{"name":"Pinned via profile","description":"","runtime_profile_version_id":"`+profile.CurrentVersion.ID.String()+`","source":"print('profile')"}`, adminSession, adminCSRF, workspace.ID.String())

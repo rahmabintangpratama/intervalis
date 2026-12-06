@@ -25,6 +25,7 @@ export interface ObservedResourceUsage {
 export interface RunRecord {
   id: string;
   state: RunState;
+  timeout_seconds: number;
   image?: string;
   created_at?: string;
   started_at?: string;
@@ -43,6 +44,7 @@ export interface CreateRunInput {
   image: string;
   script: string;
   timeout_seconds: number;
+  unlimited_duration?: boolean;
 }
 
 export interface RunPage {
@@ -478,6 +480,11 @@ export class IntervalisApi {
 
   async listRuntimeProfiles(): Promise<RuntimeProfileRecord[]> {
     const payload = await this.request<{ items?: RuntimeProfileRecord[] }>('/runtime-profiles');
+    return payload.items ?? [];
+  }
+
+  async listRuntimeRegistries(): Promise<string[]> {
+    const payload = await this.request<{ items?: string[] }>('/runtime-registries');
     return payload.items ?? [];
   }
 

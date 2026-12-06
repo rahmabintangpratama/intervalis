@@ -972,7 +972,7 @@
     {#if error}
       <div class="definition-empty"><h2>Scripts unavailable</h2><p>Use Try again after resolving the API error above.</p></div>
     {:else if scripts.length === 0}
-      <div class="definition-empty"><h2>No scripts</h2><p>{canOperate ? 'Create a draft with its runtime and source. A published version can then be selected by a workflow.' : 'No script definitions are available in this instance.'}</p>{#if canOperate}<button class="button primary" onclick={() => navigate('/scripts/new')}>Create script</button>{/if}</div>
+      <div class="definition-empty"><h2>No scripts</h2><p>{canOperate ? 'Create a draft with its runtime and source. A published version can then be selected by a workflow.' : 'No script definitions are available in this instance.'}</p></div>
     {:else}
       <div class="definition-table-wrap"><table class="definition-table"><thead><tr><th>Name</th><th>Description</th><th>Updated</th><th></th></tr></thead><tbody>{#each scripts as record (record.id)}<tr><td><a href={'/scripts/' + record.id} onclick={(event) => { event.preventDefault(); navigate('/scripts/' + record.id); }}>{record.name}</a><span class="record-id mono">{record.id}</span></td><td>{record.description || 'No description'}</td><td>{timeLabel(record.updated_at)}</td><td><button class="button quiet compact" onclick={() => navigate('/scripts/' + record.id)}>Open</button></td></tr>{/each}</tbody></table></div>
     {/if}
@@ -1020,7 +1020,7 @@
     {#if error}
       <div class="definition-empty"><h2>Workflows unavailable</h2><p>Use Try again after resolving the API error above.</p></div>
     {:else if workflows.length === 0}
-      <div class="definition-empty"><h2>No workflows</h2><p>{canOperate ? 'Create a workflow, add tasks that use published script versions, then check and publish its graph.' : 'No workflow definitions are available in this instance.'}</p>{#if canOperate}<button class="button primary" onclick={() => navigate('/workflows/new')}>Create workflow</button>{/if}</div>
+      <div class="definition-empty"><h2>No workflows</h2><p>{canOperate ? 'Create a workflow, add tasks that use published script versions, then check and publish its graph.' : 'No workflow definitions are available in this instance.'}</p></div>
     {:else}
       <div class="definition-table-wrap"><table class="definition-table"><thead><tr><th>Name</th><th>Description</th><th>Updated</th><th></th></tr></thead><tbody>{#each workflows as record (record.id)}<tr><td><a href={'/workflows/' + record.id} onclick={(event) => { event.preventDefault(); navigate('/workflows/' + record.id); }}>{record.name}</a><span class="record-id mono">{record.id}</span></td><td>{record.description || 'No description'}</td><td>{timeLabel(record.updated_at)}</td><td><button class="button quiet compact" onclick={() => navigate('/workflows/' + record.id)}>Open</button></td></tr>{/each}</tbody></table></div>
     {/if}

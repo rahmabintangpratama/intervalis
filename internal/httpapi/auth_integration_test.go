@@ -241,6 +241,24 @@ func TestAdminBootstrapSessionCSRFAndRevocationPostgres(t *testing.T) {
 	if denied := request(http.MethodPost, "/api/v1/runs", `{"image":"python@sha256:`+strings.Repeat("a", 64)+`","script":"print(1)"}`, viewerSession, viewerCSRF); denied.Code != http.StatusForbidden {
 		t.Fatalf("viewer could submit work: %d %s", denied.Code, denied.Body.String())
 	}
+	unlimitedBody := `{"image":"python@sha256:` + strings.Repeat("a", 64) + `","script":"print(1)","unlimited_duration":true}`
+	if denied := request(http.MethodPost, "/api/v1/runs", unlimitedBody, viewerSession, viewerCSRF); denied.Code != http.StatusForbidden {
+		t.Fatalf("viewer could request unlimited execution: %d %s", denied.Code, denied.Body.String())
+	}
+	unlimited := request(http.MethodPost, "/api/v1/runs", unlimitedBody, session, csrf)
+	if unlimited.Code != http.StatusAccepted {
+		t.Fatalf("administrator could not request unlimited execution: %d %s", unlimited.Code, unlimited.Body.String())
+	}
+	var unlimitedAttempt struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(unlimited.Body.Bytes(), &unlimitedAttempt); err != nil {
+		t.Fatal(err)
+	}
+	var storedTimeout int
+	if err := pool.QueryRow(ctx, `SELECT timeout_seconds FROM execution_attempts WHERE id=$1`, unlimitedAttempt.ID).Scan(&storedTimeout); err != nil || storedTimeout != 0 {
+		t.Fatalf("administrator unlimited timeout stored as %d: %v", storedTimeout, err)
+	}
 	if denied := request(http.MethodGet, "/api/v1/audit-events", "", viewerSession); denied.Code != http.StatusForbidden {
 		t.Fatalf("viewer could inspect administrative audit events: %d %s", denied.Code, denied.Body.String())
 	}

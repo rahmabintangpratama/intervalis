@@ -51,8 +51,8 @@ func (s *Server) createScript(w http.ResponseWriter, r *http.Request) {
 			writeRuntimeProfileError(w, err, "could not validate runtime profile")
 			return
 		}
-		if !allowedImage(s.Config.AllowedImages, profile.Image) {
-			writeError(w, http.StatusBadRequest, "image is not in the administrator allowlist")
+		if !s.allowedRuntimeProfileImage(profile.Image) {
+			writeError(w, http.StatusBadRequest, "runtime profile image is outside the trusted registry policy")
 			return
 		}
 		input.Runtime = profile.Runtime
@@ -176,8 +176,8 @@ func (s *Server) updateScriptDraft(w http.ResponseWriter, r *http.Request) {
 			writeRuntimeProfileError(w, err, "could not validate runtime profile")
 			return
 		}
-		if !allowedImage(s.Config.AllowedImages, profile.Image) {
-			writeError(w, http.StatusBadRequest, "image is not in the administrator allowlist")
+		if !s.allowedRuntimeProfileImage(profile.Image) {
+			writeError(w, http.StatusBadRequest, "runtime profile image is outside the trusted registry policy")
 			return
 		}
 		input.Runtime = profile.Runtime

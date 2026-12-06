@@ -14,9 +14,30 @@ import (
 
 func RegisterRuntimeProfileRoutes(mux *http.ServeMux, s *Server) {
 	mux.Handle("GET /api/v1/runtime-profiles", s.public(http.HandlerFunc(s.listRuntimeProfiles)))
+	mux.Handle("GET /api/v1/runtime-registries", s.public(s.adminOnly(http.HandlerFunc(s.listRuntimeRegistries))))
 	mux.Handle("POST /api/v1/runtime-profiles", s.public(s.adminOnly(http.HandlerFunc(s.createRuntimeProfile))))
 	mux.Handle("POST /api/v1/runtime-profiles/{id}/versions", s.public(s.adminOnly(http.HandlerFunc(s.createRuntimeProfileVersion))))
 	mux.Handle("PATCH /api/v1/runtime-profiles/{id}", s.public(s.adminOnly(http.HandlerFunc(s.updateRuntimeProfile))))
+}
+
+func (s *Server) listRuntimeRegistries(w http.ResponseWriter, r *http.Request) {
+	registries := s.Config.TrustedRegistries
+	if len(registries) == 0 {
+		for _, image := range s.Config.AllowedImages {
+			registry := config.ImageRegistry(image)
+			found := false
+			for _, existing := range registries {
+				if existing == registry {
+					found = true
+					break
+				}
+			}
+			if !found {
+				registries = append(registries, registry)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string][]string{"items": registries})
 }
 
 func (s *Server) listRuntimeProfiles(w http.ResponseWriter, r *http.Request) {
@@ -42,7 +63,7 @@ func (s *Server) createRuntimeProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.allowedRuntimeProfileImage(input.Image) {
-		writeError(w, http.StatusBadRequest, "image must be digest-pinned and in the administrator allowlist")
+		writeError(w, http.StatusBadRequest, "image must be digest-pinned and hosted by a trusted registry")
 		return
 	}
 	actor, ok := currentUser(r)
@@ -71,7 +92,7 @@ func (s *Server) createRuntimeProfileVersion(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if !s.allowedRuntimeProfileImage(input.Image) {
-		writeError(w, http.StatusBadRequest, "image must be digest-pinned and in the administrator allowlist")
+		writeError(w, http.StatusBadRequest, "image must be digest-pinned and hosted by a trusted registry")
 		return
 	}
 	actor, ok := currentUser(r)
@@ -132,15 +153,24 @@ func (s *Server) updateRuntimeProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) allowedRuntimeProfileImage(image string) bool {
-	if !config.ImagePinned(strings.TrimSpace(image)) {
-		return false
-	}
-	for _, allowed := range s.Config.AllowedImages {
-		if strings.TrimSpace(image) == allowed {
-			return true
+	image = strings.TrimSpace(image)
+	registries := s.Config.TrustedRegistries
+	if len(registries) == 0 {
+		for _, allowed := range s.Config.AllowedImages {
+			registry := config.ImageRegistry(allowed)
+			found := false
+			for _, existing := range registries {
+				if existing == registry {
+					found = true
+					break
+				}
+			}
+			if !found {
+				registries = append(registries, registry)
+			}
 		}
 	}
-	return false
+	return config.ImageInTrustedRegistry(image, registries)
 }
 
 func runtimeProfilePathID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {

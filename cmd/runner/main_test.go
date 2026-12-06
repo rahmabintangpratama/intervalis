@@ -61,6 +61,22 @@ func TestRunnerHTTPClientDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
+func TestAdministratorUnlimitedTaskContextStillCancels(t *testing.T) {
+	parent, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+	ctx, cancel := taskContext(parent, 0)
+	defer cancel()
+	if _, ok := ctx.Deadline(); ok {
+		t.Fatal("zero timeout unexpectedly imposed a deadline")
+	}
+	cancel()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("unlimited task context did not remain cancellable")
+	}
+}
+
 func TestQueueEmptyLongPollDoesNotAddDelay(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

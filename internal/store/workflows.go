@@ -96,10 +96,11 @@ func (s *Store) CreateScriptDraftTest(ctx context.Context, scriptID uuid.UUID, i
 	defer tx.Rollback(ctx)
 	var workspace uuid.UUID
 	var runtime, image, source string
+	var runtimeProfileVersionID string
 	var runtimeSourceFilename, runtimeExecutable, runtimeContract string
 	var runtimeArguments []string
 	var parameters, outputs json.RawMessage
-	query, args := `SELECT d.workspace_id,v.runtime,v.image,v.source,v.parameters,v.outputs,
+	query, args := `SELECT d.workspace_id,v.runtime,v.image,v.source,v.parameters,v.outputs,COALESCE(v.runtime_profile_version_id::text,''),
 		COALESCE(rpv.source_filename,''),COALESCE(rpv.executable,''),COALESCE(rpv.arguments,'[]'::jsonb),COALESCE(rpv.contract_version,'')
 		FROM script_definitions d JOIN script_versions v ON v.script_id=d.id
 		LEFT JOIN runtime_profile_versions rpv ON rpv.id=v.runtime_profile_version_id
@@ -108,18 +109,20 @@ func (s *Store) CreateScriptDraftTest(ctx context.Context, scriptID uuid.UUID, i
 		query += ` AND d.workspace_id=$2`
 		args = append(args, selected)
 	}
-	if err := tx.QueryRow(ctx, query+` FOR UPDATE OF v`, args...).Scan(&workspace, &runtime, &image, &source, &parameters, &outputs, &runtimeSourceFilename, &runtimeExecutable, &runtimeArguments, &runtimeContract); err != nil {
+	if err := tx.QueryRow(ctx, query+` FOR UPDATE OF v`, args...).Scan(&workspace, &runtime, &image, &source, &parameters, &outputs, &runtimeProfileVersionID, &runtimeSourceFilename, &runtimeExecutable, &runtimeArguments, &runtimeContract); err != nil {
 		return attempt, err
 	}
-	allowed := false
-	for _, candidate := range allowedImages {
-		if image == candidate {
-			allowed = true
-			break
+	if runtimeProfileVersionID == "" {
+		allowed := false
+		for _, candidate := range allowedImages {
+			if image == candidate {
+				allowed = true
+				break
+			}
 		}
-	}
-	if !allowed {
-		return attempt, fmt.Errorf("draft image is not in the administrator allowlist")
+		if !allowed {
+			return attempt, fmt.Errorf("draft image is not in the administrator allowlist")
+		}
 	}
 	if strings.TrimSpace(source) == "" || !runtimeKeyPattern.MatchString(runtime) {
 		return attempt, fmt.Errorf("saved draft must include a supported runtime and source")
@@ -408,15 +411,17 @@ func (s *Store) PublishScript(ctx context.Context, scriptID uuid.UUID, allowedIm
 	if strings.TrimSpace(v.Source) == "" || strings.TrimSpace(v.Runtime) == "" || strings.TrimSpace(v.Image) == "" {
 		return ScriptVersion{}, errors.New("draft requires runtime, image, and source before publication")
 	}
-	allowed := false
-	for _, image := range allowedImages {
-		if image == v.Image {
-			allowed = true
-			break
+	if v.RuntimeProfileVersionID == "" {
+		allowed := false
+		for _, image := range allowedImages {
+			if image == v.Image {
+				allowed = true
+				break
+			}
 		}
-	}
-	if !allowed {
-		return ScriptVersion{}, errors.New("image is not in the administrator allowlist")
+		if !allowed {
+			return ScriptVersion{}, errors.New("image is not in the administrator allowlist")
+		}
 	}
 	if v.RuntimeProfileVersionID != "" {
 		profileVersionID, parseErr := uuid.Parse(v.RuntimeProfileVersionID)

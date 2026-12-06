@@ -491,7 +491,7 @@ func (r *runner) wait(ctx context.Context, reason string) {
 func (r *runner) execute(parent context.Context, a store.Attempt, secretValues map[string]string) {
 	defer clearSecretValues(secretValues)
 	id := a.ID.String()
-	taskCtx, cancel := context.WithTimeout(parent, time.Duration(a.TimeoutSeconds)*time.Second)
+	taskCtx, cancel := taskContext(parent, a.TimeoutSeconds)
 	defer cancel()
 	heartbeatLost := make(chan error, 1)
 	cancelRequested := make(chan struct{}, 1)
@@ -659,6 +659,13 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 	} else {
 		r.logger.Info("attempt finished", "attempt", id, "state", state)
 	}
+}
+
+func taskContext(parent context.Context, timeoutSeconds int) (context.Context, context.CancelFunc) {
+	if timeoutSeconds == 0 {
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, time.Duration(timeoutSeconds)*time.Second)
 }
 
 const taskOutputMarker = "\n__INTERVALIS_OUTPUT_V1__"
