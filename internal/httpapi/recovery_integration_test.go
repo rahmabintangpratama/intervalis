@@ -64,11 +64,17 @@ func TestWorkflowRecoveryRoutesPostgres(t *testing.T) {
 	if err := st.CreateSession(ctx, actorID, auth.HashToken(sessionToken), auth.HashToken(csrfToken), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	var viewerID uuid.UUID
+	var viewerID, editorOperatorID uuid.UUID
 	if err := pool.QueryRow(ctx, `INSERT INTO intervalis_users(email,password_hash,role) VALUES($1,'unused','operator') RETURNING id`, "recovery-limited-"+strings.ReplaceAll(uuid.NewString(), "-", "")+"@example.test").Scan(&viewerID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO workspace_memberships(workspace_id,user_id,role) VALUES($1,$2,'viewer')`, workspaceID, viewerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO intervalis_users(email,password_hash,role) VALUES($1,'unused','operator') RETURNING id`, "recovery-editor-operator-"+strings.ReplaceAll(uuid.NewString(), "-", "")+"@example.test").Scan(&editorOperatorID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO workspace_memberships(workspace_id,user_id,role) VALUES($1,$2,'editor')`, workspaceID, editorOperatorID); err != nil {
 		t.Fatal(err)
 	}
 	foreignWorkspace, err := st.CreateWorkspace(ctx, actorID, "recovery foreign "+uuid.NewString()[:8])
@@ -80,6 +86,10 @@ func TestWorkflowRecoveryRoutesPostgres(t *testing.T) {
 	}
 	viewerSessionToken, viewerCSRFToken := "recovery-viewer-session-token", "recovery-viewer-csrf-token"
 	if err := st.CreateSession(ctx, viewerID, auth.HashToken(viewerSessionToken), auth.HashToken(viewerCSRFToken), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	operatorEditorSessionToken, operatorEditorCSRFToken := "recovery-operator-editor-session-token", "recovery-operator-editor-csrf-token"
+	if err := st.CreateSession(ctx, editorOperatorID, auth.HashToken(operatorEditorSessionToken), auth.HashToken(operatorEditorCSRFToken), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	workspaceCtx := store.WithWorkspace(ctx, store.Workspace{ID: workspaceID, Role: "owner"})
@@ -162,7 +172,7 @@ func TestWorkflowRecoveryRoutesPostgres(t *testing.T) {
 	if crossWorkspaceRetry.Code != http.StatusNotFound {
 		t.Fatalf("cross-workspace retry returned %d, want 404: %s", crossWorkspaceRetry.Code, crossWorkspaceRetry.Body.String())
 	}
-	retryResponse := request(http.MethodPost, fmt.Sprintf("/api/v1/workflow-runs/%s/tasks/task/retry", failedRun.ID), `{}`)
+	retryResponse := requestAs(http.MethodPost, fmt.Sprintf("/api/v1/workflow-runs/%s/tasks/task/retry", failedRun.ID), `{}`, workspaceID, operatorEditorSessionToken, operatorEditorCSRFToken)
 	if retryResponse.Code != http.StatusAccepted {
 		t.Fatalf("retry endpoint failed: %d %s", retryResponse.Code, retryResponse.Body.String())
 	}
@@ -195,7 +205,7 @@ func TestWorkflowRecoveryRoutesPostgres(t *testing.T) {
 	if crossWorkspaceReconcile.Code != http.StatusNotFound {
 		t.Fatalf("cross-workspace reconciliation returned %d, want 404: %s", crossWorkspaceReconcile.Code, crossWorkspaceReconcile.Body.String())
 	}
-	reconcileResponse := request(http.MethodPost, reconcilePath, `{"decision":"failed","reason_code":"external_state_verified"}`)
+	reconcileResponse := requestAs(http.MethodPost, reconcilePath, `{"decision":"failed","reason_code":"external_state_verified"}`, workspaceID, operatorEditorSessionToken, operatorEditorCSRFToken)
 	if reconcileResponse.Code != http.StatusOK {
 		t.Fatalf("reconciliation endpoint failed: %d %s", reconcileResponse.Code, reconcileResponse.Body.String())
 	}
