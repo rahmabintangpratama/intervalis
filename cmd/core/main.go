@@ -43,6 +43,7 @@ func main() {
 	srv := &http.Server{Addr: cfg.ListenAddr, Handler: (&httpapi.Server{Store: st, Config: cfg}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 2 * time.Minute, WriteTimeout: 2 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	stop, stopCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopCancel()
+	st.StartQueueNotifications(stop)
 	go func() {
 		<-stop.Done()
 		shutdown, c := context.WithTimeout(context.Background(), 10*time.Second)

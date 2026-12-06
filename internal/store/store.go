@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -30,34 +31,40 @@ var ErrInvalidObservedUsage = errors.New("invalid observed resource usage")
 var ErrInvalidScriptTestInput = errors.New("invalid script test inputs")
 
 type Attempt struct {
-	ID                uuid.UUID               `json:"id"`
-	Image             string                  `json:"image"`
-	Runtime           string                  `json:"runtime"`
-	Script            string                  `json:"script"`
-	TimeoutSeconds    int                     `json:"timeout_seconds"`
-	State             string                  `json:"state"`
-	CreatedAt         time.Time               `json:"created_at"`
-	StartedAt         *time.Time              `json:"started_at,omitempty"`
-	FinishedAt        *time.Time              `json:"finished_at,omitempty"`
-	RunnerID          string                  `json:"runner_id,omitempty"`
-	FencingToken      int64                   `json:"fencing_token"`
-	AttemptNumber     int                     `json:"attempt_number"`
-	ExitCode          *int                    `json:"exit_code,omitempty"`
-	Logs              string                  `json:"logs"`
-	Error             string                  `json:"error,omitempty"`
-	WorkflowTaskRunID uuid.UUID               `json:"-"`
-	InputSnapshot     json.RawMessage         `json:"input_snapshot,omitempty"`
-	OutputSchema      json.RawMessage         `json:"output_schema,omitempty"`
-	OutputSnapshot    json.RawMessage         `json:"output_snapshot,omitempty"`
-	EffectiveLimits   *resource.TaskLimits    `json:"effective_limits,omitempty"`
-	ObservedUsage     *resource.ObservedUsage `json:"observed_usage,omitempty"`
-	SecretValues      map[string]string       `json:"-"`
+	ID                    uuid.UUID               `json:"id"`
+	Image                 string                  `json:"image"`
+	Runtime               string                  `json:"runtime"`
+	RuntimeSourceFilename string                  `json:"runtime_source_filename,omitempty"`
+	RuntimeExecutable     string                  `json:"runtime_executable,omitempty"`
+	RuntimeArguments      []string                `json:"runtime_arguments,omitempty"`
+	RuntimeContract       string                  `json:"runtime_contract,omitempty"`
+	Script                string                  `json:"script"`
+	TimeoutSeconds        int                     `json:"timeout_seconds"`
+	State                 string                  `json:"state"`
+	CreatedAt             time.Time               `json:"created_at"`
+	StartedAt             *time.Time              `json:"started_at,omitempty"`
+	FinishedAt            *time.Time              `json:"finished_at,omitempty"`
+	RunnerID              string                  `json:"runner_id,omitempty"`
+	FencingToken          int64                   `json:"fencing_token"`
+	AttemptNumber         int                     `json:"attempt_number"`
+	ExitCode              *int                    `json:"exit_code,omitempty"`
+	Logs                  string                  `json:"logs"`
+	Error                 string                  `json:"error,omitempty"`
+	WorkflowTaskRunID     uuid.UUID               `json:"-"`
+	InputSnapshot         json.RawMessage         `json:"input_snapshot,omitempty"`
+	OutputSchema          json.RawMessage         `json:"output_schema,omitempty"`
+	OutputSnapshot        json.RawMessage         `json:"output_snapshot,omitempty"`
+	EffectiveLimits       *resource.TaskLimits    `json:"effective_limits,omitempty"`
+	ObservedUsage         *resource.ObservedUsage `json:"observed_usage,omitempty"`
+	SecretValues          map[string]string       `json:"-"`
 }
 
 type Store struct {
 	Pool                  *pgxpool.Pool
 	MaxConcurrentTasks    int
 	SecretEncryptionKeyID string
+	queueMu               sync.Mutex
+	queueWaiters          map[chan struct{}]struct{}
 }
 
 type Cursor struct {
@@ -357,11 +364,13 @@ func (s *Store) ClaimSecure(ctx context.Context, runner string, lease time.Durat
 	)
 	SELECT c.id,COALESCE(sv.image,c.image),c.runtime,COALESCE(sv.source,c.script),COALESCE(wtr.timeout_seconds,c.timeout_seconds),
 		c.state,c.created_at,c.started_at,c.finished_at,c.runner_id,c.fencing_token,c.attempt_number,c.exit_code,c.logs,c.error,
-		COALESCE(wtr.id,'00000000-0000-0000-0000-000000000000'::uuid),COALESCE(wtr.input_snapshot,c.input_snapshot),COALESCE(sv.outputs,c.output_schema),c.effective_limits
+		COALESCE(wtr.id,'00000000-0000-0000-0000-000000000000'::uuid),COALESCE(wtr.input_snapshot,c.input_snapshot),COALESCE(sv.outputs,c.output_schema),c.effective_limits,
+		COALESCE(rpv.source_filename,''),COALESCE(rpv.executable,''),COALESCE(rpv.arguments,'[]'::jsonb),COALESCE(rpv.contract_version,'')
 	FROM claimed c
 	LEFT JOIN workflow_task_runs wtr ON wtr.id=c.workflow_task_run_id
-		LEFT JOIN script_versions sv ON sv.id=wtr.script_version_id`, runner, lease.String(), maxConcurrent, allowSecretDelivery, limitsJSON).
-		Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.WorkflowTaskRunID, &a.InputSnapshot, &a.OutputSchema, &a.EffectiveLimits)
+		LEFT JOIN script_versions sv ON sv.id=wtr.script_version_id
+		LEFT JOIN runtime_profile_versions rpv ON rpv.id=sv.runtime_profile_version_id`, runner, lease.String(), maxConcurrent, allowSecretDelivery, limitsJSON).
+		Scan(&a.ID, &a.Image, &a.Runtime, &a.Script, &a.TimeoutSeconds, &a.State, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.RunnerID, &a.FencingToken, &a.AttemptNumber, &a.ExitCode, &a.Logs, &a.Error, &a.WorkflowTaskRunID, &a.InputSnapshot, &a.OutputSchema, &a.EffectiveLimits, &a.RuntimeSourceFilename, &a.RuntimeExecutable, &a.RuntimeArguments, &a.RuntimeContract)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			var hasQueuedSecretWork bool

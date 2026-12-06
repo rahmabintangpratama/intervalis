@@ -96,15 +96,19 @@ func (s *Store) CreateScriptDraftTest(ctx context.Context, scriptID uuid.UUID, i
 	defer tx.Rollback(ctx)
 	var workspace uuid.UUID
 	var runtime, image, source string
+	var runtimeSourceFilename, runtimeExecutable, runtimeContract string
+	var runtimeArguments []string
 	var parameters, outputs json.RawMessage
-	query, args := `SELECT d.workspace_id,v.runtime,v.image,v.source,v.parameters,v.outputs
+	query, args := `SELECT d.workspace_id,v.runtime,v.image,v.source,v.parameters,v.outputs,
+		COALESCE(rpv.source_filename,''),COALESCE(rpv.executable,''),COALESCE(rpv.arguments,'[]'::jsonb),COALESCE(rpv.contract_version,'')
 		FROM script_definitions d JOIN script_versions v ON v.script_id=d.id
+		LEFT JOIN runtime_profile_versions rpv ON rpv.id=v.runtime_profile_version_id
 		WHERE d.id=$1 AND v.published_at IS NULL`, []any{scriptID}
 	if selected, scoped := workspaceID(ctx); scoped {
 		query += ` AND d.workspace_id=$2`
 		args = append(args, selected)
 	}
-	if err := tx.QueryRow(ctx, query+` FOR UPDATE OF v`, args...).Scan(&workspace, &runtime, &image, &source, &parameters, &outputs); err != nil {
+	if err := tx.QueryRow(ctx, query+` FOR UPDATE OF v`, args...).Scan(&workspace, &runtime, &image, &source, &parameters, &outputs, &runtimeSourceFilename, &runtimeExecutable, &runtimeArguments, &runtimeContract); err != nil {
 		return attempt, err
 	}
 	allowed := false
@@ -117,7 +121,7 @@ func (s *Store) CreateScriptDraftTest(ctx context.Context, scriptID uuid.UUID, i
 	if !allowed {
 		return attempt, fmt.Errorf("draft image is not in the administrator allowlist")
 	}
-	if strings.TrimSpace(source) == "" || (runtime != "python" && runtime != "node") {
+	if strings.TrimSpace(source) == "" || !runtimeKeyPattern.MatchString(runtime) {
 		return attempt, fmt.Errorf("saved draft must include a supported runtime and source")
 	}
 	if err := workflow.ValidateValues(inputs, parameters); err != nil {
@@ -136,6 +140,10 @@ func (s *Store) CreateScriptDraftTest(ctx context.Context, scriptID uuid.UUID, i
 	if err != nil {
 		return Attempt{}, err
 	}
+	attempt.RuntimeSourceFilename = runtimeSourceFilename
+	attempt.RuntimeExecutable = runtimeExecutable
+	attempt.RuntimeArguments = runtimeArguments
+	attempt.RuntimeContract = runtimeContract
 	if err := tx.Commit(ctx); err != nil {
 		return Attempt{}, err
 	}

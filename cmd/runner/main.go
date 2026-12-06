@@ -52,7 +52,6 @@ type runner struct {
 	storageTelemetry             resource.StorageTelemetryState
 	storageFreeBytes             int64
 	storageObservedAt            time.Time
-	idlePollInterval             time.Duration
 }
 
 type dockerRuntimeInfo struct {
@@ -133,7 +132,7 @@ func main() {
 		logger.Error("configuration failed", "error", err)
 		os.Exit(2)
 	}
-	r := &runner{cfg: cfg, client: newRunnerHTTPClient(10 * time.Second), logger: logger}
+	r := &runner{cfg: cfg, client: newRunnerHTTPClient(35 * time.Second), logger: logger}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	logger.Info("runner started", "runner_id", cfg.RunnerID, "core", cfg.RunnerAddr)
@@ -165,14 +164,6 @@ func (r *runner) poll(ctx context.Context) error {
 			return err
 		}
 		r.lastReconcile = time.Now()
-	}
-	enabled, err := r.executionEnabled(ctx)
-	if err != nil {
-		return err
-	}
-	if !enabled {
-		r.wait(ctx, "execution_disabled")
-		return nil
 	}
 	decision, err := r.admissionDecision(ctx)
 	if err != nil {
@@ -232,7 +223,6 @@ func (r *runner) poll(ctx context.Context) error {
 	}
 	clear(payload)
 	r.execute(ctx, attempt, claim.SecretValues)
-	r.idlePollInterval = 0
 	r.waitReason = ""
 	return nil
 }
@@ -308,29 +298,6 @@ func (r *runner) logAdmission(decision resource.Decision, reason resource.WaitRe
 		"docker_root_free_bytes", decision.DockerRootFreeBytes,
 		"minimum_docker_free_bytes", decision.MinimumDockerFreeBytes,
 	)
-}
-
-func (r *runner) executionEnabled(ctx context.Context) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(r.cfg.RunnerAddr, "/")+"/internal/v1/status", nil)
-	if err != nil {
-		return false, err
-	}
-	req.Header.Set("Authorization", "Bearer "+r.cfg.RunnerToken)
-	resp, err := r.client.Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("runner status returned HTTP %d", resp.StatusCode)
-	}
-	var status struct {
-		ExecutionEnabled bool `json:"execution_enabled"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&status); err != nil {
-		return false, err
-	}
-	return status.ExecutionEnabled, nil
 }
 
 func (r *runner) admissionDecision(ctx context.Context) (resource.Decision, error) {
@@ -511,19 +478,12 @@ func (r *runner) wait(ctx context.Context, reason string) {
 	}
 	interval := r.cfg.PollInterval
 	if reason == "queue_empty" {
-		if r.idlePollInterval > 0 {
-			interval = r.idlePollInterval
-		}
-		if interval < 8*time.Second {
-			r.idlePollInterval = interval * 2
-			if r.idlePollInterval > 8*time.Second {
-				r.idlePollInterval = 8 * time.Second
-			}
-		} else {
-			r.idlePollInterval = interval
-		}
-	} else {
-		r.idlePollInterval = 0
+		return
+	}
+	if reason == "execution_disabled" {
+		interval = 30 * time.Second
+		sleep(ctx, interval)
+		return
 	}
 	sleep(ctx, interval)
 }
@@ -542,14 +502,22 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 	go r.monitorHeartbeat(taskCtx, cancel, a, heartbeatLost, heartbeatInterval, 3*time.Second, 2, 22*time.Second, cancelRequested)
 	name := fmt.Sprintf("intervalis-%s-%d", id, a.FencingToken)
 	// Remove containers from older owners only after this attempt was reclaimed.
-	entrypoint, wrapper, runtimeErr := runtimeWrapper(a.Runtime)
+	entrypoint, wrapper, runtimeErr := store.RuntimeCommand(a.Runtime, a.RuntimeExecutable, a.RuntimeArguments)
+	if a.RuntimeSourceFilename == "" {
+		a.RuntimeSourceFilename, _, _, _ = store.DefaultRuntimeDefinition(a.Runtime)
+	}
+	if a.RuntimeContract != "" && a.RuntimeContract != "intervalis-task-v1" {
+		runtimeErr = errors.New("claimed runtime uses an unsupported execution contract")
+	}
+	if a.RuntimeSourceFilename == "" || strings.Contains(a.RuntimeSourceFilename, "..") || strings.ContainsAny(a.RuntimeSourceFilename, "/\\\x00") {
+		runtimeErr = errors.New("claimed runtime source filename is invalid")
+	}
 	if runtimeErr == nil && (a.EffectiveLimits == nil || !a.EffectiveLimits.Validate()) {
 		runtimeErr = errors.New("claimed attempt has invalid or missing effective resource limits")
 	}
 	envelope, inputErr := marshalTaskEnvelopeWithSecrets(a.Script, a.InputSnapshot, secretValues)
 	defer clear(envelope)
 	output := &cappedBuffer{max: r.cfg.MaxLogBytes + 96*1024}
-	idleArgs, idleErr := runtimeIdleArguments(a.Runtime)
 	var err error
 	containerMayExist := false
 	taskRan := false
@@ -557,9 +525,6 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 	if runtimeErr != nil {
 		err = runtimeErr
 		output.Write([]byte(runtimeErr.Error()))
-	} else if idleErr != nil {
-		err = idleErr
-		output.Write([]byte(idleErr.Error()))
 	} else if inputErr != nil {
 		err = inputErr
 		output.Write([]byte("invalid task input payload"))
@@ -568,8 +533,7 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 		limits := a.EffectiveLimits
 		memoryBytes := strconv.FormatInt(limits.MemoryBytes, 10)
 		tmpfsBytes := strconv.FormatInt(limits.TmpfsBytes, 10)
-		args := []string{"run", "--detach", "--pull=missing", "--log-driver=none", "--name", name, "--label", "intervalis.managed=true", "--label", "intervalis.attempt=" + id, "--label", fmt.Sprintf("intervalis.fencing=%d", a.FencingToken), "--label", "intervalis.runner=" + r.cfg.RunnerID, "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=" + strconv.Itoa(limits.PIDLimit), "--memory=" + memoryBytes, "--memory-swap=" + memoryBytes, "--cpus=" + strconv.FormatFloat(limits.CPUCores, 'f', -1, 64), "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=" + tmpfsBytes, "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_SECRETS_FILE=" + taskSecretsFilePath, "--env", "INTERVALIS_TASK_LOG_LIMIT=" + strconv.Itoa(r.cfg.MaxLogBytes), "--env", "INTERVALIS_ARTIFACT_DIR=" + taskArtifactDirPath, "--entrypoint=" + entrypoint, a.Image}
-		args = append(args, idleArgs...)
+		args := []string{"run", "--detach", "--pull=missing", "--log-driver=none", "--name", name, "--label", "intervalis.managed=true", "--label", "intervalis.attempt=" + id, "--label", fmt.Sprintf("intervalis.fencing=%d", a.FencingToken), "--label", "intervalis.runner=" + r.cfg.RunnerID, "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=" + strconv.Itoa(limits.PIDLimit), "--memory=" + memoryBytes, "--memory-swap=" + memoryBytes, "--cpus=" + strconv.FormatFloat(limits.CPUCores, 'f', -1, 64), "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=" + tmpfsBytes, "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_SECRETS_FILE=" + taskSecretsFilePath, "--env", "INTERVALIS_SOURCE_FILENAME=" + a.RuntimeSourceFilename, "--env", "INTERVALIS_TASK_LOG_LIMIT=" + strconv.Itoa(r.cfg.MaxLogBytes), "--env", "INTERVALIS_ARTIFACT_DIR=" + taskArtifactDirPath, "--entrypoint=/bin/sh", a.Image, "-c", "while :; do sleep 3600; done"}
 		startOutput, startErr := exec.CommandContext(taskCtx, "docker", args...).CombinedOutput()
 		if startErr != nil {
 			err = fmt.Errorf("could not start constrained task container: %s", strings.TrimSpace(string(startOutput)))
@@ -697,17 +661,6 @@ func (r *runner) execute(parent context.Context, a store.Attempt, secretValues m
 	}
 }
 
-func runtimeEntrypoint(runtime string) (string, error) {
-	switch runtime {
-	case "python":
-		return "python", nil
-	case "node":
-		return "node", nil
-	default:
-		return "", fmt.Errorf("unsupported runtime %q", runtime)
-	}
-}
-
 const taskOutputMarker = "\n__INTERVALIS_OUTPUT_V1__"
 const taskInputFilePath = "/tmp/intervalis-input.json"
 const taskOutputFilePath = "/tmp/intervalis-output.json"
@@ -795,31 +748,7 @@ func containsSecretValue(value string, secrets map[string]string) bool {
 	return false
 }
 
-func runtimeWrapper(runtime string) (string, []string, error) {
-	entrypoint, err := runtimeEntrypoint(runtime)
-	if err != nil {
-		return "", nil, err
-	}
-	switch runtime {
-	case "python":
-		return entrypoint, []string{"-c", pythonTaskWrapper}, nil
-	case "node":
-		return entrypoint, []string{"-e", nodeTaskWrapper}, nil
-	default:
-		return "", nil, fmt.Errorf("unsupported runtime %q", runtime)
-	}
-}
-
-func runtimeIdleArguments(runtime string) ([]string, error) {
-	switch runtime {
-	case "python":
-		return []string{"-c", "import time; time.sleep(86400)"}, nil
-	case "node":
-		return []string{"-e", "setInterval(()=>{},3600000)"}, nil
-	default:
-		return nil, fmt.Errorf("unsupported runtime %q", runtime)
-	}
-}
+const idleContainerArguments = "while :; do sleep 3600; done"
 
 func applyOutputContractResult(state, message string, exit int, taskRan bool, outputErr error) (string, string, int) {
 	// Preserve cancellation, timeout and unknown evidence when Docker exec is
@@ -956,33 +885,6 @@ func (r *runner) uploadArtifact(ctx context.Context, a store.Attempt, filename, 
 	}
 	return nil
 }
-
-const pythonTaskWrapper = `import base64,json,os,subprocess,sys
-e=json.load(sys.stdin.buffer)
-with open(os.environ['INTERVALIS_INPUT_FILE'],'wb') as f: f.write(json.dumps(e['input'],separators=(',',':')).encode())
-sf=os.open(os.environ['INTERVALIS_SECRETS_FILE'],os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
-with os.fdopen(sf,'wb') as f: f.write(json.dumps(e.get('secrets',{}),separators=(',',':')).encode())
-os.makedirs(os.environ['INTERVALIS_ARTIFACT_DIR'],mode=0o700,exist_ok=True)
-s='/tmp/intervalis-task.py'
-with open(s,'wb') as f: f.write(e['source'].encode())
-p=subprocess.Popen([sys.executable,s],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
-limit=max(0,int(os.environ.get('INTERVALIS_TASK_LOG_LIMIT','65536'))); used=0; truncated=False
-while True:
- b=p.stdout.read(8192)
- if not b: break
- n=min(len(b),max(0,limit-used))
- if n: sys.stdout.buffer.write(b[:n]); used+=n
- if n<len(b): truncated=True
-if truncated: sys.stdout.write('\n[output truncated]')
-o=b'{}'
-try:
- with open(os.environ['INTERVALIS_OUTPUT_FILE'],'rb') as f: o=f.read(65537)
-except FileNotFoundError: pass
-if len(o)>65536: o=b''
-sys.stdout.write('\n__INTERVALIS_OUTPUT_V1__'+base64.b64encode(o).decode()+'\n')
-sys.exit(p.wait())`
-
-const nodeTaskWrapper = `const fs=require('fs'),cp=require('child_process');let b='';process.stdin.setEncoding('utf8');process.stdin.on('data',x=>{b+=x});process.stdin.on('end',()=>{const e=JSON.parse(b);fs.writeFileSync(process.env.INTERVALIS_INPUT_FILE,JSON.stringify(e.input));fs.writeFileSync(process.env.INTERVALIS_SECRETS_FILE,JSON.stringify(e.secrets||{}),{mode:0o600});fs.mkdirSync(process.env.INTERVALIS_ARTIFACT_DIR,{recursive:true,mode:0o700});const s='/tmp/intervalis-task.js';fs.writeFileSync(s,e.source);const p=cp.spawn(process.execPath,[s],{stdio:['ignore','pipe','pipe']});let used=0,limit=Math.max(0,Number(process.env.INTERVALIS_TASK_LOG_LIMIT)||65536),truncated=false;const log=x=>{const room=Math.max(0,limit-used),y=x.subarray(0,room);if(y.length){process.stdout.write(y);used+=y.length}if(y.length<x.length)truncated=true};p.stdout.on('data',log);p.stderr.on('data',log);p.on('error',()=>{process.exitCode=127});p.on('close',code=>{if(truncated)process.stdout.write('\n[output truncated]');let o=Buffer.from('{}');try{o=fs.readFileSync(process.env.INTERVALIS_OUTPUT_FILE);if(o.length>65536)o=Buffer.alloc(0)}catch{}process.stdout.write('\n__INTERVALIS_OUTPUT_V1__'+o.toString('base64')+'\n');process.exitCode=code||0})})`
 
 func extractTaskOutputs(captured string, schema json.RawMessage, maxLogs int) (string, json.RawMessage, error) {
 	marker := strings.LastIndex(captured, taskOutputMarker)

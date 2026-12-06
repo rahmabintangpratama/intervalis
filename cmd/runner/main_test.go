@@ -61,20 +61,19 @@ func TestRunnerHTTPClientDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
-func TestQueueEmptyPollingBacksOffAndResets(t *testing.T) {
+func TestQueueEmptyLongPollDoesNotAddDelay(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	r := &runner{cfg: config.Config{PollInterval: 2 * time.Second}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	for index, want := range []time.Duration{4 * time.Second, 8 * time.Second, 8 * time.Second} {
-		r.wait(ctx, "queue_empty")
-		if r.idlePollInterval != want {
-			t.Fatalf("idle interval after empty poll %d = %s, want %s", index+1, r.idlePollInterval, want)
-		}
+	start := time.Now()
+	r.wait(ctx, "queue_empty")
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("long poll added another idle delay: %s", elapsed)
+	}
+	if r.waitReason != "queue_empty" {
+		t.Fatalf("wait reason = %q", r.waitReason)
 	}
 	r.wait(ctx, "capacity")
-	if r.idlePollInterval != 0 {
-		t.Fatalf("idle interval after capacity wait = %s, want reset", r.idlePollInterval)
-	}
 }
 
 func TestArtifactArchiveUploadsRegularFileWithFencedIdentity(t *testing.T) {
@@ -321,9 +320,9 @@ func TestOutputMarkerIsStrippedAndSchemaValidated(t *testing.T) {
 
 func TestRuntimeWrappersUseOnlyBoundedTmpfsPaths(t *testing.T) {
 	for _, runtime := range []string{"python", "node"} {
-		entrypoint, wrapper, err := runtimeWrapper(runtime)
+		entrypoint, wrapper, err := store.RuntimeCommand(runtime, "", nil)
 		if err != nil || len(wrapper) != 2 {
-			t.Fatalf("runtimeWrapper(%q) = %q %v, %v", runtime, entrypoint, wrapper, err)
+			t.Fatalf("RuntimeCommand(%q) = %q %v, %v", runtime, entrypoint, wrapper, err)
 		}
 		joined := strings.Join(wrapper, " ")
 		if !strings.Contains(joined, "INTERVALIS_INPUT_FILE") || !strings.Contains(joined, "INTERVALIS_OUTPUT_FILE") || !strings.Contains(joined, "INTERVALIS_SECRETS_FILE") || !strings.Contains(joined, "INTERVALIS_ARTIFACT_DIR") || !strings.Contains(joined, taskOutputMarker[1:]) {
@@ -349,7 +348,7 @@ func TestTaskWrappersOCI(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.runtime, func(t *testing.T) {
-			entrypoint, wrapper, err := runtimeWrapper(tc.runtime)
+			entrypoint, wrapper, err := store.RuntimeCommand(tc.runtime, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -360,12 +359,8 @@ func TestTaskWrappersOCI(t *testing.T) {
 			}
 			name := "intervalis-artifact-" + uuid.NewString()[:8]
 			defer exec.Command("docker", "rm", "--force", name).Run()
-			idleArgs, err := runtimeIdleArguments(tc.runtime)
-			if err != nil {
-				t.Fatal(err)
-			}
-			args := []string{"run", "--detach", "--name", name, "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=64", "--memory=128m", "--memory-swap=128m", "--cpus=0.10", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_SECRETS_FILE=" + taskSecretsFilePath, "--env", "INTERVALIS_ARTIFACT_DIR=" + taskArtifactDirPath, "--env", "INTERVALIS_TASK_LOG_LIMIT=128", "--entrypoint=" + entrypoint, tc.image}
-			args = append(args, idleArgs...)
+			filename, _, _, _ := store.DefaultRuntimeDefinition(tc.runtime)
+			args := []string{"run", "--detach", "--name", name, "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--pids-limit=64", "--memory=128m", "--memory-swap=128m", "--cpus=0.10", "--user=65532:65532", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--env", "INTERVALIS_INPUT_FILE=" + taskInputFilePath, "--env", "INTERVALIS_OUTPUT_FILE=" + taskOutputFilePath, "--env", "INTERVALIS_SECRETS_FILE=" + taskSecretsFilePath, "--env", "INTERVALIS_SOURCE_FILENAME=" + filename, "--env", "INTERVALIS_ARTIFACT_DIR=" + taskArtifactDirPath, "--env", "INTERVALIS_TASK_LOG_LIMIT=128", "--entrypoint=/bin/sh", tc.image, "-c", idleContainerArguments}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			start := exec.CommandContext(ctx, "docker", args...)
@@ -485,15 +480,13 @@ func TestCompletionPersistsAfterRunnerShutdownCancellation(t *testing.T) {
 	}
 }
 
-func TestRuntimeEntrypointsAreExplicitlyAllowlisted(t *testing.T) {
-	for runtime, want := range map[string]string{"python": "python", "node": "node"} {
-		got, err := runtimeEntrypoint(runtime)
-		if err != nil || got != want {
-			t.Fatalf("runtimeEntrypoint(%q) = %q, %v; want %q", runtime, got, err, want)
-		}
+func TestRuntimeCommandAcceptsDeclarativeLaunchers(t *testing.T) {
+	got, args, err := store.RuntimeCommand("ruby", "ruby", []string{"-e", "print(1)"})
+	if err != nil || got != "ruby" || len(args) != 2 {
+		t.Fatalf("declarative runtime = %q %v, %v", got, args, err)
 	}
-	if entrypoint, err := runtimeEntrypoint("node;rm -rf /"); err == nil || entrypoint != "" {
-		t.Fatalf("unrecognized runtime produced entrypoint %q, error %v", entrypoint, err)
+	if _, _, err := store.RuntimeCommand("unconfigured", "", nil); err == nil {
+		t.Fatal("runtime without a declarative launcher was accepted")
 	}
 }
 
@@ -623,34 +616,14 @@ func testAdmissionPolicy() resource.Policy {
 	return policy
 }
 
-func TestPollDoesNotClaimWhenCoreExecutionIsDisabled(t *testing.T) {
-	dir := t.TempDir()
-	docker := filepath.Join(dir, "docker")
-	if err := os.WriteFile(docker, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	var claims atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/internal/v1/status" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"execution_enabled":false}`))
-			return
-		}
-		if r.URL.Path == "/internal/v1/claim" {
-			claims.Add(1)
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
-	r := &runner{cfg: config.Config{RunnerAddr: srv.URL, RunnerToken: "runner", PollInterval: time.Millisecond}, client: srv.Client(), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	if err := r.poll(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if claims.Load() != 0 {
-		t.Fatalf("Runner claimed %d tasks while Core execution was disabled", claims.Load())
+func TestExecutionDisabledWaitIsBounded(t *testing.T) {
+	r := &runner{cfg: config.Config{PollInterval: time.Millisecond}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	r.wait(ctx, "execution_disabled")
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("disabled execution recheck did not honor context cancellation: %s", elapsed)
 	}
 	if r.waitReason != "execution_disabled" {
 		t.Fatalf("wait reason=%q", r.waitReason)

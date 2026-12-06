@@ -101,7 +101,7 @@ export interface RegisteredRunner {
 }
 export interface RunnerRegistry { items: RegisteredRunner[]; bootstrap_runner_id: string }
 export interface RuntimeProfileVersion {
-  id: string; profile_id: string; version: number; runtime: 'python' | 'node'; image: string; created_at: string;
+  id: string; profile_id: string; version: number; runtime: string; image: string; source_filename: string; executable: string; arguments: string[]; contract_version: string; created_at: string;
 }
 export interface RuntimeProfileRecord {
   id: string; name: string; active: boolean; current_version: RuntimeProfileVersion;
@@ -481,11 +481,11 @@ export class IntervalisApi {
     return payload.items ?? [];
   }
 
-  createRuntimeProfile(input: { name: string; runtime: 'python' | 'node'; image: string }): Promise<RuntimeProfileRecord> {
+  createRuntimeProfile(input: { name: string; runtime: string; image: string; source_filename?: string; executable?: string; arguments?: string[]; contract_version?: string }): Promise<RuntimeProfileRecord> {
     return this.request('/runtime-profiles', { method: 'POST', body: JSON.stringify(input) });
   }
 
-  async createRuntimeProfileVersion(id: string, input: { runtime: 'python' | 'node'; image: string }): Promise<RuntimeProfileVersion> {
+  async createRuntimeProfileVersion(id: string, input: { runtime: string; image: string; source_filename?: string; executable?: string; arguments?: string[]; contract_version?: string }): Promise<RuntimeProfileVersion> {
     const payload = await this.request<{ version: RuntimeProfileVersion }>(`/runtime-profiles/${encodeURIComponent(id)}/versions`, { method: 'POST', body: JSON.stringify(input) });
     return payload.version;
   }

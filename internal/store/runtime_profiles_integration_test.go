@@ -59,8 +59,21 @@ func TestRuntimeProfileVersionsAreImmutableAndPinnedByScriptsPostgres(t *testing
 	if _, err := st.CreateRuntimeProfile(ctx, admin, RuntimeProfileInput{Name: "untrusted", Runtime: "python", Image: "python:latest"}); !errors.Is(err, ErrInvalidRuntimeProfile) {
 		t.Fatalf("unpinned image accepted: %v", err)
 	}
-	if _, err := st.CreateRuntimeProfile(ctx, admin, RuntimeProfileInput{Name: "unsupported", Runtime: "ruby", Image: imageV1}); !errors.Is(err, ErrInvalidRuntimeProfile) {
-		t.Fatalf("unsupported runtime accepted: %v", err)
+	if _, err := st.CreateRuntimeProfile(ctx, admin, RuntimeProfileInput{Name: "invalid key", Runtime: "ruby;run", Image: imageV1}); !errors.Is(err, ErrInvalidRuntimeProfile) {
+		t.Fatalf("invalid runtime key accepted: %v", err)
+	}
+	custom, err := st.CreateRuntimeProfile(ctx, admin, RuntimeProfileInput{Name: "Ruby", Runtime: "ruby", Image: imageV1, SourceFilename: "task.rb", Executable: "ruby", Arguments: []string{"/tmp/task.rb"}})
+	if err != nil {
+		t.Fatalf("create declarative runtime: %v", err)
+	}
+	if custom.CurrentVersion.Runtime != "ruby" || custom.CurrentVersion.Executable != "ruby" || custom.CurrentVersion.SourceFilename != "task.rb" || len(custom.CurrentVersion.Arguments) != 1 {
+		t.Fatalf("declarative runtime configuration was not persisted: %#v", custom.CurrentVersion)
+	}
+	if _, err := st.CreateRuntimeProfile(ctx, admin, RuntimeProfileInput{Name: "Ruby Adapter", Runtime: "ruby", Image: imageV1, SourceFilename: "task.rb", Executable: "ruby"}); err != nil {
+		t.Fatalf("runtime profile with an argument-free launcher: %v", err)
+	}
+	if _, err := st.CreateScript(workspaceCtx, ScriptInput{Name: "ruby-profile-script", RuntimeProfileVersionID: custom.CurrentVersion.ID.String(), Source: "puts 'ok'"}); err != nil {
+		t.Fatalf("script could not pin additional runtime: %v", err)
 	}
 	profile, err := st.CreateRuntimeProfile(ctx, admin, RuntimeProfileInput{Name: "Primary", Runtime: "python", Image: imageV1})
 	if err != nil {

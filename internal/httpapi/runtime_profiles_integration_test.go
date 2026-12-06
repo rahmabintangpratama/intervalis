@@ -102,9 +102,13 @@ func TestRuntimeProfileRoutesAdminAndScriptSelectionPostgres(t *testing.T) {
 	if viewerCreate.Code != http.StatusForbidden {
 		t.Fatalf("viewer created profile: status=%d body=%s", viewerCreate.Code, viewerCreate.Body.String())
 	}
-	badRuntime := request(http.MethodPost, "/api/v1/runtime-profiles", `{"name":"Unsupported","runtime":"ruby","image":"`+imageV1+`"}`, adminSession, adminCSRF, "")
+	customRuntime := request(http.MethodPost, "/api/v1/runtime-profiles", `{"name":"Ruby","runtime":"ruby","image":"`+imageV1+`","source_filename":"task.rb","executable":"ruby","arguments":["/tmp/task.rb"]}`, adminSession, adminCSRF, "")
+	if customRuntime.Code != http.StatusCreated || !strings.Contains(customRuntime.Body.String(), `"runtime":"ruby"`) || !strings.Contains(customRuntime.Body.String(), `"executable":"ruby"`) {
+		t.Fatalf("declarative runtime create status=%d body=%s", customRuntime.Code, customRuntime.Body.String())
+	}
+	badRuntime := request(http.MethodPost, "/api/v1/runtime-profiles", `{"name":"Invalid","runtime":"ruby;run","image":"`+imageV1+`"}`, adminSession, adminCSRF, "")
 	if badRuntime.Code != http.StatusBadRequest {
-		t.Fatalf("unsupported runtime status=%d body=%s", badRuntime.Code, badRuntime.Body.String())
+		t.Fatalf("invalid runtime key status=%d body=%s", badRuntime.Code, badRuntime.Body.String())
 	}
 	badImage := request(http.MethodPost, "/api/v1/runtime-profiles", `{"name":"Untrusted image","runtime":"python","image":"python:3.12-alpine@sha256:`+strings.Repeat("c", 64)+`"}`, adminSession, adminCSRF, "")
 	if badImage.Code != http.StatusBadRequest {

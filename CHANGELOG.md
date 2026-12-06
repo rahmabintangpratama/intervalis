@@ -4,6 +4,8 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Added database-backed declarative runtime launch profiles with immutable executable/argv contracts; removed Python/Node dispatch from Runner and replaced repeated idle claims with PostgreSQL-notified authenticated long polling.
+- Runner idle polling now rechecks deployment-disabled execution at a bounded 30-second interval; active container completion continues to use the blocking Docker exec wait.
 - Removed duplicate desktop theme/account controls and mobile drawer actions; aligned helper-text fields on shared grid tracks, paused detail polling while the tab is hidden, and moved full Runner diagnostics to Runner administration.
 - Documented configuration ownership and V1 runtime-profile boundaries; clarified that admission concurrency is per Runner and that resource-policy values are fixed limits rather than live capacity.
 - Made the Compose Core host port configurable as `INTERVALIS_HTTP_PORT` (uncommon default 17654) and documented that PostgreSQL and Runner remain unpublished.

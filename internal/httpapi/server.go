@@ -92,8 +92,8 @@ func (s *Server) Handler() http.Handler {
 	RegisterResourcePolicyRoutes(mux, s)
 	RegisterRunnerAdminRoutes(mux, s)
 	mux.Handle("GET /api/v1/system/resources", s.public(http.HandlerFunc(s.getResourceStatus)))
-	mux.Handle("POST /internal/v1/claim", s.runner(http.HandlerFunc(s.claim)))
 	mux.Handle("GET /internal/v1/status", s.runner(http.HandlerFunc(s.runnerStatus)))
+	mux.Handle("POST /internal/v1/claim", s.runner(http.HandlerFunc(s.claim)))
 	mux.Handle("POST /internal/v1/resource-status", s.runner(http.HandlerFunc(s.reportResourceStatus)))
 	mux.Handle("POST /internal/v1/attempts/{id}/heartbeat", s.runner(http.HandlerFunc(s.heartbeat)))
 	mux.Handle("POST /internal/v1/attempts/{id}/ownership", s.runner(http.HandlerFunc(s.ownership)))
@@ -387,17 +387,35 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	ctx, cancel := httpTimeout(r, 5*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	runnerID, ok := currentRunnerID(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "runner identity is unavailable")
 		return
 	}
-	a, err := s.Store.ClaimSecure(ctx, runnerID, s.Config.LeaseDuration, s.Config.SecretEncryptionKey, r.TLS != nil)
-	if store.IsNoRows(err) {
-		w.WriteHeader(http.StatusNoContent)
-		return
+	var a store.Attempt
+	var err error
+	waited := false
+	for {
+		a, err = s.Store.ClaimSecure(ctx, runnerID, s.Config.LeaseDuration, s.Config.SecretEncryptionKey, r.TLS != nil)
+		if !store.IsNoRows(err) {
+			break
+		}
+		if waited {
+			w.Header().Set("X-Intervalis-Claim-Reason", "queue_empty")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		waited = true
+		maxConcurrent := s.Store.MaxConcurrentTasks
+		if err := s.Store.WaitForQueuedWork(ctx, 20*time.Second, maxConcurrent, r.TLS != nil); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "could not wait for queued work")
+			return
+		}
 	}
 	if errors.Is(err, store.ErrSecretTransport) {
 		writeError(w, http.StatusServiceUnavailable, "TLS is required between Core and Runner before secret-bearing tasks can be claimed")
