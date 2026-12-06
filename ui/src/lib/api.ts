@@ -170,6 +170,8 @@ export interface WorkflowVersion {
 }
 export interface WorkflowRecord {
   id: string; name: string; description: string; created_at: string; updated_at: string;
+  version?: number | null; published_version?: number | null; task_count?: number;
+  last_run_at?: string | null; last_run_state?: string | null; next_run_at?: string | null;
   versions?: WorkflowVersion[];
 }
 export interface WorkflowTaskRun {
@@ -607,7 +609,7 @@ export class IntervalisApi {
     return this.request('/scripts/' + encodeURIComponent(id) + '/publish', { method: 'POST', body: '{}' });
   }
   async listWorkflows(): Promise<WorkflowRecord[]> {
-    const payload = await this.request<{ items?: WorkflowRecord[] }>('/workflows');
+    const payload = await this.request<{ items?: WorkflowRecord[] }>('/workflows?limit=100');
     return payload.items ?? [];
   }
   getWorkflow(id: string): Promise<WorkflowRecord> {

@@ -147,6 +147,34 @@ func TestScriptAndWorkflowVersionLifecyclePostgres(t *testing.T) {
 	if workflowV2.Version != 2 || workflowDraftV2.Version != 2 {
 		t.Fatalf("expected workflow version 2, got draft=%d published=%d", workflowDraftV2.Version, workflowV2.Version)
 	}
+	lastRunAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+	if _, err := st.Pool.Exec(ctx, `INSERT INTO workflow_runs(workspace_id,workflow_version_id,state,created_at)
+		SELECT workspace_id,id,'succeeded',$2 FROM workflow_versions WHERE id=$1`, workflowV2.ID, lastRunAt); err != nil {
+		t.Fatalf("insert workflow history summary fixture: %v", err)
+	}
+	nextRunAt := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	if _, err := st.Pool.Exec(ctx, `INSERT INTO schedules(workspace_id,name,workflow_version_id,kind,timezone,starts_at,once_at,misfire_policy,catchup_limit,overlap_policy,max_concurrent,next_run_at)
+		SELECT workspace_id,$2,id,'once','UTC',$3,$3,'skip',1,'allow',1,$3 FROM workflow_versions WHERE id=$1`, workflowV2.ID, "summary-"+suffix, nextRunAt); err != nil {
+		t.Fatalf("insert schedule summary fixture: %v", err)
+	}
+	var workflowWorkspaceID uuid.UUID
+	if err := st.Pool.QueryRow(ctx, `SELECT workspace_id FROM workflow_definitions WHERE id=$1`, workflowRecord.ID).Scan(&workflowWorkspaceID); err != nil {
+		t.Fatalf("read workflow workspace for scoped list: %v", err)
+	}
+	listedWorkflows, err := st.ListWorkflows(WithWorkspace(ctx, Workspace{ID: workflowWorkspaceID, Role: "owner"}), 100)
+	if err != nil {
+		t.Fatalf("list workflows with summary data: %v", err)
+	}
+	var listedWorkflow *Workflow
+	for i := range listedWorkflows {
+		if listedWorkflows[i].ID == workflowRecord.ID {
+			listedWorkflow = &listedWorkflows[i]
+			break
+		}
+	}
+	if listedWorkflow == nil || listedWorkflow.Version == nil || *listedWorkflow.Version != 2 || listedWorkflow.PublishedVersion == nil || *listedWorkflow.PublishedVersion != 2 || listedWorkflow.TaskCount != 2 || listedWorkflow.LastRunAt == nil || !listedWorkflow.LastRunAt.Equal(lastRunAt) || listedWorkflow.LastRunState == nil || *listedWorkflow.LastRunState != "succeeded" || listedWorkflow.NextRunAt == nil || !listedWorkflow.NextRunAt.Equal(nextRunAt) {
+		t.Fatalf("workflow list summary did not reflect the latest published version: %#v", listedWorkflow)
+	}
 
 	scriptDraftV2, err := st.CreateScriptDraft(ctx, script.ID)
 	if err != nil {

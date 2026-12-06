@@ -138,6 +138,7 @@
         startHealthPolling();
         await loadWorkspaces();
         await refreshRuntimeImages();
+        await refreshResourceStatus();
         await loadCurrentRoute();
       } catch (value) {
         if (value instanceof ApiError && value.status === 401) {
@@ -224,8 +225,6 @@
     workspaceRevision += 1;
     runs = [];
     selectedRun = null;
-    resourceStatus = null;
-    resourceStatusError = '';
     await loadCurrentRoute();
   }
 
@@ -265,8 +264,6 @@
     workspaceRevision += 1;
     runs = [];
     selectedRun = null;
-    resourceStatus = null;
-    resourceStatusError = '';
     path = '/runs';
     history.replaceState({}, '', '/runs');
     await loadCurrentRoute();
@@ -285,7 +282,6 @@
       const page = await api.listRuns();
       runs = page.items;
       nextRunCursor = page.nextCursor;
-      void refreshResourceStatus();
     }
     catch (error) {
       listError = errorMessage(error);
@@ -419,6 +415,7 @@
       authRevision += 1;
       startHealthPolling();
       await loadWorkspaces();
+      await refreshResourceStatus();
       authPassword = '';
       authPasswordConfirm = '';
       setupToken = '';
@@ -590,7 +587,7 @@
         <Connections {api} {canOperate} onConnect={expireSession} {authRevision} />
       {:else if activeView === 'definitions'}
         {#if !canOperate && path.endsWith('/new')}<section class="feedback error-panel" role="alert"><div><h2>Operator access required</h2><p>Your account can inspect definitions but cannot create them.</p></div></section>
-        {:else}<Definitions {api} {path} {navigate} onConnect={expireSession} {authRevision} {canOperate} />{/if}
+        {:else}<Definitions {api} {path} {navigate} onConnect={expireSession} {authRevision} {canOperate} executionEnabled={resourceStatus?.execution_enabled ?? null} />{/if}
       {:else if activeView === 'schedules'}
         {#if !canOperate && path.endsWith('/new')}<section class="feedback error-panel" role="alert"><div><h2>Operator access required</h2><p>Your account can inspect schedules but cannot create them.</p></div></section>
         {:else}<Schedules {api} {path} {navigate} onConnect={expireSession} {authRevision} {canOperate} />{/if}
@@ -644,6 +641,7 @@
         <section class="feedback error-panel" role="alert"><div><h2>Operator access required</h2><p>Your account can inspect runs but cannot submit executions.</p></div></section>
       {:else if activeView === 'new'}
         <div class="page-heading"><div><p class="eyebrow">Manual trigger</p><h1>New execution</h1><p class="page-description">Run a script in an isolated container. Resource limits are set by the runner.</p></div><a class="button quiet back-link" href="/runs" onclick={(event) => follow(event, '/runs')}>Back to runs</a></div>
+        {#if resourceStatus?.execution_enabled === false}<p class="execution-disabled-note" role="status">Execution is disabled. You can still submit this run; it will remain queued until execution is enabled.</p>{/if}
         <form class="execution-form" onsubmit={createRun}>
           <div class="form-main">
             <section class="form-section source-section">
@@ -727,6 +725,7 @@
 {/if}
 
 <style>
+  .execution-disabled-note { margin: -10px 0 16px; border-left: 2px solid var(--warning); background: color-mix(in srgb, var(--warning) 7%, var(--surface)); padding: 10px 12px; color: var(--ink); font-size: 12px; line-height: 1.45; }
   .unlimited-timeout { display: flex; align-items: center; gap: 8px; min-height: 36px; margin-bottom: 8px; font-size: 12px; cursor: pointer; }
   .unlimited-timeout input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
   :global(.workspace-switcher) { width: min(250px, 28vw); min-width: 120px; }

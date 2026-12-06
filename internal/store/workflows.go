@@ -60,12 +60,18 @@ type WorkflowVersion struct {
 }
 
 type Workflow struct {
-	ID          uuid.UUID         `json:"id"`
-	Name        string            `json:"name"`
-	Description string            `json:"description"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
-	Versions    []WorkflowVersion `json:"versions,omitempty"`
+	ID               uuid.UUID         `json:"id"`
+	Name             string            `json:"name"`
+	Description      string            `json:"description"`
+	CreatedAt        time.Time         `json:"created_at"`
+	UpdatedAt        time.Time         `json:"updated_at"`
+	Version          *int              `json:"version,omitempty"`
+	PublishedVersion *int              `json:"published_version,omitempty"`
+	TaskCount        int               `json:"task_count"`
+	LastRunAt        *time.Time        `json:"last_run_at,omitempty"`
+	LastRunState     *string           `json:"last_run_state,omitempty"`
+	NextRunAt        *time.Time        `json:"next_run_at,omitempty"`
+	Versions         []WorkflowVersion `json:"versions,omitempty"`
 }
 
 type WorkflowInput struct {
@@ -494,10 +500,32 @@ func (s *Store) ListWorkflows(ctx context.Context, limit int) ([]Workflow, error
 	if limit < 1 || limit > 100 {
 		limit = 50
 	}
-	query, args := `SELECT id,name,description,created_at,updated_at FROM workflow_definitions ORDER BY updated_at DESC,id LIMIT $1`, []any{limit}
+	whereClause, limitArgument, args := "", "$1", []any{limit}
 	if workspace, scoped := workspaceID(ctx); scoped {
-		query, args = `SELECT id,name,description,created_at,updated_at FROM workflow_definitions WHERE workspace_id=$1 ORDER BY updated_at DESC,id LIMIT $2`, []any{workspace, limit}
+		whereClause, limitArgument, args = "WHERE d.workspace_id=$1", "$2", []any{workspace, limit}
 	}
+	query := `SELECT d.id,d.name,d.description,d.created_at,d.updated_at,
+	    latest.version,published.version,
+	    CASE WHEN jsonb_typeof(latest.definition->'tasks')='array' THEN jsonb_array_length(latest.definition->'tasks') ELSE 0 END,
+        last_run.created_at,last_run.state,next_schedule.next_run_at
+    FROM workflow_definitions d
+    LEFT JOIN LATERAL (
+        SELECT version,definition FROM workflow_versions WHERE workflow_id=d.id ORDER BY version DESC LIMIT 1
+    ) latest ON true
+    LEFT JOIN LATERAL (
+        SELECT version FROM workflow_versions WHERE workflow_id=d.id AND published_at IS NOT NULL ORDER BY version DESC LIMIT 1
+    ) published ON true
+    LEFT JOIN LATERAL (
+        SELECT r.created_at,r.state FROM workflow_runs r
+        JOIN workflow_versions v ON v.id=r.workflow_version_id
+        WHERE v.workflow_id=d.id ORDER BY r.created_at DESC,r.id DESC LIMIT 1
+    ) last_run ON true
+    LEFT JOIN LATERAL (
+        SELECT min(s.next_run_at) AS next_run_at FROM schedules s
+        JOIN workflow_versions v ON v.id=s.workflow_version_id
+        WHERE v.workflow_id=d.id AND s.enabled AND s.next_run_at IS NOT NULL
+    ) next_schedule ON true
+	    ` + whereClause + ` ORDER BY d.updated_at DESC,d.id LIMIT ` + limitArgument
 	rows, err := s.Pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -506,7 +534,7 @@ func (s *Store) ListWorkflows(ctx context.Context, limit int) ([]Workflow, error
 	out := make([]Workflow, 0)
 	for rows.Next() {
 		var v Workflow
-		if err := rows.Scan(&v.ID, &v.Name, &v.Description, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.Name, &v.Description, &v.CreatedAt, &v.UpdatedAt, &v.Version, &v.PublishedVersion, &v.TaskCount, &v.LastRunAt, &v.LastRunState, &v.NextRunAt); err != nil {
 			return nil, err
 		}
 		out = append(out, v)

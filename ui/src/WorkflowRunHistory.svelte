@@ -124,7 +124,7 @@
     <div class="list-meta"><span>{items.length} {items.length === 1 ? 'workflow run' : 'workflow runs'}{nextCursor ? ' shown' : ''}</span><span>Newest first</span></div>
     <div class="run-table-wrap workflow-history-table-wrap">
       <table class="run-table workflow-history-table">
-        <thead><tr><th scope="col">Workflow</th><th scope="col">State</th><th scope="col">Scheduled</th><th scope="col">Started</th><th scope="col">Duration</th><th scope="col"><span class="visually-hidden">Open</span></th></tr></thead>
+        <thead><tr><th scope="col">Workflow</th><th scope="col">State</th><th scope="col">Scheduled</th><th scope="col">Started</th><th scope="col">Duration</th></tr></thead>
         <tbody>{#each items as item (item.id)}
           <tr>
             <td data-label="Workflow">
@@ -138,7 +138,6 @@
             <td data-label="Scheduled">{timeLabel(item.scheduled_at)}</td>
             <td data-label="Started">{timeLabel(item.started_at)}</td>
             <td data-label="Duration">{elapsed(item.started_at ?? undefined, runEnd(item))}</td>
-            <td class="row-action"><a href={'/workflow-runs/' + encodeURIComponent(item.id)} aria-label={'Open workflow run ' + item.id} onclick={(event) => { event.preventDefault(); navigate('/workflow-runs/' + encodeURIComponent(item.id)); }}>Inspect</a></td>
           </tr>
         {/each}</tbody>
       </table>

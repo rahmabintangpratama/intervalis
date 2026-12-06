@@ -17,6 +17,7 @@
   export let onConnect: () => void;
   export let authRevision = 0;
   export let canOperate = true;
+  export let executionEnabled: boolean | null = null;
 
   type VersionOption = { id: string; label: string; runtime: string; image: string };
   type DAGNode = { task: WorkflowTask; level: number; row: number; x: number; y: number };
@@ -30,6 +31,10 @@
   let issues: ValidationIssue[] = [];
   let scripts: ScriptRecord[] = [];
   let workflows: WorkflowRecord[] = [];
+  let workflowSearch = '';
+  let workflowStatus = 'all';
+  let workflowSort = 'updated';
+  let workflowTab: 'overview' | 'graph' | 'versions' = 'overview';
   let scriptDetail: ScriptRecord | null = null;
   let workflowDetail: WorkflowRecord | null = null;
   let workflowRun: WorkflowRunRecord | null = null;
@@ -94,6 +99,20 @@
   $: if (scriptDirty) success = '';
   $: if (workflowDirty) { success = ''; validationIssues = []; issues = []; }
   $: workflowHasMappedInputs = !!activeWorkflowVersion?.definition.tasks.some((task) => Object.keys(task.inputs ?? {}).length > 0);
+  $: visibleWorkflows = workflows.filter((record) => {
+    const query = workflowSearch.trim().toLocaleLowerCase();
+    if (query && !`${record.name} ${record.description} ${record.id}`.toLocaleLowerCase().includes(query)) return false;
+    if (workflowStatus === 'published' && record.published_version == null) return false;
+    if (workflowStatus === 'draft' && !(record.version && (!record.published_version || record.version > record.published_version))) return false;
+    if (workflowStatus === 'scheduled' && !record.next_run_at) return false;
+    return true;
+  }).sort((left, right) => {
+    if (workflowSort === 'name') return left.name.localeCompare(right.name) || left.id.localeCompare(right.id);
+    const leftTime = workflowSort === 'last_run' ? left.last_run_at : workflowSort === 'next_run' ? left.next_run_at : left.updated_at;
+    const rightTime = workflowSort === 'last_run' ? right.last_run_at : workflowSort === 'next_run' ? right.next_run_at : right.updated_at;
+    if (!leftTime || !rightTime) return leftTime ? -1 : rightTime ? 1 : left.name.localeCompare(right.name);
+    return workflowSort === 'next_run' ? leftTime.localeCompare(rightTime) : rightTime.localeCompare(leftTime);
+  });
   $: dagLayout = buildDAGLayout(tasks);
   $: title = resource === 'scripts' ? (mode === 'list' ? 'Scripts' : mode === 'new' ? 'New script' : scriptDetail?.name ?? 'Script') : resource === 'workflow-runs' ? 'Workflow run' : (mode === 'list' ? 'Workflows' : mode === 'new' ? 'New workflow' : workflowDetail?.name ?? 'Workflow');
 
@@ -706,7 +725,9 @@
     }
     requestConfirmation({
       title: 'Start workflow run?',
-      description: 'This queues a run of the selected published workflow version.',
+      description: executionEnabled === false
+        ? 'Execution is disabled. If you start this run now, it will remain queued until execution is enabled.'
+        : 'This queues a run of the selected published workflow version.',
       resource: (workflowDetail?.name ?? 'Workflow') + ' · v' + activeWorkflowVersion.version,
       consequence: 'The run uses the JSON inputs shown here. External side effects are not automatically reversible.',
       confirmLabel: 'Start run'
@@ -908,7 +929,7 @@
 
 <section class="definition-center">
   <div class="page-heading">
-    <div><p class="eyebrow">{resource === 'scripts' ? 'Versioned source' : 'Declarative orchestration'}</p><h1>{title}</h1><p class="page-description">{resource === 'scripts' ? 'Manage source definitions and immutable published versions.' : 'Build a directed task graph from published script versions.'}</p></div>
+    <div><p class="eyebrow">{resource === 'scripts' ? 'Versioned source' : 'Declarative orchestration'}</p><h1>{title}</h1>{#if mode !== 'detail'}<p class="page-description">{resource === 'scripts' ? 'Manage source definitions and immutable published versions.' : 'Build a directed task graph from published script versions.'}</p>{/if}</div>
     {#if mode === 'list' && canOperate}
       <button class="button primary" onclick={() => navigate('/' + resource + '/new')}>Create {resource === 'scripts' ? 'script' : 'workflow'}</button>
     {/if}
@@ -974,7 +995,7 @@
     {:else if scripts.length === 0}
       <div class="definition-empty"><h2>No scripts</h2><p>{canOperate ? 'Create a draft with its runtime and source. A published version can then be selected by a workflow.' : 'No script definitions are available in this instance.'}</p></div>
     {:else}
-      <div class="definition-table-wrap"><table class="definition-table"><thead><tr><th>Name</th><th>Description</th><th>Updated</th><th></th></tr></thead><tbody>{#each scripts as record (record.id)}<tr><td><a href={'/scripts/' + record.id} onclick={(event) => { event.preventDefault(); navigate('/scripts/' + record.id); }}>{record.name}</a><span class="record-id mono">{record.id}</span></td><td>{record.description || 'No description'}</td><td>{timeLabel(record.updated_at)}</td><td><button class="button quiet compact" onclick={() => navigate('/scripts/' + record.id)}>Open</button></td></tr>{/each}</tbody></table></div>
+      <div class="definition-table-wrap"><table class="definition-table"><thead><tr><th>Name</th><th>Description</th><th>Updated</th></tr></thead><tbody>{#each scripts as record (record.id)}<tr><td data-label="Name"><a href={'/scripts/' + record.id} onclick={(event) => { event.preventDefault(); navigate('/scripts/' + record.id); }}>{record.name}</a><span class="record-id mono">{record.id}</span></td><td data-label="Description">{record.description || 'No description'}</td><td data-label="Updated">{timeLabel(record.updated_at)}</td></tr>{/each}</tbody></table></div>
     {/if}
   {:else if resource === 'scripts' && mode === 'new'}
     <form class="definition-form" onsubmit={createScript}>
@@ -1022,7 +1043,13 @@
     {:else if workflows.length === 0}
       <div class="definition-empty"><h2>No workflows</h2><p>{canOperate ? 'Create a workflow, add tasks that use published script versions, then check and publish its graph.' : 'No workflow definitions are available in this instance.'}</p></div>
     {:else}
-      <div class="definition-table-wrap"><table class="definition-table"><thead><tr><th>Name</th><th>Description</th><th>Updated</th><th></th></tr></thead><tbody>{#each workflows as record (record.id)}<tr><td><a href={'/workflows/' + record.id} onclick={(event) => { event.preventDefault(); navigate('/workflows/' + record.id); }}>{record.name}</a><span class="record-id mono">{record.id}</span></td><td>{record.description || 'No description'}</td><td>{timeLabel(record.updated_at)}</td><td><button class="button quiet compact" onclick={() => navigate('/workflows/' + record.id)}>Open</button></td></tr>{/each}</tbody></table></div>
+      <div class="workflow-list-controls">
+        <label class="workflow-search"><span class="visually-hidden">Search workflows</span><input class="text-input" type="search" placeholder="Search workflows" bind:value={workflowSearch} /></label>
+        <label><span class="visually-hidden">Filter workflows by status</span><div class="select-control-wrap"><select class="text-input select-control" bind:value={workflowStatus}><option value="all">All statuses</option><option value="published">Published</option><option value="draft">Draft</option><option value="scheduled">Scheduled</option></select><Icon className="select-indicator" name="chevron-down" size="sm" /></div></label>
+        <label><span class="visually-hidden">Sort workflows</span><div class="select-control-wrap"><select class="text-input select-control" bind:value={workflowSort}><option value="updated">Sort: updated</option><option value="name">Sort: name</option><option value="last_run">Sort: last execution</option><option value="next_run">Sort: next execution</option></select><Icon className="select-indicator" name="chevron-down" size="sm" /></div></label>
+      </div>
+      {#if visibleWorkflows.length === 0}<div class="definition-empty workflow-no-matches"><h2>No matching workflows</h2><p>Change the search or status filter and try again.</p><button class="button quiet compact" onclick={() => { workflowSearch = ''; workflowStatus = 'all'; }}>Clear filters</button></div>
+      {:else}<div class="definition-table-wrap"><table class="definition-table workflow-table"><thead><tr><th scope="col">Name</th><th scope="col">Version</th><th scope="col">Status</th><th scope="col">Tasks</th><th scope="col">Last execution</th><th scope="col">Next scheduled</th></tr></thead><tbody>{#each visibleWorkflows as record (record.id)}<tr><td data-label="Name"><a href={'/workflows/' + record.id} onclick={(event) => { event.preventDefault(); navigate('/workflows/' + record.id); }}>{record.name}</a>{#if record.description}<span class="workflow-description">{record.description}</span>{/if}<span class="record-id mono">{record.id}</span></td><td data-label="Version">{record.published_version ? `v${record.published_version}` : '—'}{#if record.version && record.version !== record.published_version}<span class="workflow-draft-version">Draft v{record.version}</span>{/if}</td><td data-label="Status"><span class="workflow-status" class:draft={record.version && (!record.published_version || record.version > record.published_version)}>{record.version && (!record.published_version || record.version > record.published_version) ? 'Draft' : 'Published'}</span></td><td data-label="Tasks">{record.task_count ?? 0}</td><td data-label="Last execution">{record.last_run_at ? timeLabel(record.last_run_at) : '—'}{#if record.last_run_state}<span class="workflow-run-state">{record.last_run_state.replaceAll('_', ' ')}</span>{/if}</td><td data-label="Next scheduled">{record.next_run_at ? timeLabel(record.next_run_at) : '—'}</td></tr>{/each}</tbody></table></div>{/if}
     {/if}
   {:else if resource === 'workflows' && mode === 'new'}
     <form class="definition-form narrow-form" onsubmit={createWorkflow}>
@@ -1033,18 +1060,34 @@
       <div class="definition-actions"><button type="button" class="button quiet" onclick={() => navigate('/workflows')}>Cancel</button><button type="submit" class="button primary" disabled={saving}>{saving ? 'Creating…' : 'Create workflow draft'}</button></div>
     </form>
   {:else if resource === 'workflows' && mode === 'detail' && workflowDetail}
-    <div class="definition-detail-heading"><div><p class="record-id mono">{workflowDetail.id}</p><p class="detail-subtitle">{workflowDetail.description || 'No description'}</p></div><div class="definition-actions">
+    <div class="definition-detail-heading workflow-detail-toolbar"><div class="workflow-title-block"><p class="record-id mono">{workflowDetail.id}</p><p class="detail-subtitle">{workflowDetail.description || 'No description'}</p></div><div class="definition-actions">
       {#if canOperate && !workflowDraft && activeWorkflowVersion?.published_at}<button class="button quiet" onclick={() => createWorkflowDraftFrom(activeWorkflowVersion!)} disabled={saving}>Create draft from v{activeWorkflowVersion.version}</button>{/if}
       {#if canOperate && workflowReadOnly && activeWorkflowVersion?.published_at}
-        <div class="field run-input-field"><label for="workflow-run-input">Workflow inputs (JSON object)</label><textarea id="workflow-run-input" class="code-editor json-editor" bind:value={workflowRunInputText} spellcheck="false" disabled={saving}></textarea></div>
         <button class="button primary" onclick={triggerWorkflowRun} disabled={saving}>{saving ? 'Starting…' : 'Start run'}</button>
       {/if}
       {#if canOperate && workflowDraft && !workflowReadOnly}<button class="button quiet" onclick={checkWorkflow} disabled={saving}>Check structure</button><button class="button quiet" onclick={saveWorkflow} disabled={saving || !workflowDirty}>{saving ? 'Saving…' : 'Save draft'}</button><button class="button primary" onclick={publishWorkflow} disabled={saving}>{saving ? 'Publishing…' : 'Publish version'}</button>{/if}
     </div></div>
-    <div class="version-bar"><label for="workflow-version">Version history</label><div class="select-control-wrap version-select"><select id="workflow-version" class="text-input select-control" bind:value={selectedWorkflowVersionId} onchange={(event) => chooseWorkflowVersion(event.currentTarget.value)}>{#each workflowDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if workflowReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
-    {#if canOperate && workflowDraft && workflowReadOnly}<p class="version-note">A draft already exists. Publish or finish that draft before creating another one from version history.</p>{/if}
+    <div class="workflow-detail-tabs" role="group" aria-label="Workflow sections">
+      <button type="button" aria-pressed={workflowTab === 'overview'} class:active={workflowTab === 'overview'} onclick={() => workflowTab = 'overview'}>Overview</button>
+      <button type="button" aria-pressed={workflowTab === 'graph'} class:active={workflowTab === 'graph'} onclick={() => workflowTab = 'graph'}>Graph &amp; tasks</button>
+      <button type="button" aria-pressed={workflowTab === 'versions'} class:active={workflowTab === 'versions'} onclick={() => workflowTab = 'versions'}>Versions</button>
+    </div>
+    {#if workflowTab === 'overview' && activeWorkflowVersion}
+      <section class="workflow-overview" aria-label="Workflow overview">
+        <dl class="workflow-overview-facts"><div><dt>Selected version</dt><dd>v{activeWorkflowVersion.version} · {workflowReadOnly ? 'Published' : 'Draft'}</dd></div><div><dt>Tasks</dt><dd>{taskCountLabel(activeWorkflowVersion.definition.tasks.length)}</dd></div><div><dt>Publication</dt><dd>{activeWorkflowVersion.published_at ? timeLabel(activeWorkflowVersion.published_at) : 'Not published'}</dd></div></dl>
+        {#if canOperate && workflowReadOnly}<div class="field workflow-run-input"><label for="workflow-run-input">Workflow inputs (JSON object)</label><textarea id="workflow-run-input" class="code-editor json-editor" bind:value={workflowRunInputText} spellcheck="false" disabled={saving}></textarea></div>{/if}
+      </section>
+    {/if}
+    {#if workflowTab === 'versions'}
+      <section class="workflow-versions-panel" aria-label="Workflow versions">
+        <div class="version-bar"><label for="workflow-version">Version history</label><div class="select-control-wrap version-select"><select id="workflow-version" class="text-input select-control" bind:value={selectedWorkflowVersionId} onchange={(event) => chooseWorkflowVersion(event.currentTarget.value)}>{#each workflowDetail.versions ?? [] as version (version.id)}<option value={version.id}>v{version.version} · {version.published_at ? 'Published ' + timeLabel(version.published_at) : 'Draft'}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{#if workflowReadOnly}<span class="read-only-tag">Immutable</span>{:else}<span class="draft-tag">Draft</span>{/if}</div>
+        {#if canOperate && workflowDraft && workflowReadOnly}<p class="version-note">A draft already exists. Publish or finish that draft before creating another one from version history.</p>{/if}
+        <ol class="workflow-version-list">{#each workflowDetail.versions ?? [] as version (version.id)}<li><span class="version-number">v{version.version}</span><span>{version.published_at ? 'Published' : 'Draft'}</span><time>{timeLabel(version.published_at ?? version.created_at)}</time><span>{taskCountLabel(version.definition.tasks.length)}</span></li>{/each}</ol>
+      </section>
+    {/if}
     {#if activeWorkflowVersion}
-      <section class="definition-panel graph-panel"><div class="definition-panel-heading"><div><h2>{workflowReadOnly ? 'Published graph' : 'Workflow graph'}</h2><p>Each dependency connects a prerequisite task to the task that waits for it.</p></div>{#if canOperate && !workflowReadOnly}<button class="button quiet compact" onclick={addTask} disabled={tasks.length >= 100}>Add task</button>{/if}</div>
+    {#if workflowTab === 'graph'}
+      <section class="definition-panel graph-panel" aria-label="Workflow graph and tasks"><div class="definition-panel-heading"><div><h2>{workflowReadOnly ? 'Published graph' : 'Workflow graph'}</h2><p>Each dependency connects a prerequisite task to the task that waits for it.</p></div>{#if canOperate && !workflowReadOnly}<button class="button quiet compact" onclick={addTask} disabled={tasks.length >= 100}>Add task</button>{/if}</div>
         {#if tasks.length === 0}<div class="graph-empty">No tasks in this version.{#if canOperate && !workflowReadOnly}<span> Add a task to begin.</span>{/if}</div>{:else}
           <div class="dag-preview-shell"><div class="dag-preview-heading"><div><strong>Dependency map</strong><p>{#if canOperate && !workflowReadOnly}Select a prerequisite node, then a dependent node to toggle an edge. The dependency checkboxes below provide the structured editing alternative.{:else}Read-only view of task dependencies. The structured task list below contains the accessible details.{/if}</p></div><span class="dag-status" class:invalid={!dagLayout.valid}>{dagLayout.valid ? `${tasks.length} tasks · ${dagLayout.edges.length} dependencies` : 'Resolve missing or cyclic dependencies'}</span></div>
             {#if canOperate && !workflowReadOnly && dagSource}<p class="dag-selection" role="status">Choose the task that depends on <strong>{tasks.find((task) => task.id === dagSource)?.name ?? dagSource}</strong>. Select the same node again to clear.</p>{/if}
@@ -1093,10 +1136,11 @@
           {/each}</ol>
         {/if}
       </section>
-      {#if validationIssues.length}<section class="validation-panel" role="alert"><h2>Structure needs changes</h2><ul>{#each validationIssues as issue}<li><strong>{issue.task_id ? issue.task_id + ' · ' : ''}{issue.field}:</strong> {issue.message}</li>{/each}</ul></section>{/if}
-      {#if issues.length}<section class="validation-panel server-issues" role="alert"><h2>Core rejected publication</h2><ul>{#each issues as issue}<li><strong>{issue.task_id ? issue.task_id + ' · ' : ''}{issue.field}:</strong> {issue.message}</li>{/each}</ul></section>{/if}
-      {#if canOperate && !workflowReadOnly}<div class="workflow-footnote">Save the draft before leaving. Publish revalidates every referenced version on Core.</div>{/if}
     {/if}
+    {/if}
+    {#if validationIssues.length}<section class="validation-panel" role="alert"><h2>Structure needs changes</h2><ul>{#each validationIssues as issue}<li><strong>{issue.task_id ? issue.task_id + ' · ' : ''}{issue.field}:</strong> {issue.message}</li>{/each}</ul></section>{/if}
+    {#if issues.length}<section class="validation-panel server-issues" role="alert"><h2>Core rejected publication</h2><ul>{#each issues as issue}<li><strong>{issue.task_id ? issue.task_id + ' · ' : ''}{issue.field}:</strong> {issue.message}</li>{/each}</ul></section>{/if}
+    {#if canOperate && workflowDraft && !workflowReadOnly && workflowTab === 'graph'}<div class="workflow-footnote">Save the draft before leaving. Publish revalidates every referenced version on Core.</div>{/if}
   {:else}
     <div class="definition-empty"><h2>{error ? 'Definition could not be loaded' : resource === 'workflow-runs' ? 'Workflow run was not found' : 'Definition was not found'}</h2><p>{error ? 'Retry the request or return to the resource list.' : 'It may have been removed or the API returned an incomplete response.'}</p><div class="definition-actions"><button class="button quiet" onclick={() => navigate(resource === 'scripts' ? '/scripts' : '/workflows')}>Return to {resource === 'scripts' ? 'scripts' : 'workflows'}</button>{#if error}<button class="button primary" onclick={loadRoute}>Try again</button>{/if}</div></div>
   {/if}
@@ -1147,6 +1191,37 @@
   .definition-table td:first-child { min-width: 220px; color: var(--ink); }
   .definition-table td:first-child a { display: block; width: fit-content; color: var(--accent); font-weight: 600; text-decoration: none; }
   .definition-table td:first-child a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .workflow-list-controls { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(150px, 190px) minmax(170px, 210px); gap: 9px; margin-bottom: 12px; }
+  .workflow-list-controls > label, .workflow-list-controls .select-control-wrap { min-width: 0; }
+  .workflow-list-controls .text-input { min-height: 36px; }
+  .workflow-table { min-width: 900px; }
+  .workflow-table td { height: auto; min-height: 54px; }
+  .workflow-table td:last-child { text-align: left; }
+  .workflow-description, .workflow-draft-version, .workflow-run-state { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; line-height: 1.35; }
+  .workflow-status { color: var(--success); font-size: 11px; }
+  .workflow-status.draft { color: var(--warning); }
+  .workflow-no-matches { margin-top: 8px; }
+  .workflow-detail-toolbar { align-items: center; margin-bottom: 10px; }
+  .workflow-title-block { min-width: 0; }
+  .workflow-detail-toolbar .definition-actions { gap: 6px; }
+  .workflow-detail-toolbar .definition-actions .button { min-height: 34px; padding: 0 10px; font-size: 11px; }
+  .workflow-detail-tabs { display: flex; min-width: 0; gap: 18px; overflow-x: auto; margin: 0 0 14px; border-bottom: 1px solid var(--line); }
+  .workflow-detail-tabs button { position: relative; flex: 0 0 auto; min-height: 36px; border: 0; background: transparent; padding: 0 2px; color: var(--muted); font: 500 11px/1.3 var(--ui); cursor: pointer; }
+  .workflow-detail-tabs button.active { color: var(--ink); }
+  .workflow-detail-tabs button.active::after { position: absolute; right: 0; bottom: -1px; left: 0; height: 2px; background: var(--accent); content: ''; }
+  .workflow-detail-tabs button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .workflow-overview, .workflow-versions-panel { min-width: 0; }
+  .workflow-overview-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 0 0 16px; border-bottom: 1px solid var(--line); padding: 0 0 14px; }
+  .workflow-overview-facts div { display: grid; min-width: 0; gap: 4px; }
+  .workflow-overview-facts dt { color: var(--muted); font-size: 10px; }
+  .workflow-overview-facts dd { margin: 0; color: var(--ink); font-size: 12px; overflow-wrap: anywhere; }
+  .workflow-run-input { max-width: 600px; }
+  .workflow-run-input .json-editor { min-height: 84px; }
+  .workflow-versions-panel .version-bar { max-width: 660px; }
+  .workflow-version-list { display: grid; gap: 0; max-width: 760px; margin: 10px 0 0; padding: 0; list-style: none; }
+  .workflow-version-list li { display: grid; grid-template-columns: 52px minmax(75px, .7fr) minmax(140px, 1fr) minmax(65px, auto); gap: 10px; align-items: center; border-top: 1px solid var(--line); padding: 10px 2px; color: var(--muted); font-size: 11px; }
+  .workflow-version-list time { overflow-wrap: anywhere; }
+  .version-number { color: var(--ink); font-weight: 600; }
   .record-id { display: block; margin-top: 4px; overflow-wrap: anywhere; color: var(--muted); font-size: 10px; }
   .definition-table td:last-child, .definition-table th:last-child { text-align: right; }
   .definition-form { display: grid; gap: 14px; max-width: 1200px; }
@@ -1293,6 +1368,9 @@
     .definition-detail-heading .definition-actions { width: 100%; justify-content: flex-start; }
     .version-bar { align-items: flex-start; flex-direction: column; }
     .version-select { width: 100%; }
+    .workflow-detail-toolbar { align-items: flex-start; }
+    .workflow-detail-toolbar .definition-actions { justify-content: flex-start; }
+    .workflow-overview-facts { gap: 10px; }
     .run-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .schedule-run-meta { grid-template-columns: minmax(0, 1fr); }
   }
@@ -1307,12 +1385,34 @@
     .definition-table td { display: flex; min-height: 34px; align-items: center; justify-content: space-between; gap: 12px; border: 0; padding: 5px 0; text-align: right; overflow-wrap: anywhere; }
     .definition-table td:first-child { display: block; border-bottom: 1px solid var(--line); text-align: left; }
     .definition-table td:first-child a { width: auto; }
+    .workflow-list-controls { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .workflow-list-controls .workflow-search { grid-column: 1 / -1; }
+    .workflow-table { min-width: 0; }
+    .workflow-table, .workflow-table tbody, .workflow-table tr, .workflow-table td { display: block; width: 100%; }
+    .workflow-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); clip-path: inset(50%); white-space: nowrap; }
+    .workflow-table tbody { display: grid; gap: 8px; }
+    .workflow-table tr { border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--surface); padding: 8px 11px; }
+    .workflow-table td { display: flex; min-height: 30px; align-items: baseline; justify-content: space-between; gap: 12px; border: 0; padding: 4px 0; text-align: right; overflow-wrap: anywhere; }
+    .workflow-table td::before { flex: 0 0 auto; color: var(--muted); font-size: 10px; content: attr(data-label); }
+    .workflow-table td:first-child { display: block; border-bottom: 1px solid var(--line); text-align: left; }
+    .workflow-table td:first-child::before { display: none; }
+    .workflow-table td:first-child a { width: fit-content; }
+    .workflow-table td:last-child { text-align: right; }
+    .workflow-description { text-align: left; }
+    .workflow-detail-toolbar .definition-actions { width: 100%; }
+    .workflow-detail-toolbar .definition-actions .button { flex: 0 1 auto; }
+    .workflow-overview-facts { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+    .workflow-overview-facts div { grid-template-columns: minmax(105px, .7fr) minmax(0, 1fr); align-items: baseline; }
+    .workflow-version-list li { grid-template-columns: 46px minmax(55px, .6fr) minmax(0, 1fr); gap: 7px; }
+    .workflow-version-list li span:last-child { grid-column: 3; }
     .definition-table td::before { color: var(--muted); font-size: 10px; content: attr(data-label); }
     .definition-table td:nth-child(2)::before { content: 'Description'; }
     .definition-table td:nth-child(3)::before { content: 'Updated'; }
     .definition-table td:first-child::before { content: none; }
     .definition-table td:last-child { justify-content: flex-end; }
     .definition-table td:last-child::before { content: none; }
+    .definition-table.workflow-table td::before { content: attr(data-label); }
+    .definition-table.workflow-table td:last-child::before { display: block; content: attr(data-label); }
     .definition-panel { padding: 13px; }
     .form-grid { grid-template-columns: minmax(0, 1fr); gap: 13px; }
     .field.full { grid-column: 1; }
