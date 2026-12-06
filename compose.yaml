@@ -21,8 +21,9 @@ services:
       CORE_TLS_KEY_FILE: ${CORE_TLS_KEY_FILE:-}
       UI_DIR: /app/ui
       INTERVALIS_ARTIFACT_DIR: ${INTERVALIS_ARTIFACT_DIR:-/var/lib/intervalis/artifacts}
+    # Publish the configurable host port while keeping Core's private port fixed.
     ports:
-      - "${INTERVALIS_BIND:-127.0.0.1}:8080:8080"
+      - "${INTERVALIS_BIND:-127.0.0.1}:${INTERVALIS_HTTP_PORT:-8081}:8080"
     volumes:
       - intervalis_artifacts:/var/lib/intervalis/artifacts
     deploy:

@@ -45,6 +45,14 @@ Tasks can write artifacts under `INTERVALIS_ARTIFACT_DIR`. Runner accepts regula
 
 Copy `.env.example` to `.env`, replace all example values with unique random secrets, and keep the file private. The example enables the standalone PostgreSQL profile. The initialization script creates a separate `intervalis` database and non-superuser login; only Core receives the application database URL.
 
+| Service | Container port | Host-published port | Use |
+| --- | --- | --- | --- |
+| Core | TCP `8080` | TCP `8081` by default (`INTERVALIS_HTTP_PORT`) | Browser and public API; `INTERVALIS_BIND` defaults to loopback. |
+| PostgreSQL | TCP `5432` | None | Private Compose network only; Core uses `postgres:5432`. |
+| Runner | None | None | Outbound to `core:8080`; no inbound listener. |
+
+For an external PostgreSQL deployment, Core connects to the host/database in `DATABASE_URL`; Compose still does not publish a database port. To run alongside another web service, choose an unused Core host port, for example `INTERVALIS_HTTP_PORT=18081` in `.env`. The host port never changes Core's container port or Runner's `CORE_URL`.
+
 ```sh
 cp .env.example .env
 # Edit .env and replace every placeholder with a unique random value.
@@ -53,7 +61,7 @@ docker compose ps
 docker compose logs -f core runner
 ```
 
-Open `http://127.0.0.1:8080` and create the first administrator with the one-time `INTERVALIS_SETUP_TOKEN`, email, and password. After setup, remove `INTERVALIS_SETUP_TOKEN` from `.env` and sign in with the administrator account. The browser receives a session cookie; public API calls use the session and CSRF protection, while Runner authentication remains separate. `INTERVALIS_COOKIE_SECURE=true` is the safe default for HTTPS deployments. Set it to `false` only for local loopback HTTP development. Submit a Python or Node.js script using an image that exactly matches `INTERVALIS_ALLOWED_IMAGES`.
+Open `http://127.0.0.1:8081` with the example configuration and create the first administrator with the one-time `INTERVALIS_SETUP_TOKEN`, email, and password. If `.env` sets a different `INTERVALIS_HTTP_PORT`, use that port instead. After setup, remove `INTERVALIS_SETUP_TOKEN` from `.env` and sign in with the administrator account. The browser receives a session cookie; public API calls use the session and CSRF protection, while Runner authentication remains separate. `INTERVALIS_COOKIE_SECURE=true` is the safe default for HTTPS deployments. Set it to `false` only for local loopback HTTP development. Submit a Python or Node.js script using an image that exactly matches `INTERVALIS_ALLOWED_IMAGES`.
 
 To enable workspace secret storage, set Core's `INTERVALIS_SECRET_KEY` to the base64 output of `openssl rand -base64 32`. Keep it in a root-owned secret file and include it in protected backups: losing the key makes stored secret values unrecoverable. Runner does not receive this key. Core labels encrypted versions with `INTERVALIS_SECRET_KEY_ID`, which defaults to `v1`.
 

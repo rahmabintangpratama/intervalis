@@ -4,6 +4,7 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Made the Compose Core host port configurable as `INTERVALIS_HTTP_PORT` (default 8081) and documented that PostgreSQL and Runner remain unpublished.
 - Clarified that restore is limited to empty database and artifact targets; populated-target replacement is intentionally unsupported.
 - Verified Core/Runner systemd boot and restart in a disposable Ubuntu 24.04 arm64 VM with PostgreSQL 16 and Docker; shared-host load acceptance remains pending.
 - Added owner/admin-authorized deletion for empty non-default workspaces only. Resource-bearing workspaces are rejected, memberships are removed, audit records remain in instance history, and the default workspace is protected; PostgreSQL foreign keys guard concurrent resource creation.
