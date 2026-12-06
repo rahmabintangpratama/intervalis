@@ -4,6 +4,8 @@ All notable changes are recorded here. The project has not made a release.
 
 ## Unreleased
 
+- Removed duplicate desktop theme/account controls and mobile drawer actions; aligned helper-text fields on shared grid tracks, paused detail polling while the tab is hidden, and moved full Runner diagnostics to Runner administration.
+- Documented configuration ownership and V1 runtime-profile boundaries; clarified that admission concurrency is per Runner and that resource-policy values are fixed limits rather than live capacity.
 - Made the Compose Core host port configurable as `INTERVALIS_HTTP_PORT` (uncommon default 17654) and documented that PostgreSQL and Runner remain unpublished.
 - Clarified that restore is limited to empty database and artifact targets; populated-target replacement is intentionally unsupported.
 - Verified Core/Runner systemd boot and restart in a disposable Ubuntu 24.04 arm64 VM with PostgreSQL 16 and Docker; shared-host load acceptance remains pending.

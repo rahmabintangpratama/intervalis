@@ -119,11 +119,11 @@
 <section class="user-panel" aria-labelledby="create-user-title">
   <div class="user-panel-heading"><div><p class="eyebrow">Account provisioning</p><h2 id="create-user-title">Add a user</h2></div></div>
   <p class="user-note">Instance roles control account administration. Workspace membership separately controls access to scripts, workflows, schedules, and runs.</p>
-  <form class="user-create-form" onsubmit={create}>
+  <form class="user-create-form aligned-form-grid" onsubmit={create}>
     <div class="field"><label for="new-user-email">Email</label><input class="text-input" id="new-user-email" type="email" bind:value={email} autocomplete="off" maxlength="320" required /></div>
     <div class="field"><label for="new-user-password">Initial password</label><VisibilityInput id="new-user-password" ariaLabel="initial password" bind:value={password} autocomplete="new-password" minlength={12} required /><small>At least 12 characters. Share it with the user through a separate secure channel.</small></div>
     <div class="field"><label for="new-user-role">Role</label><select class="text-input" id="new-user-role" bind:value={role}><option value="operator">Operator</option><option value="viewer">Viewer</option><option value="admin">Administrator</option></select></div>
-    <button class="button primary" type="submit" disabled={saving}>{saving ? 'Creating…' : 'Create account'}</button>
+    <button class="button primary form-grid-action" type="submit" disabled={saving}>{saving ? 'Creating…' : 'Create account'}</button>
   </form>
 </section>
 
@@ -178,8 +178,8 @@
   .user-panel-heading h2 { margin: 3px 0 0; font-size: 15px; line-height: 1.35; }
   .user-count { display: inline-block; margin-left: 5px; color: var(--muted); font-size: 12px; font-weight: 450; }
   .user-note { margin: 13px 0; border-left: 2px solid var(--warning); padding: 5px 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
-  .user-create-form { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(210px, 1.3fr) minmax(140px, .7fr) auto; align-items: end; gap: 12px; }
-  .user-create-form .field, .user-role, .user-reset { display: grid; min-width: 0; gap: 6px; }
+  .user-create-form { grid-template-columns: minmax(150px, 1fr) minmax(210px, 1.3fr) minmax(140px, .7fr) auto; }
+  .user-role, .user-reset { display: grid; min-width: 0; gap: 6px; }
   .user-create-form label, .user-role > span, .user-reset > span { color: var(--muted); font-size: 11px; }
   .user-create-form small { color: var(--muted); font-size: 10px; line-height: 1.4; }
   .user-feedback { display: flex; align-items: flex-start; gap: 8px; margin: 0 0 14px; border: 1px solid var(--line); border-radius: var(--control-radius); padding: 10px 12px; line-height: 1.45; overflow-wrap: anywhere; }
@@ -200,7 +200,6 @@
   .audit-row time { text-align: right; white-space: nowrap; }
   @media (max-width: 900px) {
     .user-create-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .user-create-form > button { min-height: 40px; }
     .user-row { grid-template-columns: minmax(0, 1fr) minmax(140px, .8fr); align-items: start; }
     .user-identity { grid-column: 1 / -1; }
     .user-actions { grid-column: 1 / -1; }

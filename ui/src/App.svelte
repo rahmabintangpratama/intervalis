@@ -67,6 +67,7 @@
   let timeoutSeconds = 300;
   let refreshTimer: ReturnType<typeof setInterval> | undefined;
   let healthTimer: ReturnType<typeof setInterval> | undefined;
+  let healthRequestPending = false;
 
   $: runId = path.startsWith('/runs/') && path !== '/runs/new' ? decodeURIComponent(path.slice(6)) : '';
   $: activeView = path.startsWith('/admin/usage') ? 'usage' : path.startsWith('/admin/retention') ? 'retention' : path.startsWith('/admin/resources') ? 'resources' : path.startsWith('/admin/users') ? 'users' : path.startsWith('/admin/runners') ? 'runners' : path.startsWith('/admin/runtime-profiles') ? 'runtime-profiles' : path === '/workspace/settings' ? 'workspace-settings' : path === '/workspace/audit' ? 'audit' : path.startsWith('/connections') ? 'connections' : path === '/workflow-runs' ? 'workflow-run-history' : path.startsWith('/schedules') ? 'schedules' : path.startsWith('/scripts') || path.startsWith('/workflows') || path.startsWith('/workflow-runs/') ? 'definitions' : runId ? 'detail' : path === '/runs/new' ? 'new' : 'runs';
@@ -78,19 +79,45 @@
     applyTheme();
     const onPopState = () => { path = window.location.pathname.replace(/\/$/, '') || '/runs'; if (authState === 'authenticated') void loadCurrentRoute(); };
     window.addEventListener('popstate', onPopState);
-    void refreshHealth();
-    healthTimer = setInterval(() => void refreshHealth(), 30000);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     void initializeAuth();
     return () => {
       window.removeEventListener('popstate', onPopState);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (refreshTimer) clearInterval(refreshTimer);
       if (healthTimer) clearInterval(healthTimer);
     };
   });
 
+  function stopHealthPolling() {
+    if (healthTimer) clearInterval(healthTimer);
+    healthTimer = undefined;
+  }
+
+  function startHealthPolling() {
+    stopHealthPolling();
+    if (authState !== 'authenticated' || document.hidden) return;
+    void refreshHealth();
+    healthTimer = setInterval(() => void refreshHealth(), 30000);
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) {
+      stopHealthPolling();
+      if (refreshTimer) clearInterval(refreshTimer);
+      refreshTimer = undefined;
+      return;
+    }
+    startHealthPolling();
+    if (authState === 'authenticated' && runId) void loadRun(runId);
+  }
+
   async function refreshHealth() {
+    if (document.hidden || authState !== 'authenticated' || healthRequestPending) return;
+    healthRequestPending = true;
     try { await api.checkHealth(); coreReachable = true; }
     catch { coreReachable = false; }
+    finally { healthRequestPending = false; }
   }
 
   async function initializeAuth() {
@@ -106,6 +133,7 @@
         identity = await api.getCurrentUser();
         authState = 'authenticated';
         authRevision += 1;
+        startHealthPolling();
         await loadWorkspaces();
         await refreshRuntimeImages();
         await loadCurrentRoute();
@@ -144,6 +172,9 @@
 
   function toggleTheme() { isDark = !isDark; applyTheme(); }
   function expireSession() {
+    stopHealthPolling();
+    if (refreshTimer) clearInterval(refreshTimer);
+    refreshTimer = undefined;
     identity = null;
     authState = 'login';
     authError = 'Your session has expired. Sign in to continue.';
@@ -305,12 +336,15 @@
   }
 
   async function loadRun(id: string) {
+    if (refreshTimer) clearInterval(refreshTimer);
+    refreshTimer = undefined;
     selectedRun = null;
     detailError = '';
     try {
       selectedRun = await api.getRun(id);
-      if (['queued', 'starting', 'running', 'cancel_requested'].includes(selectedRun.state)) {
+      if (!document.hidden && ['queued', 'starting', 'running', 'cancel_requested'].includes(selectedRun.state)) {
         refreshTimer = setInterval(async () => {
+          if (document.hidden) return;
           try {
             const updated = await api.getRun(id);
             selectedRun = updated;
@@ -381,6 +415,7 @@
       identity = await api.getCurrentUser();
       authState = 'authenticated';
       authRevision += 1;
+      startHealthPolling();
       await loadWorkspaces();
       authPassword = '';
       authPasswordConfirm = '';
@@ -398,6 +433,9 @@
   async function signOut() {
     try {
       await api.logout();
+      stopHealthPolling();
+      if (refreshTimer) clearInterval(refreshTimer);
+      refreshTimer = undefined;
       identity = null;
       authState = 'login';
       authRevision += 1;
@@ -457,7 +495,7 @@
     <p class="auth-footer">Self-hosted instance · Session expires after 12 hours</p>
   </main>
 {:else}
-<div class="app-shell">
+<div class="app-shell" class:mobile-menu-open={mobileMenuOpen}>
   <aside class="sidebar" aria-label="Main navigation">
     <a class="brand" href="/runs" onclick={(event) => follow(event, '/runs')} aria-label="Intervalis runs">
       <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Intervalis</span>
@@ -481,10 +519,6 @@
       {#if activeWorkspaceRole === 'owner' || identity?.role === 'admin'}<a href="/workspace/settings" class:active={activeView === 'workspace-settings'} aria-current={activeView === 'workspace-settings' ? 'page' : undefined} onclick={(event) => follow(event, '/workspace/settings')}><span class="nav-indicator" aria-hidden="true"></span>Workspace settings</a>{/if}
       {#if identity?.role === 'admin'}<p class="nav-group-label definition-nav-label">Administration</p><a href="/admin/users" class:active={activeView === 'users'} aria-current={activeView === 'users' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/users')}><span class="nav-indicator" aria-hidden="true"></span>Users and access</a><a href="/admin/runners" class:active={activeView === 'runners'} aria-current={activeView === 'runners' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/runners')}><span class="nav-indicator" aria-hidden="true"></span>Runners</a><a href="/admin/runtime-profiles" class:active={activeView === 'runtime-profiles'} aria-current={activeView === 'runtime-profiles' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/runtime-profiles')}><span class="nav-indicator" aria-hidden="true"></span>Runtime profiles</a><a href="/admin/resources" class:active={activeView === 'resources'} aria-current={activeView === 'resources' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/resources')}><span class="nav-indicator" aria-hidden="true"></span>Resource policy</a><a href="/admin/retention" class:active={activeView === 'retention'} aria-current={activeView === 'retention' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/retention')}><span class="nav-indicator" aria-hidden="true"></span>Retention</a><a href="/admin/usage" class:active={activeView === 'usage'} aria-current={activeView === 'usage' ? 'page' : undefined} onclick={(event) => follow(event, '/admin/usage')}><span class="nav-indicator" aria-hidden="true"></span>Usage</a>{/if}
     </nav>
-    <div class="sidebar-bottom">
-      <div class="connection-state"><span class="connected"></span><span>{identity?.email}</span></div>
-      <button class="theme-button" onclick={toggleTheme}><span>{isDark ? 'Light theme' : 'Dark theme'}</span><Icon name={isDark ? 'sun' : 'moon'} size="sm" /></button>
-    </div>
   </aside>
 
   <div class="main-column">
@@ -493,7 +527,7 @@
       <div class="top-actions">
         {#if !workspaceLoading && workspaces.length}<div class="workspace-switcher select-control-wrap"><label class="sr-only" for="workspace">Current workspace</label><select id="workspace" class="text-input select-control" value={selectedWorkspaceID} onchange={selectWorkspace} aria-label="Select workspace">{#each workspaces as workspace (workspace.id)}<option value={workspace.id}>{workspace.name} · {workspace.role}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{/if}
         {#if activeWorkspaceRole === 'owner'}<button class="button quiet compact workspace-manage-toggle" onclick={() => { workspaceMembersOpen = !workspaceMembersOpen; mobileMenuOpen = false; }}>Members</button>{/if}
-        <button class="button quiet compact workspace-create-toggle" onclick={() => { workspaceCreateOpen = !workspaceCreateOpen; workspaceError = ''; }}>New workspace</button>
+        {#if selectedWorkspaceID}<button class="button quiet compact workspace-create-toggle" onclick={() => { workspaceCreateOpen = !workspaceCreateOpen; workspaceError = ''; }}>New workspace</button>{/if}
         <span class="system-health"><span class:connected={coreReachable === true}></span>{coreReachable === null ? 'Core status unknown' : coreReachable ? 'Core reachable' : 'Core unavailable'}</span>
         <span class="session-email">{identity?.email}</span><button class="button quiet compact" onclick={signOut}>Sign out</button>
         <button class="icon-button theme-toggle" onclick={toggleTheme} aria-label={isDark ? 'Use light theme' : 'Use dark theme'}><Icon name={isDark ? 'sun' : 'moon'} size="sm" /></button>
@@ -504,7 +538,7 @@
       <nav class="mobile-menu" aria-label="Mobile navigation">
         {#if workspaces.length}<label class="mobile-workspace-label" for="mobile-workspace">Workspace</label><div class="select-control-wrap"><select id="mobile-workspace" class="text-input select-control" value={selectedWorkspaceID} onchange={selectWorkspace}>{#each workspaces as workspace (workspace.id)}<option value={workspace.id}>{workspace.name} · {workspace.role}</option>{/each}</select><Icon className="select-indicator" name="chevron-down" size="sm" /></div>{/if}
         {#if activeWorkspaceRole === 'owner'}<button onclick={() => { mobileMenuOpen = false; workspaceMembersOpen = !workspaceMembersOpen; }}>Manage members</button>{/if}
-        <button onclick={() => { mobileMenuOpen = false; workspaceCreateOpen = true; workspaceError = ''; }}>New workspace</button>
+        {#if selectedWorkspaceID}<button onclick={() => { mobileMenuOpen = false; workspaceCreateOpen = true; workspaceError = ''; }}>New workspace</button>{/if}
         <a href="/runs" onclick={(event) => follow(event, '/runs')}>Runs</a>
         <a href="/workflow-runs" onclick={(event) => follow(event, '/workflow-runs')}>Workflow runs</a>
         {#if canOperate}<a href="/runs/new" onclick={(event) => follow(event, '/runs/new')}>New execution</a>{/if}

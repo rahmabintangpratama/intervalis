@@ -101,7 +101,17 @@
     initialized = true;
     routeKey = path + '|' + authRevision;
     void loadRoute();
-    return () => { if (workflowRunTimer) clearTimeout(workflowRunTimer); };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (workflowRunTimer) clearTimeout(workflowRunTimer);
+        workflowRunTimer = undefined;
+      } else if (path.startsWith('/workflow-runs/')) refreshWorkflowRun();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (workflowRunTimer) clearTimeout(workflowRunTimer);
+    };
   });
 
   $: if (initialized && routeKey !== path + '|' + authRevision) {
@@ -854,7 +864,7 @@
     if (['succeeded', 'failed', 'cancelled'].includes(workflowRun.state) || (workflowRun.state === 'unknown' && !activeTaskRemains)) return;
     workflowRunTimer = setTimeout(async () => {
       workflowRunTimer = undefined;
-      if (path !== '/workflow-runs/' + id) return;
+      if (document.hidden || path !== '/workflow-runs/' + id) return;
       try {
         const updated = await api.getWorkflowRun(id);
         if (path !== '/workflow-runs/' + id) return;
@@ -867,7 +877,7 @@
   }
 
   function refreshWorkflowRun() {
-    if (!resourceId) return;
+    if (document.hidden || !resourceId) return;
     error = '';
     void api.getWorkflowRun(resourceId).then((run) => {
       workflowRun = run;

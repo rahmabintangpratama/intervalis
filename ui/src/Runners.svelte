@@ -103,12 +103,19 @@
     if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(0)} MiB`;
     return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
   }
+
+  function storage(bytes: number) {
+    if (!Number.isFinite(bytes) || bytes < 0) return 'Unavailable';
+    if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+    if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+    return `${Math.round(bytes / 1024)} KiB`;
+  }
 </script>
 
 <svelte:head><title>Runners · Intervalis</title></svelte:head>
 
 <div class="page-heading">
-  <div><p class="eyebrow">Instance administration</p><h1>Runners</h1><p class="page-description">Register execution agents and inspect their recent authenticated capacity reports.</p></div>
+  <div><p class="eyebrow">Instance administration</p><h1>Runners</h1><p class="page-description">Register execution agents and inspect their latest authenticated capacity and storage reports.</p></div>
   <button class="button quiet" type="button" onclick={() => void load()} disabled={loading}>Refresh</button>
 </div>
 
@@ -152,10 +159,11 @@
           <span class="runner-state" class:enabled={runner.enabled} class:disabled={!runner.enabled}>{runner.enabled ? 'Enabled' : 'Revoked'}</span>
           <div class="runner-status">
             {#if runner.resource_status}
-              <span>{runner.resource_status.profile} profile · {runner.status_stale ? 'stale' : runner.resource_status.telemetry}</span>
-              <span>{memory(runner.resource_status.effective_memory_free_bytes)} memory · {runner.resource_status.effective_cpu_cores.toFixed(1)} CPU cores</span>
-              {#if runner.resource_status.wait_reason}<span>Waiting: {runner.resource_status.wait_reason}</span>{/if}
-              <span>Report {timeLabel(runner.resource_status.updated_at)}</span>
+              <span>{runner.resource_status.profile} profile · {runner.status_stale ? 'stale report' : runner.resource_status.telemetry}</span>
+              <span>Effective capacity: {memory(runner.resource_status.effective_memory_free_bytes)} memory · {runner.resource_status.effective_cpu_cores.toFixed(1)} CPU cores</span>
+              <span>Admission: {runner.resource_status.wait_reason || 'no wait reported'}</span>
+              <span>Docker data-root: {runner.status_stale ? 'stale' : runner.resource_status.storage_telemetry === 'available' ? storage(runner.resource_status.docker_root_free_bytes) : runner.resource_status.storage_telemetry} · reserve {runner.resource_status.minimum_docker_free_bytes > 0 ? storage(runner.resource_status.minimum_docker_free_bytes) : 'not configured'}</span>
+              <span>Capacity report {timeLabel(runner.resource_status.updated_at)}</span>
             {:else}<span>Capacity report unavailable</span>{/if}
             <span>{runner.last_seen_at ? `Last authenticated ${timeLabel(runner.last_seen_at)}` : 'Never connected'}</span>
           </div>

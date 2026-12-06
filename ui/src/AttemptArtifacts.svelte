@@ -21,6 +21,7 @@
   let mounted = true;
   let activeRefreshStarted = false;
   let refreshAfterActive = false;
+  let visibilityHandler: (() => void) | undefined;
 
   $: if (attemptID && attemptID !== activeAttemptID) {
     activeAttemptID = attemptID;
@@ -42,17 +43,34 @@
   }
 
   onMount(() => {
-    refreshTimer = setInterval(() => {
-      if (refreshWhileActive) void loadArtifacts(true);
-    }, 5000);
+    visibilityHandler = () => {
+      syncRefreshTimer(refreshWhileActive);
+      if (!document.hidden) void loadArtifacts(refreshWhileActive);
+    };
+    document.addEventListener('visibilitychange', visibilityHandler);
+    syncRefreshTimer(refreshWhileActive);
     return () => {
       mounted = false;
       if (refreshTimer) clearInterval(refreshTimer);
+      if (visibilityHandler) document.removeEventListener('visibilitychange', visibilityHandler);
     };
   });
 
+  $: if (mounted) syncRefreshTimer(refreshWhileActive);
+
+  function syncRefreshTimer(active: boolean) {
+    const shouldRefresh = mounted && active && !document.hidden;
+    if (!shouldRefresh && refreshTimer) {
+      clearInterval(refreshTimer);
+      refreshTimer = undefined;
+    } else if (shouldRefresh && !refreshTimer) {
+      refreshTimer = setInterval(() => void loadArtifacts(true), 5000);
+    }
+  }
+
   async function loadArtifacts(background = false) {
     const requestedAttemptID = attemptID;
+    if (document.hidden) return;
     if (!requestedAttemptID || (requestInFlight && requestAttemptID === requestedAttemptID)) return;
     const requestID = ++requestSequence;
     requestInFlight = true;
