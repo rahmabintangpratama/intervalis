@@ -20,7 +20,7 @@ type reconcileTaskRequest struct {
 // reconciliation endpoints to the API mux.
 func RegisterRecoveryRoutes(mux *http.ServeMux, s *Server) {
 	mux.Handle("POST /api/v1/workflow-runs/{id}/tasks/{taskKey}/retry", s.workspaceEditor(http.HandlerFunc(s.retryWorkflowTask)))
-	mux.Handle("POST /api/v1/workflow-runs/{id}/tasks/{taskKey}/reconcile", s.workspaceSelected(s.operatorOnly(http.HandlerFunc(s.reconcileWorkflowTask))))
+	mux.Handle("POST /api/v1/workflow-runs/{id}/tasks/{taskKey}/reconcile", s.workspaceSelected(s.operatorOnly(s.workspaceEditor(http.HandlerFunc(s.reconcileWorkflowTask)))))
 }
 
 func (s *Server) retryWorkflowTask(w http.ResponseWriter, r *http.Request) {
